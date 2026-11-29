@@ -50,9 +50,12 @@ luyaz-sentinel：屏幕主人 + 看门狗
 
 ## 构建
 
-用 Docker：
+用 Docker。先在仓库根目录建好构建镜像，告诉脚本用它（脚本内置的默认镜像名是维护者自己的 CI 镜像，没有公开）：
 
 ```sh
+docker build -t luyaz-build -f onboard/build.Dockerfile onboard
+export LUYAZ_RS_IMAGE=luyaz-build
+cd touch-ui
 rs/setup-src.sh              # 一次：把打过补丁的 LVGL + FreeType 源码放进 Docker 卷
 rs/build.sh device [FILE]    # → target/aarch64-unknown-linux-musl/release-device/luyaz-ui
 rs/build.sh test             # cargo test
@@ -73,7 +76,7 @@ rs/build.sh test             # cargo test
 
 ## 可靠性脚本
 
-`scripts/` 里是配合 manager 仓库使用的设备端脚本（约定见 [docs/RELIABILITY.zh-CN.md](../docs/RELIABILITY.zh-CN.md)）：procd 启动脚本（`luyaz-core.init`、`luyaz-web.init`、`luyaz-sentinel.init`）、更新执行器和开机恢复（`u60-ship.sh`、`u60-recover.sh`）、只读体检（`doctor.sh`）、配置备份（`config-backup.sh`）等。
+`scripts/` 里是配合 manager 仓库使用的设备端脚本（约定见 [docs/RELIABILITY.zh-CN.md](../docs/RELIABILITY.zh-CN.md)）：procd 启动脚本（`luyaz-core.init`、`luyaz-web.init`、`luyaz-sentinel.init`）、更新执行器和开机恢复（`luyaz-ship.sh`、`luyaz-recover.sh`）、只读体检（`doctor.sh`）、配置备份（`config-backup.sh`）等。
 
 ## 文档
 

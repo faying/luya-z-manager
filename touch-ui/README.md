@@ -50,9 +50,12 @@ To install on a device, follow the manager repo's **[getting-started guide](../d
 
 ## Build
 
-With Docker:
+With Docker. First, from the repository root, make the build image and tell the scripts to use it (their built-in default name is the maintainer's own CI image, which is not published):
 
 ```sh
+docker build -t luyaz-build -f onboard/build.Dockerfile onboard
+export LUYAZ_RS_IMAGE=luyaz-build
+cd touch-ui
 rs/setup-src.sh              # once: puts the patched LVGL + FreeType sources into a Docker volume
 rs/build.sh device [FILE]    # → target/aarch64-unknown-linux-musl/release-device/luyaz-ui
 rs/build.sh test             # cargo test
@@ -73,7 +76,7 @@ Layout: the UI is `/data/luyaz/ui/luyaz-ui` (process name `luyaz-ui`); its setti
 
 ## Reliability scripts
 
-`scripts/` holds the on-device scripts used with the manager repo (contract in [docs/RELIABILITY.md](../docs/RELIABILITY.md)): procd init scripts (`luyaz-core.init`, `luyaz-web.init`, `luyaz-sentinel.init`), the ship executor and boot recovery (`u60-ship.sh`, `u60-recover.sh`), a read-only health check (`doctor.sh`), config backup (`config-backup.sh`) and more.
+`scripts/` holds the on-device scripts used with the manager repo (contract in [docs/RELIABILITY.md](../docs/RELIABILITY.md)): procd init scripts (`luyaz-core.init`, `luyaz-web.init`, `luyaz-sentinel.init`), the ship executor and boot recovery (`luyaz-ship.sh`, `luyaz-recover.sh`), a read-only health check (`doctor.sh`), config backup (`config-backup.sh`) and more.
 
 ## Documentation
 

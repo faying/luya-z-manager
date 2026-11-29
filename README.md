@@ -139,7 +139,9 @@ Everything builds in Docker. The simplest path is the whole install kit:
 cargo zigbuild --profile release-device --target aarch64-unknown-linux-musl -p luyaz-core
 cargo zigbuild --release --target aarch64-unknown-linux-musl -p luyaz-web
 
-# Touch UI (Docker)
+# Touch UI (Docker); the first two lines make its build image, once per Dockerfile change
+docker build -t luyaz-build -f onboard/build.Dockerfile onboard
+export LUYAZ_RS_IMAGE=luyaz-build
 (cd touch-ui && rs/setup-src.sh && rs/build.sh device)
 
 # Admin web browser checks (mock core in a container)

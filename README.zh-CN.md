@@ -139,7 +139,9 @@ luyaz-sentinel：屏幕主人 + 看门狗
 cargo zigbuild --profile release-device --target aarch64-unknown-linux-musl -p luyaz-core
 cargo zigbuild --release --target aarch64-unknown-linux-musl -p luyaz-web
 
-# 触屏（Docker）
+# 触屏（Docker）；前两行建它要用的构建镜像，Dockerfile 不变就只用建一次
+docker build -t luyaz-build -f onboard/build.Dockerfile onboard
+export LUYAZ_RS_IMAGE=luyaz-build
 (cd touch-ui && rs/setup-src.sh && rs/build.sh device)
 
 # 管理网页浏览器检查（容器里跑模拟核心）
