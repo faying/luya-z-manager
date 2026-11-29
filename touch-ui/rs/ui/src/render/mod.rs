@@ -304,6 +304,10 @@ impl Source for Replay {
     fn key_held(&self) -> bool {
         false
     }
+    fn charge_ask(&mut self, _ask: crate::data::battery::Ask) -> bool {
+        self.acted();
+        true
+    }
     fn data_set_pace(&mut self, _panel_lit: bool) {}
     fn data_release_pace(&mut self) {}
     fn data_control_fb(&mut self, _a: &str, _p: &str, _fa: &str, _fb: Option<&str>) -> bool {

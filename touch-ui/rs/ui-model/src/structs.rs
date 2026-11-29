@@ -84,6 +84,9 @@ pub struct core_snapshot_t {
     pub ap5_ch: i32,
     #[serde(default)]
     pub ap5_width: i32,
+    /// the core's `charge` block (why charging is stopped, the limit); None = a core without it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge: Option<charge_t>,
 
     // SIM
     pub sim_state: String,
@@ -1024,6 +1027,52 @@ fn minus_one() -> i32 {
 
 fn is_zero64(v: &i64) -> bool {
     *v == 0
+}
+
+/// The core's `charge` block, and the same fields of a charge-control reply
+/// (manager docs/designs/touch-battery-charging-core.md).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct charge_t {
+    /// the core runs the charge rules: 1, 0 (policies off: nothing restores on unplug), -1 unread
+    #[serde(default = "minus_one")]
+    pub owned: i32,
+    /// the core's answer: 1 plugged in, 0 not, -1 not known
+    #[serde(default = "minus_one")]
+    pub plugged: i32,
+    /// "none" / "stop" (③④'s ④) / "full_once" (③); "" unread
+    #[serde(default)]
+    pub ovr: String,
+    /// "unknown" / "unplugged" / "heat" / "manual" / "limit" / "other" / "full_once" / "none"
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub limit_enabled: i32,
+    #[serde(default)]
+    pub limit: i32,
+    #[serde(default)]
+    pub hysteresis: i32,
+}
+
+/// 电池与充电's last write (touch data::battery).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct charge_write_t {
+    /// data::battery W_*: 0 none (only `not_owner` or a held `reply`), 1 sent, 2 answered (the reply stands until
+    /// the block catches up), 3 no answer: waiting for the block, 4 failed, 5 not confirmed
+    pub state: i32,
+    /// data::battery IT_*: which control
+    pub item: i32,
+    /// switches: 1 on, 0 off; the limit level: the %
+    pub want: i32,
+    /// failed: core's reason ("" = none given: `http` says it)
+    pub why_zh: String,
+    pub why_en: String,
+    pub http: i32,
+    /// the last reply's state while the block is older than it (in any `state`): the page draws
+    /// this instead of the block
+    pub reply: Option<charge_t>,
+    /// the core said `not_owner`: only the direct stop, until the page is opened again
+    pub not_owner: i32,
 }
 
 /// One step of a load ladder result (`/api/ladder/result`).

@@ -126,6 +126,9 @@ pub struct Cfg {
     chill: chill::Cfg,
     core_env: String,
     netrec_dir: String,
+    /// the eSIM bundle (lpac) and the card lock luyaz-esim takes (esim-card-guard.md §3)
+    esim_dir: String,
+    esim_lock: String,
 }
 
 impl Cfg {
@@ -219,6 +222,8 @@ impl Cfg {
             },
             core_env: s("DOC_CORE_ENV", &format!("{data_dir}/core.env")),
             netrec_dir: s("DOC_NETREC_DIR", crate::netrec::DIR),
+            esim_dir: s("DOC_ESIM_DIR", "/data/esim"),
+            esim_lock: s("DOC_ESIM_LOCK", luyaz_esim::CARD_FLOCK),
         }
     }
 }
@@ -352,6 +357,7 @@ pub fn run(c: &Cfg, mode: Mode) -> Vec<Row> {
     rows.extend(sms_journal());
     rows.extend(heat(c));
     rows.extend(cards(c));
+    rows.extend(esim_lock(c));
     rows.push(crashes(c, unread));
     rows.push(disk(c));
     rows.extend(tmp_disk(c));
@@ -1326,6 +1332,37 @@ fn cards(c: &Cfg) -> Option<Row> {
     let v: serde_json::Value = serde_json::from_str(&out).ok()?;
     let (lv, zh, en) = cards_text(&v["blocks"]["cards"]["data"])?;
     Some(row(lv, "cards", "SIM 卡", zh, "SIM cards", en))
+}
+
+/// The eSIM card lock (esim-card-guard.md §3): a row only when it cannot be taken. The core
+/// then leaves the card alone (fail closed), so every eSIM read and write waits; the core's own
+/// flag is in its memory, so the lock is tried here the same way (never waiting, let go at once).
+fn esim_lock(c: &Cfg) -> Option<Row> {
+    if !std::path::Path::new(&format!("{}/lpac", c.esim_dir)).exists() {
+        return None;
+    }
+    let why = luyaz_esim::probe_card_lock(&c.esim_lock).err()?;
+    let (zh, en) = esim_lock_text(&why);
+    Some(row(
+        "bad",
+        "esim-lock",
+        "eSIM 卡锁",
+        zh,
+        "eSIM card lock",
+        en,
+    ))
+}
+
+/// `why` names the path (luyaz-esim says what it could not open or lock).
+fn esim_lock_text(why: &str) -> (String, String) {
+    (
+        format!(
+            "不可用（{why}）：eSIM 读写都停了，卡没被动过；重启设备可恢复，那个路径要是个目录就删掉它。双卡机上「SIM 卡」那行认不出卡也是这个原因"
+        ),
+        format!(
+            "unusable ({why}): eSIM reads and writes are stopped, the card was not touched; a restart clears it, and if that path is a directory, remove it. On a dual-slot unit, a 'SIM cards' row not recognising a card has the same cause"
+        ),
+    )
 }
 
 fn cards_text(d: &serde_json::Value) -> Option<(&'static str, String, String)> {

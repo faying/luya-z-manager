@@ -1,5 +1,6 @@
-//! 系统: 屏幕 (language, brightness, screen-off, appearance), 电池与负载,
-//! the charts, 设备, 开关, 插入手机等设备时, 调试 and 切换到原厂界面; and the charts themselves.
+//! 系统: 屏幕 (language, brightness, screen-off, appearance), 插入手机等设备时, the way into
+//! 电池与充电, 负载, 设备, the charts, 组件版本, 开关, 调试 and 切换到原厂界面; and the charts
+//! themselves.
 //! The net-speed chart is Home's (2026-09-25); CPU / 内存 / 电池 stay here. 60 points, one per
 //! 5 s (the average of five 1 s readings) = the last 5 minutes.
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
@@ -8,6 +9,7 @@ use super::cellular::nz;
 use super::refresh::rate_unit;
 use super::{Sub, Ui, VIEW_H};
 use crate::cf;
+use crate::data::battery::{self, Est, EST_UNKNOWN};
 use crate::kit::{self, BtnKind, Seg, CARD_W, MARGIN, PAD, ROW_H, TAB_PAD};
 use crate::lang::{self, n_, tr};
 use crate::logic::{self, Appear};
@@ -22,6 +24,8 @@ pub const CHART_READY: i32 = 12;
 /// The auto-off choices in segment order, in ms; 0 keeps the screen on.
 const AUTOOFF_CHOICES: [u32; 3] = [0, 30_000, 120_000];
 const AP_VAL: [Appear; 3] = [Appear::Light, Appear::Dark, Appear::Auto];
+/// the 电池与充电 row with its state under the words (English)
+const ENTRY_TALL_H: i32 = 54;
 /// The 语言 row's small line, in the language in use (the row's name and the two choices stay in
 /// both: whoever switched by mistake finds the way back by those).
 fn lang_note() -> &'static str {
@@ -74,9 +78,6 @@ pub struct Sys {
     bright_v: Obj,
     off_seg: Seg,
     ap_seg: Seg,
-    bat: Obj,
-    est: Obj,
-    chg: Obj,
     cpu: Obj,
     mem: Obj,
     up: Obj,
@@ -89,8 +90,6 @@ pub struct Sys {
     vchk: Obj,
     pub health: Obj,
     health_col: Option<u32>,
-    pub dps_sw: Obj,
-    pub dps_st: Obj,
     pub speedunit_sw: Obj,
     pub speedunit_st: Obj,
     vendor_btn: Obj,
@@ -172,20 +171,6 @@ unsafe extern "C" fn offsel_cb(e: *mut sys::lv_event_t) {
     // SAFETY: LVGL's event
     let choice = unsafe { lv::event_user(e) };
     super::with(|u| u.autooff_pick(choice));
-}
-
-unsafe extern "C" fn dps_cb(e: *mut sys::lv_event_t) {
-    // SAFETY: LVGL's event
-    let on = unsafe { lv::event_target(e) }.has_state(lv::LV_STATE_CHECKED);
-    super::with(|u| {
-        u.data_control(
-            "power.direct_supply.set",
-            if on { "{\"enabled\":true}" } else { "{\"enabled\":false}" },
-            Some(if on { "enabled=1" } else { "enabled=0" }),
-        );
-        u.aux.dps = on as i32;
-        u.aux.hold_dps = nz(lv::tick_get());
-    });
 }
 
 /// The same setting the status-bar tap flips, with a label: both write conf.speed_bits.
@@ -528,20 +513,32 @@ impl Ui {
         self.appearance_ui_sync();
         y += 60 + 120 + 10;
 
-        kit::section(sc, y, tr("电池与负载"));
+        kit::section(sc, y, tr("插入手机等设备时"));
         y += 20;
-        // 预估: the core's battery estimate (the same as the web page's)
-        let c = kit::card(sc, MARGIN, y, CARD_W, 6 * ROW_H);
-        const LOAD: [&str; 6] = [n_("电池"), n_("预估"), n_("充电器"), "CPU", n_("内存"), n_("运行")];
-        let v: Vec<Obj> = (0..6).map(|i| kit::row(c, i as i32 * ROW_H, tr(LOAD[i]), i == 0)).collect();
-        let s = &mut self.sys;
-        (s.bat, s.est, s.chg, s.cpu, s.mem, s.up) = (v[0], v[1], v[2], v[3], v[4], v[5]);
-        s.est.set_style_text_font(f.cj14, 0);
-        y += 6 * ROW_H + 10;
+        y += self.build_usbmode_card(sc, y) + 10;
 
-        kit::section(sc, y, tr("近 5 分钟"));
+        // the one way in from here; everything about charging lives on that page
+        let tall = lang::is_en();
+        let h = if tall { ENTRY_TALL_H } else { ROW_H };
+        let c = kit::card(sc, MARGIN, y, CARD_W, h);
+        let v = kit::row_nav(c, 0, tr("电池与充电"), true, Some(super::tile_click_cb), Sub::Battery as usize);
+        if tall {
+            // 「Battery & charging」 leaves no room beside it for the state: under it
+            c.child(0).set_height(h); // the row's hit box
+            v.set_style_max_width(CARD_W - 2 * PAD, 0);
+            v.align(lv::LV_ALIGN_TOP_LEFT, PAD, 31);
+        }
+        self.tile_sub[Sub::Battery as usize] = v;
+        y += h + 10;
+
+        kit::section(sc, y, tr("负载"));
         y += 20;
-        y += self.build_charts(sc, y) + 10;
+        const LOAD: [&str; 3] = ["CPU", n_("内存"), n_("运行")];
+        let c = kit::card(sc, MARGIN, y, CARD_W, LOAD.len() as i32 * ROW_H);
+        let v: Vec<Obj> = (0..LOAD.len()).map(|i| kit::row(c, i as i32 * ROW_H, tr(LOAD[i]), i == 0)).collect();
+        let s = &mut self.sys;
+        (s.cpu, s.mem, s.up) = (v[0], v[1], v[2]);
+        y += LOAD.len() as i32 * ROW_H + 10;
 
         kit::section(sc, y, tr("设备"));
         y += 20;
@@ -560,6 +557,10 @@ impl Ui {
         // E4 DD5: who changed what, when
         self.tile_sub[Sub::Log as usize] = kit::row_nav(c, 5 * ROW_H, tr("改动记录"), false, Some(super::tile_click_cb), Sub::Log as usize);
         y += 6 * ROW_H + 10;
+
+        kit::section(sc, y, tr("近 5 分钟"));
+        y += 20;
+        y += self.build_charts(sc, y) + 10;
 
         // component versions (docs/designs/component-versions.md); the last row asks the core to
         // look at the public repo now
@@ -581,20 +582,12 @@ impl Ui {
 
         kit::section(sc, y, tr("开关"));
         y += 20;
-        let c = kit::card(sc, MARGIN, y, CARD_W, 2 * ROW_H);
+        let c = kit::card(sc, MARGIN, y, CARD_W, ROW_H);
         let s = &mut self.sys;
-        kit::label(c, f.cj14, th.t2, PAD, 11, tr("停止充电"));
-        s.dps_st = kit::label_r(c, f.cj12, th.t3, CARD_W - PAD - 52, 13, "");
-        s.dps_sw = kit::toggle(c, CARD_W - PAD, 7, Some(dps_cb), 0);
-        kit::sep(c, ROW_H);
-        kit::label(c, f.cj14, th.t2, PAD, ROW_H + 11, tr("状态栏网速用 Mbps"));
-        s.speedunit_st = kit::label_r(c, f.n12, th.t3, CARD_W - PAD - 52, ROW_H + 13, "");
-        s.speedunit_sw = kit::toggle(c, CARD_W - PAD, ROW_H + 7, Some(speedunit_cb), 0);
-        y += 2 * ROW_H + 10;
-
-        kit::section(sc, y, tr("插入手机等设备时"));
-        y += 20;
-        y += self.build_usbmode_card(sc, y) + 10;
+        kit::label(c, f.cj14, th.t2, PAD, 11, tr("状态栏网速用 Mbps"));
+        s.speedunit_st = kit::label_r(c, f.n12, th.t3, CARD_W - PAD - 52, 13, "");
+        s.speedunit_sw = kit::toggle(c, CARD_W - PAD, 7, Some(speedunit_cb), 0);
+        y += ROW_H + 10;
 
         kit::section(sc, y, tr("调试"));
         y += 20;
@@ -616,7 +609,7 @@ impl Ui {
         sc.scroll_to_y(0);
     }
 
-    /// 原「图表」标签 (2026-09-25 into 系统, under 电池与负载). y0 = the first card's place;
+    /// 原「图表」标签 (2026-09-25 into 系统, under 设备). y0 = the first card's place;
     /// returns the height taken.
     fn build_charts(&mut self, p: Obj, y0: i32) -> i32 {
         let th = t();
@@ -708,14 +701,9 @@ impl Ui {
             self.set(s.vers[i], line.as_deref().unwrap_or("—"));
         }
         self.set(s.vchk, m.versions_checked.as_deref().unwrap_or(""));
-        self.set(s.est, m.battery_est.as_deref().unwrap_or(""));
-        self.set(s.bat, cf!("%d%% · %d°C %d.%02ldV %ldmA", d.batt_pct, d.batt_temp, (d.batt_volt_uv / 1000000) as i32, (d.batt_volt_uv / 10000) % 100, d.batt_cur_ua / 1000));
-        // charger_connect alone reads 1 with nothing plugged in on this hardware: a real voltage
-        if d.chg_volt_uv > 1000000 {
-            self.set(s.chg, cf!("%d.%02ldV %ldmA", (d.chg_volt_uv / 1000000) as i32, (d.chg_volt_uv / 10000) % 100, d.chg_cur_ua / 1000));
-        } else {
-            self.set(s.chg, tr("未接入"));
-        }
+        let g = battery::glance(d.charge.as_ref(), m.charge_write.as_ref(), d.charger_in, d.chg_volt_uv);
+        let entry = battery::entry_line(&g, d.populated != 0, d.batt_pct, d.dps_mode);
+        self.set(self.tile_sub[Sub::Battery as usize], entry);
         self.set(s.cpu, cf!(tr("占用 %ld%% · %ld°C"), d.cpu_pct, d.soc_temp));
         self.set(s.mem, cf!("%ld%% · %ldM / %ldM", d.mem_pct, (d.mem_size - d.mem_free) / 1048576, d.mem_size / 1048576));
         let up = d.uptime_s;
@@ -792,16 +780,16 @@ impl Ui {
         self.set(ch.ax_lo, if bits { "800Kb" } else { "100KB" });
         ch.net_up.update_layout();
         ch.net_dn.align(lv::LV_ALIGN_TOP_RIGHT, -(12 + ch.net_up.width() + 8), 8);
-        let chg = d.charger_in != 0 && d.chg_volt_uv > 1000000;
         self.set(ch.bat_v, cf!("%d%%", d.batt_pct));
-        let state = if d.heat_paused != 0 {
-            tr("因为热暂停充电")
-        } else if chg {
-            tr("充电中")
-        } else {
-            tr("放电中")
+        let g = battery::glance(d.charge.as_ref(), m.charge_write.as_ref(), d.charger_in, d.chg_volt_uv);
+        let state = match &g.reason {
+            Some(r) => battery::state_words(r, d.batt_pct >= 100, Est { kind: EST_UNKNOWN, minutes: 0 }, g.target).1,
+            // an older core
+            None if d.heat_paused != 0 => tr("因为热暂停充电").into(),
+            None if g.charging => tr("充电中").into(),
+            None => tr("放电中").into(),
         };
-        self.set(ch.bat_sub, cf!("%s · %d°C", state, d.batt_temp));
+        self.set(ch.bat_sub, cf!("%s · %d°C", &state, d.batt_temp));
     }
 }
 

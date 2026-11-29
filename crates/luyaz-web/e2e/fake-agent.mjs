@@ -31,6 +31,22 @@ const mockUp = () => new Promise((ok) => {
 // /sms/forward (e2e/sms-forward.mjs): GET /__lw/fwd-config = the stored forwarding config, asked
 // with the Bearer luyaz-web last sent (the mock honours only its newest token; tabs may not read
 // the config raw once the page is migrated, proxy.rs secret_read).
+// /router/device (e2e/device-charge.mjs): POST /__lw/charge?state=<name> lays the core's charge state
+// over GET charge-control and answers its PUT as the core does in that state: "unplugged" refuses a
+// stop (409), "savefail" cannot save (500), the others take nothing (503); no state = the typed mock.
+const charging = { charging_stopped: false, manual_override: false, override: "none", plugged: true, reason: "none", battery_status: "Charging", capacity: 62, charge_limit_enabled: true, charge_limit: 80, hysteresis: 5 };
+const stopped = { charging_stopped: true, battery_status: "Not charging" };
+const CHARGE_STATES = {
+  limit: { ...charging, ...stopped, reason: "limit", capacity: 80 },
+  manual: { ...charging, ...stopped, reason: "manual", override: "stop", manual_override: true },
+  heat: { ...charging, ...stopped, reason: "heat" },
+  fullonce: { ...charging, reason: "full_once", override: "full_once", manual_override: true, capacity: 86 },
+  heatfullonce: { ...charging, ...stopped, reason: "heat", override: "full_once", manual_override: true },
+  unplugged: { ...charging, reason: "unplugged", plugged: false, battery_status: "Discharging" },
+  unknown: { ...charging, reason: "unknown", plugged: null },
+  savefail: charging,
+};
+let chargeState;
 let lastAuth;
 let holdExit = false;
 let slowExit = 0;
@@ -82,6 +98,19 @@ function handler(req, res) {
     return res.end(JSON.stringify(devicePosts));
   }
   if (req.method === "POST" && /^\/api\/device\/(reboot|poweroff|factory-reset)$/.test(req.url)) devicePosts[req.url] = (devicePosts[req.url] ?? 0) + 1;
+  if (req.url.startsWith("/__lw/charge")) {
+    chargeState = new URL(req.url, "http://x").searchParams.get("state") ?? undefined;
+    res.writeHead(chargeState === undefined || Object.hasOwn(CHARGE_STATES, chargeState) ? 204 : 400);
+    return res.end();
+  }
+  if (chargeState && req.url === "/api/device/charge-control") {
+    const say = (code, v) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(v)); };
+    if (req.method === "GET") return say(200, { ok: true, data: CHARGE_STATES[chargeState] });
+    req.resume();
+    if (chargeState === "unplugged") return say(409, { ok: false, error: "没插电，不用停充", error_en: "not plugged in", unplugged: true });
+    if (chargeState === "savefail") return say(500, { ok: false, error: "没存上", error_en: "could not save: charge override: No space left on device (os error 28)" });
+    return say(503, { ok: false, error: "mock: this state takes no writes" });
+  }
   if (req.url.startsWith("/__lw/usb")) {
     settable = new URL(req.url, "http://x").searchParams.get("settable") ?? "absent";
     res.writeHead(204);

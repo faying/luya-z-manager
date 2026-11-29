@@ -422,6 +422,14 @@ impl App {
             Ok(crate::heat::report(crate::plugin::charge::owned())),
             tokio::time::Instant::now(),
         );
+        // why it is not charging (design touch-battery-charging-core §1): worked out every round,
+        // published only when it changes
+        let hub = self.inner.exec.hub();
+        hub.record(
+            "charge",
+            Ok(crate::plugin::charge_policy::report(hub)),
+            tokio::time::Instant::now(),
+        );
         // the plugin's card on the touch screen: handed in every round too (deadline, link lost)
         self.inner.exec.hub().record(
             "display",
@@ -1317,6 +1325,26 @@ async fn shutdown(app: App) {
 #[cfg(test)]
 #[path = "server/device_capabilities_tests.rs"]
 mod device_capabilities_tests;
+
+/// Tests elsewhere (the charge scenario): one `power.direct_supply.set` body through the real
+/// `/control` handling (`write::handle`, which reports a done charge write to
+/// `plugin::charge::observe_control`), against a charger that reports charging (a resume is
+/// already right: nothing written). Returns the HTTP status.
+#[cfg(test)]
+pub(crate) async fn charge_write_for_test(body: Value) -> u16 {
+    let (app, m) = device_capabilities_tests::app().await;
+    app.inner.stage.send_replace(Stage::Ready);
+    m.add_method(
+        "zwrt_bsp.charger",
+        0x31,
+        "list",
+        json!({"direct_power_supply_mode": "disable", "charger_connect": 1}),
+    );
+    let action = body["action"].as_str().unwrap_or_default().to_string();
+    let r = write::handle(app, action, body, None).await;
+    drop(m);
+    r.status().as_u16()
+}
 
 #[cfg(test)]
 #[path = "server/home_reads_tests.rs"]

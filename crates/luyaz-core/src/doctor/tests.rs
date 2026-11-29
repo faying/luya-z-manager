@@ -889,6 +889,37 @@ fn the_tmp_row_shows_only_when_low() {
 }
 
 #[test]
+fn esim_lock_row_only_when_the_lock_is_unusable() {
+    let fx = fixture("");
+    let lock = fx.dir.join("esim.lock").to_string_lossy().into_owned();
+    let with = |p: &str| esim_lock(&cfg_with(&fx, &[("DOC_ESIM_LOCK", p)]));
+    assert!(with(&lock).is_none(), "no eSIM bundle: no row");
+    std::fs::write(fx.dir.join("esim/lpac"), "").unwrap();
+    assert!(with(&lock).is_none(), "a working lock: no row");
+    // held by someone else (the core, the kit's flock): still a working lock
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock)
+        .unwrap();
+    held.try_lock().unwrap();
+    assert!(with(&lock).is_none(), "held elsewhere: no row");
+    drop(held);
+    // a directory where the lock goes: the core leaves the card alone, so say it
+    let dir = fx.dir.join("lockdir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let r = with(&dir.to_string_lossy()).expect("a row");
+    assert_eq!((r.level, r.id), ("bad", "esim-lock"));
+    assert!(
+        r.detail.contains("lockdir") && r.detail_en.contains("restart"),
+        "{} / {}",
+        r.detail,
+        r.detail_en
+    );
+}
+
+#[test]
 fn a_card_not_recognised_gets_a_row_otherwise_none() {
     use serde_json::json;
     assert!(cards_text(&serde_json::Value::Null).is_none());

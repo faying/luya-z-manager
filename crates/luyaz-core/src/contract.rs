@@ -481,6 +481,22 @@ contract! {
 }
 
 contract! {
+    /// Charging as the core sees it (design touch-battery-charging-core §1). `owned`: the core
+    /// enforces the limit. `plugged`: null = not known. `override`: `none`/`stop`/`full_once`.
+    /// `reason`: why it is not charging (`unknown`/`unplugged`/`heat`/`manual`/`limit`/`other`),
+    /// or `full_once`/`none` while it is not stopped. The limit as its owner holds it.
+    pub struct Charge {
+        normal owned: bool,
+        normal plugged: Option<bool>,
+        normal r#override: String,
+        normal reason: String,
+        normal limit_enabled: bool,
+        normal limit: i64,
+        normal hysteresis: i64,
+    }
+}
+
+contract! {
     /// Heat care (`crate::heat`, design thermal-care): the level (`normal`/`warm`/`hot`/`critical`)
     /// and since when (device wall clock), the readings (°C), what it holds: charging paused by
     /// the heat, the owner's resume winning until unplugged, the CHILL request (`""`/`hot`/
@@ -1199,6 +1215,7 @@ blocks! {
     "apn" => Apn,
     "battery" => Battery,
     "cards" => Cards,
+    "charge" => Charge,
     "charger" => Charger,
     "clients" => Clients,
     "dhcp" => Dhcp,

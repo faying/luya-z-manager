@@ -535,6 +535,37 @@ fn heat_block_parses_level_and_pause() {
     assert_eq!(d.heat_level, -1);
 }
 
+/// 电池与充电: the `charge` block. Stale reads as not known, never as a core without the block (the
+/// screen writes the stop straight to /control for those); no block = None.
+#[test]
+fn charge_block_stale_is_not_an_older_core() {
+    let data = r#"{"owned":true,"plugged":true,"override":"stop","reason":"heat","limit_enabled":true,"limit":80,"hysteresis":5}"#;
+    let mut d = CoreLink::new(cfg(1));
+    let snap = |blocks: String| format!(r#"{{"epoch":"e1","seq":1,"blocks":{{{blocks}}}}}"#);
+    let charge = |stale: bool, data: &str| format!(r#""charge":{{"revision":1,"observed_at":1,"stale":{stale},"data":{data}}}"#);
+
+    assert_eq!(d.v2_apply_snapshot(snap(charge(false, data)).as_bytes(), true), 1);
+    let c = d.fresh_snap.charge.clone().unwrap();
+    assert_eq!((c.owned, c.plugged, c.ovr.as_str(), c.reason.as_str()), (1, 1, "stop", "heat"));
+    assert_eq!((c.limit_enabled, c.limit, c.hysteresis), (1, 80, 5));
+
+    // a block event moves it
+    let ev = r#"{"epoch":"e1","seq":2,"name":"charge","revision":2,"observed_at":2,"stale":false,"data":{"owned":true,"plugged":false,"override":"none","reason":"unplugged","limit_enabled":true,"limit":80,"hysteresis":5}}"#;
+    assert_eq!(feed(&mut d, "block", ev), 1);
+    assert_eq!(d.fresh_snap.charge.as_ref().map(|c| c.plugged), Some(0));
+
+    // stale, and never read yet
+    for data in [data, "null"] {
+        d.v2_apply_snapshot(snap(charge(true, data)).as_bytes(), false);
+        let c = d.fresh_snap.charge.clone().unwrap();
+        assert_eq!((c.owned, c.plugged, c.reason.as_str()), (-1, -1, ""));
+    }
+
+    // an older core: no such block
+    d.v2_apply_snapshot(snap(r#""battery":{"stale":false,"data":{"percent":50}}"#.into()).as_bytes(), false);
+    assert_eq!(d.fresh_snap.charge, None);
+}
+
 /// The `cards` block (dual-slot T3): both slots, tails only; a block with no rows, or none, is
 /// None (not an empty table); the `cards` block rides along in the rebuilt snapshot.
 #[test]

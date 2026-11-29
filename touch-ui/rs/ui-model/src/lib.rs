@@ -139,6 +139,9 @@ pub struct Model {
     pub battery_kind: i32,
     #[serde(default, skip_serializing_if = "is_zero64")]
     pub battery_min: i64,
+    /// 电池与充电's write under way or just ended; None = nothing to show
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_write: Option<charge_write_t>,
 
     /// component versions (luyaz-core GET /v2/versions), in its order; empty: not read yet
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

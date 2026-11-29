@@ -848,7 +848,7 @@ impl Ui {
         o.push(self.lk.reset_btn);
         o.extend(self.cell.md_sw);
         o.extend(self.wifi.sw);
-        o.push(self.sys.dps_sw);
+        o.extend(self.battery_writes());
         for x in o {
             if x.is_null() {
                 continue;

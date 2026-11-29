@@ -44,6 +44,9 @@ struct State {
     chill_up: bool,
     stock_protect: Option<i64>,
     test_offset: i32,
+    /// tests: the level and "plugged" [`want`] uses instead of the readings ([`force`])
+    #[cfg(test)]
+    forced: Option<(Level, Option<bool>)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -176,14 +179,25 @@ pub fn wants_pause() -> bool {
 }
 
 fn want(s: &State) -> bool {
-    s.reading.plugged == Some(true)
-        && t::actions(
-            s.tracker.level,
-            s.capacity,
-            s.manual_resume,
-            &Limits::default(),
-        )
-        .pause_charge
+    let (level, plugged) = (s.tracker.level, s.reading.plugged);
+    #[cfg(test)]
+    let (level, plugged) = s.forced.unwrap_or((level, plugged));
+    plugged == Some(true)
+        && t::actions(level, s.capacity, s.manual_resume, &Limits::default()).pause_charge
+}
+
+/// Tests: make [`wants_pause`] see this level and "plugged" (`None` = the readings again). Only
+/// those two: the manual resume and the battery level still count as they do. A test that forces
+/// must clear it before it ends (the state is process-wide).
+#[cfg(test)]
+pub(crate) fn force(f: Option<(Level, Option<bool>)>) {
+    with(|s| s.forced = f);
+}
+
+/// Tests: end a manual resume as an unplug does (it stays until then otherwise, process-wide).
+#[cfg(test)]
+pub(crate) fn clear_manual_resume() {
+    with(|s| s.manual_resume = false);
 }
 
 pub fn held() -> bool {
@@ -211,7 +225,7 @@ pub fn critical() -> Option<bool> {
     })
 }
 
-/// On every charge policy tick: `plugged` = a charger with a real input (or charging stopped),
+/// On every charge policy tick: `plugged` = a charger with a real input (`charge::plugged_of`),
 /// `unplugged` = charger_connect reads 0 (ends a manual resume), `capacity` the battery %.
 /// Returns whether the executor should look at the heat pause.
 pub fn tick(plugged: Option<bool>, unplugged: bool, capacity: u8) -> bool {

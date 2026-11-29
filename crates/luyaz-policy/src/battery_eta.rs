@@ -166,6 +166,9 @@ pub struct Reading {
     pub limit_pct: i64,
     pub charging_stopped: Option<bool>,
     pub manual_override: bool,
+    /// The host's own "held at the limit" (u60d: its stop reason is `limit`), used instead of
+    /// the rule worked out here from the fields above; `None` = no such answer.
+    pub held_at_limit: Option<bool>,
 }
 
 /// The sample buffer and the latest report.
@@ -203,12 +206,15 @@ impl Tracker {
                     .unwrap_or_else(|| self.samples.back().is_some_and(|s| s.online));
                 push(&mut self.samples, Sample { t: now, ua, online });
                 let samples: Vec<Sample> = self.samples.iter().copied().collect();
-                // unknown plug state counts as plugged, like the web did: the
-                // limit only stops charging while a charger is there
-                let paused = r.limit_enabled
-                    && r.charging_stopped == Some(true)
-                    && !r.manual_override
-                    && r.charger_connected != Some(false);
+                // the host's answer when it has one; else: unknown plug state counts
+                // as plugged, like the web did: the limit only stops charging
+                // while a charger is there
+                let paused = r.held_at_limit.unwrap_or(
+                    r.limit_enabled
+                        && r.charging_stopped == Some(true)
+                        && !r.manual_override
+                        && r.charger_connected != Some(false),
+                );
                 let e = eval(&Input {
                     samples: &samples,
                     soc,

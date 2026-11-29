@@ -148,3 +148,39 @@ fn unknown_plug_state_keeps_the_last_one() {
     feed(&mut eta, &reading(50, 1_000_000, None), 5.0, 2);
     assert!(eta.samples().all(|s| s.online));
 }
+
+/// The host's "held at the limit" wins over the rule worked out here, either way.
+#[test]
+fn held_at_limit_from_the_host() {
+    // a heat stop with the limit on: the rule here would say paused, the host says not
+    let mut r = reading(79, -350_000, Some(true));
+    r.limit_enabled = true;
+    r.limit_pct = 80;
+    r.charging_stopped = Some(true);
+    r.held_at_limit = Some(false);
+    let out = feed(&mut Tracker::new(), &r, 0.0, 1);
+    assert_ne!(out.kind, Kind::PausedAtLimit);
+    r.charging_stopped = Some(false);
+    r.held_at_limit = Some(true);
+    let out = feed(&mut Tracker::new(), &r, 0.0, 1);
+    assert_eq!(out.kind, Kind::PausedAtLimit);
+}
+
+/// "To 100 % this time" (O8): the host passes no limit, so under, over the old limit and full all
+/// aim at 100.
+#[test]
+fn full_once_aims_at_100() {
+    for (soc, ua, kind) in [
+        (79, 2_000_000, Kind::ChargingEta),
+        (81, 2_000_000, Kind::ChargingEta),
+        (100, 0, Kind::ReachedTarget),
+    ] {
+        let mut r = reading(soc, ua, Some(true));
+        r.limit_enabled = false;
+        r.limit_pct = 80;
+        r.charging_stopped = Some(false);
+        r.held_at_limit = Some(false);
+        let out = feed(&mut Tracker::new(), &r, 0.0, 1);
+        assert_eq!((out.kind, out.target_pct), (kind, 100), "{soc}");
+    }
+}

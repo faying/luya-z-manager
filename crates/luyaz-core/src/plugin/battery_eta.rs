@@ -5,12 +5,16 @@
 //! - soc, current, charge_full, charge_counter: sysfs `/sys/class/power_supply/battery`;
 //! - charger plugged: the battery block's `charger_connect`; charging stopped: the charger block's
 //!   `direct_supply.enabled` (what the agent's core feed reads);
-//! - the charge limit and the agent's manual override: `charge.rs` (the agent's limit file, and
-//!   the override mirrored from manual charge writes in `/control`).
+//! - the charge limit and the override: `charge.rs` (u60d's own once it owns the part, else the
+//!   agent's limit file and the override mirrored from manual charge writes in `/control`);
+//! - "held at the limit": `charge::state_of` on the same hub inputs as the `charge` block says
+//!   `limit`. "To 100 % this time" counts as no limit, so the target is 100.
 //!
 //! The report is only on `GET /debug/policy`; nothing in `/v2` changes.
 
 use super::Slot;
+use super::charge::{Limit, Override, State as ChargeState, state_of};
+use super::charge_policy;
 use crate::block::Hub;
 use serde_json::{Value, json};
 use std::sync::{Mutex, OnceLock};
@@ -150,30 +154,44 @@ fn feed(g: &mut State, r: &Reading, now: f64, wall: u64) -> p::Report {
 }
 
 fn reading(hub: &Hub) -> Reading {
-    let bat = |f: &str| read_num(&format!("/sys/class/power_supply/battery/{f}"));
-    let block = |name: &str| hub.view(name).filter(|v| !v.stale).map(|v| v.data);
-    // the agent's core feed: plug state only while the charger block is fresh too
-    let charger = block("charger");
-    let charger_connected = charger
-        .is_some()
-        .then(|| {
-            block("battery")
-                .and_then(|d| d["charger_connect"].as_i64())
-                .map(|v| v != 0)
-        })
-        .flatten();
-    let charging_stopped = charger.and_then(|d| d["direct_supply"]["enabled"].as_bool());
-    let (limit, manual_override) = super::charge::current();
+    let (limit, ovr) = super::charge::current();
+    reading_of(hub, limit, ovr, crate::heat::wants_pause(), |f| {
+        read_num(&format!("/sys/class/power_supply/battery/{f}"))
+    })
+}
+
+/// One reading from the hub, the owner's limit and override, the heat's wish and the battery's
+/// sysfs numbers (`bat`).
+fn reading_of(
+    hub: &Hub,
+    limit: Limit,
+    ovr: Override,
+    heat_wants: bool,
+    bat: impl Fn(&str) -> Option<i64>,
+) -> Reading {
+    // one snapshot of the hub: the agent's core feed (plug state only while the charger block
+    // is fresh too) and the charge state come from the same reading
+    let hi = charge_policy::hub_inputs(hub);
+    let (charger_connected, charging_stopped) = (hi.connected, hi.stopped);
+    let soc = bat("capacity");
+    let state = state_of(&charge_policy::state_in(
+        &hi,
+        soc.and_then(|v| u8::try_from(v).ok()),
+        limit,
+        ovr,
+        heat_wants,
+    ));
     Reading {
-        soc: bat("capacity"),
+        soc,
         current_ua: bat("current_now"),
         charge_full_uah: bat("charge_full"),
         charge_counter_uah: bat("charge_counter"),
         charger_connected,
-        limit_enabled: limit.enabled,
+        limit_enabled: limit.enabled && ovr != Override::FullOnce,
         limit_pct: i64::from(limit.limit),
         charging_stopped,
-        manual_override,
+        manual_override: ovr.is_on(),
+        held_at_limit: Some(state == ChargeState::Limit),
     }
 }
 

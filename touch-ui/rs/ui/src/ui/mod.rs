@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 mod apn;
+mod battery;
 mod cellular;
 mod diagnose;
 mod dualsim;
@@ -77,6 +78,8 @@ pub enum Sub {
     LogDetail,
     /// opened by tapping Home's 今日 cell
     Usage,
+    /// 电池与充电: the one home of everything about charging
+    Battery,
 }
 
 pub const SUBS: &[Sub] = &[
@@ -103,6 +106,7 @@ pub const SUBS: &[Sub] = &[
     Sub::Log,
     Sub::LogDetail,
     Sub::Usage,
+    Sub::Battery,
 ];
 
 /// The title = the words on the way in.
@@ -131,6 +135,7 @@ fn sub_title(s: Sub) -> &'static str {
         Sub::Log => n_("改动记录"),
         Sub::LogDetail => n_("详情"),
         Sub::Usage => n_("流量"),
+        Sub::Battery => n_("电池与充电"),
     }
 }
 
@@ -235,6 +240,7 @@ pub struct Ui {
     pub dg: diagnose::Diag,
     pub pl: place::Place,
     pub usage: usage::UsagePage,
+    bat: battery::BatteryPage,
     /// the benchmark timer: runs only while 性能测试 is open (bench_gate)
     bench_timer: lv::Timer,
     /// the full-screen 「正在切换到 English…」 frame, made the first time it shows
@@ -465,6 +471,7 @@ impl Ui {
             Sub::LogDetail => self.op_logd_on_open(),
             Sub::Usage => self.usage_paint(),
             Sub::Ladder => self.ladder_paint(),
+            Sub::Battery => self.battery_on_open(),
             _ => {}
         }
     }
@@ -885,6 +892,7 @@ pub fn create(conf: Conf, launch: Launch, model: Rc<Model>, src: Box<dyn Source>
         dg: diagnose::Diag::default(),
         pl: place::Place::default(),
         usage: usage::UsagePage::default(),
+        bat: battery::BatteryPage::default(),
         bench_timer: lv::Timer::default(),
         lang_frame: Obj::NULL,
         edge_p0: (0, 0),
@@ -978,6 +986,8 @@ pub fn create(conf: Conf, launch: Launch, model: Rc<Model>, src: Box<dyn Source>
     u.build_sub_log(p_log);
     u.build_sub_log_detail(p_logd);
     u.build_sub_usage(p_usage);
+    let p_battery = u.sub_page[Sub::Battery as usize];
+    u.build_sub_battery(p_battery);
     u.sub_close();
 
     // lay out first: switching tile on tiles without a size leaves stale scroll state

@@ -348,6 +348,55 @@
       "title": "Cards",
       "type": "object"
     },
+    "charge": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Charging as the core sees it (design touch-battery-charging-core §1). `owned`: the core\nenforces the limit. `plugged`: null = not known. `override`: `none`/`stop`/`full_once`.\n`reason`: why it is not charging (`unknown`/`unplugged`/`heat`/`manual`/`limit`/`other`),\nor `full_once`/`none` while it is not stopped. The limit as its owner holds it.",
+      "properties": {
+        "hysteresis": {
+          "format": "int64",
+          "type": "integer",
+          "x-u60-level": "normal"
+        },
+        "limit": {
+          "format": "int64",
+          "type": "integer",
+          "x-u60-level": "normal"
+        },
+        "limit_enabled": {
+          "type": "boolean",
+          "x-u60-level": "normal"
+        },
+        "override": {
+          "type": "string",
+          "x-u60-level": "normal"
+        },
+        "owned": {
+          "type": "boolean",
+          "x-u60-level": "normal"
+        },
+        "plugged": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "x-u60-level": "normal"
+        },
+        "reason": {
+          "type": "string",
+          "x-u60-level": "normal"
+        }
+      },
+      "required": [
+        "owned",
+        "override",
+        "reason",
+        "limit_enabled",
+        "limit",
+        "hysteresis"
+      ],
+      "title": "Charge",
+      "type": "object"
+    },
     "charger": {
       "$defs": {
         "DirectSupply": {

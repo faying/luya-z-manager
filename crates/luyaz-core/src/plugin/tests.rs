@@ -86,3 +86,22 @@ fn a_hand_written_resume_is_a_manual_resume() {
     assert!(!manual_resume_in(&w("auto", json!(false))), "the core's own");
     assert!(!manual_resume_in(&json!({"params": {"enabled": false}})), "no source");
 }
+
+/// The charge route marks its own writes (charge-control, the executor): none of them is a manual
+/// resume of the heat pause, whatever the source; an unmarked one is, as before.
+#[test]
+fn charge_route_marked_resume_is_not_manual() {
+    use super::charge::{ROUTE_MARK, manual_resume_in, route_marked};
+    use serde_json::json;
+    for source in ["web", "screen"] {
+        let mut w = json!({"source": source, "params": {"enabled": false}});
+        assert!(manual_resume_in(&w), "{source}: unmarked");
+        w[ROUTE_MARK] = json!(true);
+        assert!(route_marked(&w));
+        assert!(!manual_resume_in(&w), "{source}: marked");
+    }
+    // only `true` marks
+    let w = json!({"source": "web", "params": {"enabled": false}, ROUTE_MARK: "yes"});
+    assert!(!route_marked(&w));
+    assert!(manual_resume_in(&w));
+}

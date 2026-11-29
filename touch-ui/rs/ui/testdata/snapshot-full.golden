@@ -29,6 +29,7 @@ core_snapshot_t {
     ap5_dfs: -1,
     ap5_ch: 0,
     ap5_width: 0,
+    charge: None,
     sim_state: "ready",
     sim_iccid: "8986",
     sim_imsi: "460",

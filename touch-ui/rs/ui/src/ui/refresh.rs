@@ -6,6 +6,7 @@ use super::lock::LK_MODE_V;
 use super::{Sub, Ui, TAB_CELL, TAB_HOME, TAB_WIFI};
 use crate::lv;
 use crate::cf;
+use crate::data::battery;
 use crate::clock;
 use crate::kit;
 use crate::lang::{n_, pick, tr};
@@ -112,6 +113,7 @@ impl Ui {
             speed_page: self.sub_visible(Sub::Speed),
             ladder: self.sub_visible(Sub::Ladder),
             sys: self.tab_visible(TAB_SYS),
+            battery: self.sub_visible(Sub::Battery),
             alerts: self.sub_visible(Sub::Alerts),
             diag: self.sub_visible(Sub::Diag),
             usage: self.sub_visible(Sub::Usage),
@@ -230,7 +232,7 @@ impl Ui {
         } else if d.heat_level < 0 && d.batt_temp >= 50 {
             // an older core without heat care
             self.banner_set(Some(tr("电池过热，拔掉充电器放到阴凉处").as_bytes()));
-        } else if d.batt_pct <= 10 && !(d.charger_in != 0 && d.chg_volt_uv > 1000000) {
+        } else if d.batt_pct <= 10 && !battery::glance(d.charge.as_ref(), m.charge_write.as_ref(), d.charger_in, d.chg_volt_uv).plugged {
             self.banner_set(Some(tr("电量低，尽快充电").as_bytes()));
         } else {
             self.banner_set(None);
@@ -300,8 +302,8 @@ impl Ui {
             let strip = |s: &[u8]| -> Vec<u8> { s.strip_suffix(b"b").or_else(|| s.strip_suffix(b"B")).unwrap_or(s).to_vec() };
             let tight = cf!("↓%s↑%s", &strip(&dn2), &strip(&up2));
             let down = cf!("↓%s", &dn2);
-            // charging = charger_connect only: d.charging is a status code, truthy almost always
-            let chg = d.charger_in != 0 && d.chg_volt_uv > 1000000;
+            // the charging colour only while it charges: a stop on the charger is not that
+            let chg = battery::glance(d.charge.as_ref(), m.charge_write.as_ref(), d.charger_in, d.chg_volt_uv).charging;
             if d.batt_pct != self.c_pct || chg as i32 != self.c_chg {
                 self.c_pct = d.batt_pct;
                 self.c_chg = chg as i32;
@@ -334,6 +336,9 @@ impl Ui {
             self.ladder_paint();
         }
         self.system_paint();
+        if self.sub_visible(Sub::Battery) {
+            self.battery_paint();
+        }
         if periodic { self.charts_paint(core_silent); }
         self.sms_paint();
         if self.polled.alerts {
@@ -364,7 +369,6 @@ impl Ui {
             let a = &self.aux;
             let st = [a.w24 == 1 || a.w5 == 1, a.w24 == 1, a.w5 == 1, a.psm == 1, d.nfc_on != 0];
             let pool = a.pool.clone();
-            let dps = a.dps;
             let w = self.wifi.clone();
             for (i, &on) in st.iter().enumerate() {
                 super::cellular::sw_apply(w.sw[i], on);
@@ -374,8 +378,6 @@ impl Ui {
                 self.set_at(w.pool, 1, &pool);
             }
             let s = self.sys.clone();
-            super::cellular::sw_apply(s.dps_sw, dps == 1);
-            self.set(s.dps_st, if dps < 0 { "—" } else if dps != 0 { tr("已开启") } else { tr("已关闭") });
             // whichever of {this switch, the status-bar tap} was touched last
             super::cellular::sw_apply(s.speedunit_sw, self.conf.speed_bits);
             s.speedunit_st.set_text(if self.conf.speed_bits { "Mbps" } else { "MB/s" });

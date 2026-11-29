@@ -139,6 +139,16 @@ fn charge_limit() {
 }
 
 #[test]
+fn charge_override() {
+    // only a stop is ever saved (plugin/charge.rs); anything else is removed when read
+    use crate::plugin::charge::{Saved, saved_of, stop_text};
+    check("charge-override.json", |v| match saved_of(&v.to_string()) {
+        Saved::Stop => serde_json::from_str(&stop_text()).map_err(|e| e.to_string()),
+        other => Err(format!("{other:?}")),
+    });
+}
+
+#[test]
 fn sms_forward_config() {
     check("sms_forward.json", serde::<luyaz_sms_forward::SmsForwardConfig>);
 }

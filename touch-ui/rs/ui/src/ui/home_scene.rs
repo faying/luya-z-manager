@@ -4,10 +4,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 use super::home::{fmt_bytes_total, geo_short, mf_view, midcut, CELL_H, ROW_Y, SCENE_H, SCENE_Y};
-use super::{Sub, Ui, TAB_SYS, TAB_WIFI};
+use super::{Sub, Ui, TAB_WIFI};
 use crate::cf;
 use crate::clock;
-use crate::data::battery::{EST_CHARGING, EST_DISCHARGING, EST_REACHED};
+use crate::data::battery::{self, Est, Glance, EST_CHARGING, EST_DISCHARGING, EST_REACHED, TONE_GOOD, TONE_PLAIN, TONE_WARN};
 use crate::kit::{self, CARD_W, MARGIN};
 use crate::lang::{self, tr, trn};
 use crate::lv::{self, sys, Obj};
@@ -362,6 +362,69 @@ pub fn dur_short(m: i64) -> String {
     }
 }
 
+/// Home's battery cell: the big value (`low` = red) and the small line under it in a
+/// data::battery TONE_* colour. 72 px: the words here are the short ones.
+#[derive(Debug, PartialEq, Eq)]
+struct BattCell {
+    value: String,
+    low: bool,
+    sub: String,
+    tone: i32,
+}
+
+fn batt_cell(g: &Glance, pct: i32, temp: i32, est: Est) -> BattCell {
+    let said = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+    let eta = |kind: i32| (est.kind == kind && est.minutes > 0).then(|| dur_short(est.minutes));
+    let reason = g.reason.as_deref();
+    let low = pct < 20 && !g.charging;
+    let value = if low { format!("▲{pct}%") } else { format!("{pct}%") };
+    let cell = |value: String, sub: String, tone: i32| BattCell { value, low, sub, tone };
+    let mut c = if g.charging {
+        // an older core's estimate is all there is to say it is full
+        let full = match reason {
+            None => est.kind == EST_REACHED,
+            Some(_) => pct >= 100 || (est.kind == EST_REACHED && g.target >= 100),
+        };
+        // 「1h 20m」 with words around it does not fit: no space inside the time, and from 10 h
+        // the hours alone
+        let short = |d: String| match est.minutes {
+            600.. => format!("{}h", est.minutes / 60),
+            _ => d.replace(' ', ""),
+        };
+        let sub = match eta(EST_CHARGING).map(short) {
+            _ if full => tr("已充满").into(),
+            Some(d) if g.target < 100 => said(cf!(tr("%s到%d%%"), &d, g.target)),
+            Some(d) => said(cf!(tr("充电 %s满"), &d)),
+            None if reason == Some("full_once") => tr("充到 100%").into(),
+            None => tr("充电中").into(),
+        };
+        cell(value, sub, TONE_GOOD)
+    } else if let Some(r) = reason.filter(|&r| r != "unplugged") {
+        // stopped, or not known: why, in place of the time left
+        let (tone, head, _) = battery::state_words(r, false, est, g.target);
+        let short = match r {
+            "heat" => trc!("电池格", "因为热暂停"),
+            "manual" => trc!("电池格", "暂停到拔电"),
+            "other" => trc!("电池格", "已停充"),
+            "limit" => head.as_str(),
+            _ => trc!("电池格", "状态未知"),
+        };
+        cell(value, short.to_string(), tone)
+    } else {
+        match eta(EST_DISCHARGING) {
+            Some(d) if low => cell(value, said(cf!(tr("约 %s"), &d)), TONE_PLAIN),
+            None if low => cell(value, tr("尽快充电").into(), TONE_PLAIN),
+            Some(d) => cell(d, value, TONE_PLAIN),
+            None => cell(value, String::new(), TONE_PLAIN),
+        }
+    };
+    // a heat pause already says why it is warm
+    if temp >= BATT_WARM_C && reason != Some("heat") {
+        (c.sub, c.tone) = (said(cf!(tr("▲ 偏热 %d°C"), temp)), TONE_WARN);
+    }
+    c
+}
+
 /// how long it has been here, in the largest whole unit: 「40 分钟」「2 小时」「3 天」
 fn stay(secs: i64) -> String {
     let m = secs / 60;
@@ -526,7 +589,7 @@ impl Ui {
         let cw = (CARD_W - 2 * CELL_GAP) / 3;
         let mut x = MARGIN;
         let targets: [(Option<lv::EventCb>, usize); 3] =
-            [(Some(super::tab_go_cb), TAB_WIFI), (Some(super::tile_click_cb), Sub::Usage as usize), (Some(super::tab_go_cb), TAB_SYS)];
+            [(Some(super::tab_go_cb), TAB_WIFI), (Some(super::tile_click_cb), Sub::Usage as usize), (Some(super::tile_click_cb), Sub::Battery as usize)];
         for (i, (cb, user)) in targets.into_iter().enumerate() {
             let w = if i == 1 { CARD_W - 2 * CELL_GAP - 2 * cw } else { cw };
             let bx = kit::card(sc, x, ROW_Y, w, CELL_H);
@@ -875,37 +938,17 @@ impl Ui {
 
         // 电池
         self.set(cb.k, tr("电池"));
-        let pct = d.batt_pct;
-        // as System and the status bar say it: a charger with voltage (batt_charging can stay set on battery)
-        let charging = d.charger_in != 0 && d.chg_volt_uv > 1000000;
-        let (kind, mins) = (m.battery_kind, m.battery_min);
-        let (v, vcol, sub, scol): (String, u32, String, u32) = if charging {
-            let sub = match kind {
-                EST_CHARGING if mins > 0 => String::from_utf8_lossy(&cf!(tr("充电 %s满"), &dur_short(mins))).into_owned(),
-                EST_REACHED => tr("已充满").into(),
-                _ => tr("充电中").into(),
-            };
-            (format!("{pct}%"), th.t1, sub, th.ok_t)
-        } else if pct < 20 {
-            let sub = if kind == EST_DISCHARGING && mins > 0 {
-                String::from_utf8_lossy(&cf!(tr("约 %s"), &dur_short(mins))).into_owned()
-            } else {
-                tr("尽快充电").into()
-            };
-            (format!("▲{pct}%"), th.bad_t, sub, th.t2)
-        } else if kind == EST_DISCHARGING && mins > 0 {
-            (dur_short(mins), th.t1, format!("{pct}%"), th.t2)
-        } else {
-            (format!("{pct}%"), th.t1, String::new(), th.t2)
+        let g = battery::glance(d.charge.as_ref(), m.charge_write.as_ref(), d.charger_in, d.chg_volt_uv);
+        let est = Est { kind: m.battery_kind, minutes: m.battery_min };
+        let c = batt_cell(&g, d.batt_pct, d.batt_temp, est);
+        self.set(cb.v, &c.value);
+        kit::text_color(cb.v, if c.low { th.bad_t } else { th.t1 });
+        self.set(cb.s, &c.sub);
+        let scol = match c.tone {
+            TONE_GOOD => th.ok_t,
+            TONE_WARN => th.warn_t,
+            _ => th.t2,
         };
-        let (sub, scol) = if d.batt_temp >= BATT_WARM_C {
-            (String::from_utf8_lossy(&cf!(tr("▲ 偏热 %d°C"), d.batt_temp)).into_owned(), th.warn_t)
-        } else {
-            (sub, scol)
-        };
-        self.set(cb.v, &v);
-        kit::text_color(cb.v, vcol);
-        self.set(cb.s, &sub);
         kit::text_color(cb.s, scol);
 
         self.home_notice_paint();
@@ -993,6 +1036,103 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_battery_cell_says_why() {
+        crate::lang::set_en(false);
+        let est = |kind: i32, minutes: i64| Est { kind, minutes };
+        let none = est(battery::EST_UNKNOWN, 0);
+        let g = |reason: Option<&str>, charging: bool, target: i32| Glance {
+            plugged: reason != Some("unplugged"),
+            charging,
+            reason: reason.map(String::from),
+            target,
+        };
+        let say = |g: &Glance, pct: i32, temp: i32, e: Est| {
+            let c = batt_cell(g, pct, temp, e);
+            (format!("{}|{}", c.value, c.sub), c.low, c.tone)
+        };
+        // reason, charging, target, %, estimate → the two lines, red, colour
+        let table = [
+            // stopped never reads 充电中, whatever the estimate still says
+            (Some("heat"), false, 80, 78, est(EST_CHARGING, 40), "78%|因为热暂停", false, TONE_WARN),
+            (Some("manual"), false, 80, 78, est(EST_CHARGING, 40), "78%|暂停到拔电", false, TONE_WARN),
+            (Some("limit"), false, 80, 80, none, "80%|保持在 80%", false, TONE_GOOD),
+            (Some("other"), false, 80, 78, est(EST_DISCHARGING, 540), "78%|已停充", false, TONE_WARN),
+            (Some("manual"), false, 80, 12, none, "▲12%|暂停到拔电", true, TONE_WARN),
+            (Some("unknown"), false, 80, 78, est(EST_CHARGING, 40), "78%|状态未知", false, battery::TONE_NONE),
+            (Some("from_a_newer_core"), false, 80, 78, none, "78%|状态未知", false, battery::TONE_NONE),
+            (Some("none"), true, 100, 78, est(EST_CHARGING, 80), "78%|充电 1h20m满", false, TONE_GOOD),
+            (Some("none"), true, 80, 60, est(EST_CHARGING, 80), "60%|1h20m到80%", false, TONE_GOOD),
+            (Some("none"), true, 100, 5, est(EST_CHARGING, 599), "5%|充电 9h59m满", false, TONE_GOOD),
+            (Some("none"), true, 100, 5, est(EST_CHARGING, 635), "5%|充电 10h满", false, TONE_GOOD),
+            (Some("none"), true, 80, 60, none, "60%|充电中", false, TONE_GOOD),
+            (Some("none"), true, 80, 12, none, "12%|充电中", false, TONE_GOOD),
+            (Some("none"), true, 100, 100, none, "100%|已充满", false, TONE_GOOD),
+            (Some("none"), true, 100, 99, est(EST_REACHED, 0), "99%|已充满", false, TONE_GOOD),
+            // reached its limit but charging on is not full
+            (Some("none"), true, 80, 80, est(EST_REACHED, 0), "80%|充电中", false, TONE_GOOD),
+            (Some("full_once"), true, 100, 85, est(EST_CHARGING, 40), "85%|充电 40m满", false, TONE_GOOD),
+            (Some("full_once"), true, 100, 85, none, "85%|充到 100%", false, TONE_GOOD),
+            (Some("full_once"), true, 100, 100, none, "100%|已充满", false, TONE_GOOD),
+            // unplugged: the time left, as before
+            (Some("unplugged"), false, 80, 78, est(EST_DISCHARGING, 540), "9h|78%", false, TONE_PLAIN),
+            (Some("unplugged"), false, 80, 78, est(EST_CHARGING, 5), "78%|", false, TONE_PLAIN),
+            (Some("unplugged"), false, 80, 12, est(EST_DISCHARGING, 50), "▲12%|约 50m", true, TONE_PLAIN),
+            (Some("unplugged"), false, 80, 12, none, "▲12%|尽快充电", true, TONE_PLAIN),
+            // an older core: the lines from before the block
+            (None, true, 100, 78, est(EST_CHARGING, 40), "78%|充电 40m满", false, TONE_GOOD),
+            (None, true, 100, 80, est(EST_REACHED, 0), "80%|已充满", false, TONE_GOOD),
+            (None, true, 100, 100, none, "100%|充电中", false, TONE_GOOD),
+            (None, false, 100, 78, est(EST_DISCHARGING, 540), "9h|78%", false, TONE_PLAIN),
+            (None, false, 100, 12, none, "▲12%|尽快充电", true, TONE_PLAIN),
+        ];
+        for (reason, charging, target, pct, e, want, low, tone) in table {
+            assert_eq!(say(&g(reason, charging, target), pct, 31, e), (want.to_string(), low, tone), "{reason:?} {pct}");
+        }
+        // warm wins over every line but the heat pause's own
+        let warm = |r: Option<&str>, charging: bool| say(&g(r, charging, 80), 78, BATT_WARM_C, none).0;
+        assert_eq!(warm(Some("limit"), false), "78%|▲ 偏热 45°C");
+        assert_eq!(warm(Some("none"), true), "78%|▲ 偏热 45°C");
+        assert_eq!(warm(None, false), "78%|▲ 偏热 45°C");
+        assert_eq!(warm(Some("heat"), false), "78%|因为热暂停");
+    }
+
+    /// English has its own short words: 72 px, no wrap.
+    #[test]
+    fn the_battery_cell_in_english() {
+        crate::lang::set_en(true);
+        let est = |kind: i32, minutes: i64| Est { kind, minutes };
+        let none = est(battery::EST_UNKNOWN, 0);
+        let sub = |reason: Option<&str>, charging: bool, target: i32, pct: i32, temp: i32, e: Est| {
+            let g = Glance { plugged: reason != Some("unplugged"), charging, reason: reason.map(String::from), target };
+            batt_cell(&g, pct, temp, e).sub
+        };
+        let table = [
+            // to full, an hour and more: the longest of them
+            (Some("none"), true, 100, 78, est(EST_CHARGING, 80), "Full 1h20m"),
+            (Some("none"), true, 100, 5, est(EST_CHARGING, 599), "Full 9h59m"),
+            (Some("none"), true, 100, 5, est(EST_CHARGING, 635), "Full 10h"),
+            (Some("full_once"), true, 100, 78, est(EST_CHARGING, 80), "Full 1h20m"),
+            (None, true, 100, 78, est(EST_CHARGING, 80), "Full 1h20m"),
+            (Some("none"), true, 100, 78, est(EST_CHARGING, 40), "Full 40m"),
+            (Some("none"), true, 80, 60, est(EST_CHARGING, 80), "1h20m→80%"),
+            (Some("none"), true, 80, 5, est(EST_CHARGING, 635), "10h→80%"),
+            (Some("none"), true, 100, 78, none, "Charging"),
+            (Some("full_once"), true, 100, 78, none, "To 100%"),
+            (Some("none"), true, 100, 100, none, "Fully charged"),
+            (Some("limit"), false, 80, 80, none, "Held at 80%"),
+            (Some("manual"), false, 80, 78, none, "Till unplug"),
+            (Some("heat"), false, 80, 78, none, "Too hot"),
+            (Some("other"), false, 80, 78, none, "Stopped"),
+            (Some("unknown"), false, 80, 78, none, "Unknown"),
+        ];
+        for (reason, charging, target, pct, e, want) in table {
+            assert_eq!(sub(reason, charging, target, pct, 31, e), want, "{reason:?} {pct}");
+        }
+        assert_eq!(sub(Some("limit"), false, 80, 78, BATT_WARM_C, none), "▲ Warm 45°C");
+        assert_eq!(sub(Some("heat"), false, 80, 78, BATT_WARM_C, none), "Too hot");
+    }
 
     #[test]
     fn matched_wifi_and_judging() {

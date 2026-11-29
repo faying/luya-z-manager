@@ -1517,11 +1517,9 @@ pub struct Aux {
     pub w24: i32,
     pub w5: i32,
     pub psm: i32,
-    pub dps: i32,
     pub data: i32,
     pub roam: i32,
     pub pool: String,
-    pub hold_dps: u32,
     pub hold_data: u32,
     pub hold_roam: u32,
     pub hold_w24: u32,
@@ -1536,11 +1534,9 @@ impl Default for Aux {
             w24: -1,
             w5: -1,
             psm: -1,
-            dps: -1,
             data: -1,
             roam: -1,
             pool: String::new(),
-            hold_dps: 0,
             hold_data: 0,
             hold_roam: 0,
             hold_w24: 0,
@@ -1568,7 +1564,6 @@ impl Ui {
         let now = lv::tick_get();
         let a = &mut self.aux;
         if d.populated != 0 {
-            aux_take(&mut a.dps, &mut a.hold_dps, d.dps_mode, now);
             aux_take(&mut a.data, &mut a.hold_data, d.cell_data, now);
             aux_take(&mut a.roam, &mut a.hold_roam, d.cell_roam, now);
             a.pool.clear();

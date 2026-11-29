@@ -91,9 +91,10 @@ const B_DISPLAY: usize = 16;
 const B_HEAT: usize = 17;
 const B_WIFI_DFS: usize = 18;
 const B_CARDS: usize = 19;
-const B_COUNT: usize = 20;
+const B_CHARGE: usize = 20;
+const B_COUNT: usize = 21;
 const V2_NAMES: [&str; B_COUNT] =
-    ["signal", "battery", "charger", "live", "sms", "sms_list", "sim", "qos", "clients", "wlan", "nfc", "dhcp", "interfaces", "typec", "powerbank", "regress", "display", "heat", "wifi_dfs", "cards"];
+    ["signal", "battery", "charger", "live", "sms", "sms_list", "sim", "qos", "clients", "wlan", "nfc", "dhcp", "interfaces", "typec", "powerbank", "regress", "display", "heat", "wifi_dfs", "cards", "charge"];
 
 #[derive(Default, Clone)]
 struct Blk {
@@ -498,6 +499,7 @@ pub fn decode_snapshot(buf: &[u8]) -> Option<core_snapshot_t> {
         };
     }
     d.cards = section("cards").and_then(|s| cards(&s));
+    d.charge = section("charge").map(|s| super::battery::charge_of(&s));
     if let Some(s) = section("display") {
         d.display = Some(display(&s));
     }
@@ -911,6 +913,12 @@ impl CoreLink {
                 if r.has { &r.data } else { b"null" },
                 b"}",
             ]);
+        }
+        // charge: stale reads as not known, never as a core without the block (the screen then
+        // writes the stop straight to /control, which a core with the charge rules overturns)
+        let c = &self.blk[B_CHARGE];
+        if c.present {
+            cat(&[b",\"charge\":", if c.fresh { &c.data } else { b"{}" }]);
         }
         // display: only fresh (a card the core no longer hands in is gone)
         let dp = &self.blk[B_DISPLAY];

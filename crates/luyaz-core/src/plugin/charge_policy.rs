@@ -121,6 +121,8 @@ struct State {
     agent: VecDeque<Event>,
     /// owned: what u60d wrote itself
     writes: VecDeque<Event>,
+    /// heat care's "plugged" as last known (kept over a failed usb voltage read)
+    heat_plugged: Option<bool>,
 }
 
 /// What the loop asks the owner's executor to do (owned mode): the agent loop's three actions.
@@ -144,9 +146,10 @@ pub fn set_executor(tx: tokio::sync::mpsc::UnboundedSender<Job>) {
 }
 
 /// u60d takes the part over or gives it back: the loop starts again from "plug state unknown",
-/// as a restarted agent does, so the first look at a plugged-in charger enforces at once.
-pub fn set_owned(on: bool, file: &std::path::Path) -> bool {
-    if !charge::set_owned(on, file) {
+/// as a restarted agent does, so the first look at a plugged-in charger enforces at once (and the
+/// first fresh look at an unplugged one sends [`Job::Unplugged`], which ends a restored stop).
+pub fn set_owned(on: bool, file: &std::path::Path, override_file: &std::path::Path) -> bool {
+    if !charge::set_owned(on, file, override_file) {
         return false;
     }
     let mut g = lock();
@@ -173,6 +176,7 @@ fn load(dir: &std::path::Path) -> State {
         proposals: VecDeque::new(),
         agent: VecDeque::new(),
         writes: VecDeque::new(),
+        heat_plugged: None,
     }
 }
 
@@ -196,14 +200,20 @@ pub struct Observed {
     pub owned: bool,
 }
 
-/// Called after every battery or charger block read.
-pub fn tick(hub: &Hub) {
+/// What the battery and charger blocks give one tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HubInputs {
+    /// `charger_connect` != 0, while the charger block is fresh
+    pub connected: Option<bool>,
+    /// the fresh charger block's stop flag
+    pub stopped: Option<bool>,
+    /// both blocks fresh: `charger_connect` and the usb input voltage (`chg_uv`), else `None`
+    pub plug: Option<(Option<i64>, Option<i64>)>,
+}
+
+pub(crate) fn hub_inputs(hub: &Hub) -> HubInputs {
     let fresh = |name: &str| hub.view(name).filter(|v| !v.stale);
     let (battery, charger) = (fresh("battery"), fresh("charger"));
-    let revisions = (
-        hub.view("battery").map_or(0, |v| v.revision),
-        hub.view("charger").map_or(0, |v| v.revision),
-    );
     let connected = charger
         .is_some()
         .then(|| {
@@ -213,11 +223,105 @@ pub fn tick(hub: &Hub) {
                 .map(|v| v != 0)
         })
         .flatten();
-    // the agent: the charger block's value, a direct ubus read (false when that fails) otherwise
     let stopped = charger
         .as_ref()
-        .and_then(|c| c.data["direct_supply"]["enabled"].as_bool())
-        .unwrap_or(false);
+        .and_then(|c| c.data["direct_supply"]["enabled"].as_bool());
+    let plug = match (&battery, &charger) {
+        (Some(b), Some(_)) => Some((
+            b.data["charger_connect"].as_i64(),
+            b.data["chg_uv"].as_i64(),
+        )),
+        _ => None,
+    };
+    HubInputs {
+        connected,
+        stopped,
+        plug,
+    }
+}
+
+/// The hub side's inputs to `charge::state_of` (the `charge` block and battery_eta): "plugged" by
+/// the one rule, unknown unless both blocks are fresh (not the heat's, which keeps the last one).
+pub(crate) fn state_in(
+    i: &HubInputs,
+    capacity: Option<u8>,
+    limit: charge::Limit,
+    ovr: charge::Override,
+    heat_wants: bool,
+) -> charge::In {
+    charge::In {
+        plugged: i
+            .plug
+            .and_then(|(connect, uv)| charge::plugged_of(connect, uv)),
+        stopped: i.stopped,
+        capacity,
+        limit,
+        ovr,
+        heat_wants,
+    }
+}
+
+/// The `charge` block's data.
+pub(crate) fn block_of(i: &charge::In, owned: bool) -> serde_json::Value {
+    crate::contract::value(&crate::contract::Charge {
+        owned,
+        plugged: i.plugged,
+        r#override: i.ovr.as_str().to_string(),
+        reason: charge::state_of(i).as_str().to_string(),
+        limit_enabled: i.limit.enabled,
+        limit: i.limit.limit.into(),
+        hysteresis: i.limit.hysteresis.into(),
+    })
+}
+
+/// The `charge` block now, worked out every round (no cache): the hub's battery and charger
+/// blocks and the battery % from sysfs.
+pub fn report(hub: &Hub) -> serde_json::Value {
+    let (limit, ovr) = charge::current();
+    let capacity = std::fs::read_to_string(crate::state::host_path(
+        "/sys/class/power_supply/battery/capacity",
+    ))
+    .ok()
+    .and_then(|s| s.trim().parse().ok());
+    let heat_wants = crate::heat::wants_pause();
+    block_of(
+        &state_in(&hub_inputs(hub), capacity, limit, ovr, heat_wants),
+        charge::owned(),
+    )
+}
+
+/// Heat care's "plugged" (`charge::plugged_of`): charger_connect can read 1 with nothing plugged
+/// in on this hardware, so a real input voltage too. A stopped or limit-held charger still reads
+/// ~5.2 V on the usb input (T1: only `online` and the current drop), so no exception for
+/// "stopped". A failed voltage read gives 0: with charger_connect still 1 the last known answer
+/// stays (else the heat pause would let go for one read). Either block stale: unknown.
+pub(crate) fn heat_plugged_of(
+    plug: Option<(Option<i64>, Option<i64>)>,
+    last: Option<bool>,
+) -> Option<bool> {
+    let (connect, uv) = plug?;
+    match charge::plugged_of(connect, uv) {
+        Some(p) => Some(p),
+        None if connect == Some(1) && uv.is_none_or(|v| v == 0) => last,
+        None => None,
+    }
+}
+
+/// Called after every battery or charger block read.
+pub fn tick(hub: &Hub) {
+    let revisions = (
+        hub.view("battery").map_or(0, |v| v.revision),
+        hub.view("charger").map_or(0, |v| v.revision),
+    );
+    let HubInputs {
+        connected,
+        stopped: stopped_flag,
+        plug,
+    } = hub_inputs(hub);
+    // a restore pending since start: only a fresh flag decides (before the override is read)
+    charge::settle_pending(stopped_flag);
+    // the agent: the charger block's value, a direct ubus read (false when that fails) otherwise
+    let stopped = stopped_flag.unwrap_or(false);
     let sys = |f: &str| {
         std::fs::read_to_string(crate::state::host_path(&format!(
             "/sys/class/power_supply/battery/{f}"
@@ -230,12 +334,14 @@ pub fn tick(hub: &Hub) {
     let discharging = sys("status")
         .map(|s| s.trim() == "Discharging")
         .unwrap_or(false);
-    // heat care's "plugged": charger_connect can read 1 with nothing plugged in on this hardware,
-    // so a real input voltage too, or charging stopped (direct supply drops the input to 0)
-    let volt = battery.as_ref().and_then(|b| b.data["chg_uv"].as_i64());
-    let heat_plugged = connected.map(|c| c && (stopped || volt.is_some_and(|v| v > 1_000_000)));
-    let (limit, manual_override) = charge::current();
+    // (The plug edges below stay on charger_connect alone: T1 found its 1→0 reliable, and a
+    // voltage dip must not end a manual stop.)
+    let (limit, ovr) = charge::current();
     let mut g = lock();
+    let heat_plugged = heat_plugged_of(plug, g.heat_plugged);
+    if heat_plugged.is_some() {
+        g.heat_plugged = heat_plugged;
+    }
     let changed = g.revisions != revisions;
     g.revisions = revisions;
     let now = g.t0.elapsed().as_secs_f64();
@@ -250,7 +356,7 @@ pub fn tick(hub: &Hub) {
             owned: charge::owned(),
         },
         limit,
-        manual_override,
+        ovr.is_on(),
         now,
         wall_now(),
     );
@@ -466,7 +572,7 @@ pub fn check(dir: &std::path::Path) -> (Value, bool) {
 /// The policy's status and what it did (the charge test reads it).
 #[cfg(test)]
 pub fn debug() -> Value {
-    let (limit, manual_override) = charge::current();
+    let (limit, ovr) = charge::current();
     let g = lock();
     let now = g.t0.elapsed().as_secs_f64();
     let (matched, agent_only, shadow_only) = compare(&g.proposals, &g.agent, now);
@@ -474,7 +580,7 @@ pub fn debug() -> Value {
     let more = json!({
         "owner": if charge::owned() { "u60d" } else { "agent" },
         "writes": g.writes.iter().rev().take(20).collect::<Vec<_>>(),
-        "limit": {"enabled": limit.enabled, "limit": limit.limit, "hysteresis": limit.hysteresis, "manual_override": manual_override},
+        "limit": {"enabled": limit.enabled, "limit": limit.limit, "hysteresis": limit.hysteresis, "manual_override": ovr.is_on(), "override": ovr.as_str()},
         "proposals": g.proposals.len(),
         "agent_writes": g.agent.len(),
         "matched": matched,

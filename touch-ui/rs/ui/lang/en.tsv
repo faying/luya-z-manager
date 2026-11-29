@@ -328,10 +328,8 @@ tailscale|节点	Peers
 现在插的是普通 SIM 卡，没有 eSIM 配置。换成 eSIM 卡后可以在这里切换。	This is a regular SIM with no eSIM profiles; insert an eSIM card to switch profiles here
 现在：%s	Now: %s
 电池	Battery
-电池与负载	Battery & load
 电池过热，拔掉充电器放到阴凉处	Battery hot; unplug the charger and move somewhere cool
 电源	Power
-停止充电	Stop charging
 电源键：短按 亮屏/息屏  长按 电源菜单\n回到这里：长按屏幕右下角 3 秒	Power key: tap for screen, hold for menu\nBack here: hold bottom-right corner 3 s
 电量低，尽快充电	Battery low; charge soon
 登录管理后台失败（密码不对？）	Admin login failed (wrong password?)
@@ -830,7 +828,7 @@ route|节点	Node
 情景关的	By scenario
 今日	Today
 月 %s	Month %s
-充电 %s满	Full in %s
+充电 %s满	Full %s
 约 %s	About %s
 尽快充电	Charge soon
 ▲ 偏热 %d°C	▲ Warm %d°C
@@ -1115,3 +1113,37 @@ eSIM 正在操作，等它结束再试	An eSIM change is running; try later
 没读成，其他都没变	Not read; nothing changed
 正在读取，等它做完	Reading; wait for it to finish
 点一下重新读取	tap to read again
+电池与充电	Battery & charging
+充电上限	Charge limit
+这次充到 100%	To 100% this time
+暂停充电到拔电	Pause until unplugged
+停止充电（直到手动关闭）	Stop charging (stays off)
+读数	Readings
+温度	Temperature
+充电器 %s	Charger %s
+等待确认	Confirming…
+状态未知	State unknown
+没改成：%s	Not changed: %s
+上一项还没改完，稍等	Still on the last change; wait
+现在就是 %d%%	Already %d%%
+未接电源	Not plugged in
+因为热暂停	Paused: too hot
+暂停到拔电	Off until unplugged
+保持在 %d%%	Held at %d%%
+已停充	Charging stopped
+读不到充电状态	Charge state unread
+没有停充	Not stopped
+自定义 %d%%	Custom %d%%
+到上限后停充，降到 %d%% 再充	Stops at the limit, resumes at %d%%
+没设上限，插着电会一直充到满	No limit: charges to full while plugged in
+热保护暂停中，降温后开始充	Paused while hot; starts once cool
+拔电后自动失效	Ends when unplugged
+数据服务回了错误	Data service error
+充电|当前	Now
+负载	Load
+电池格|因为热暂停	Too hot
+电池格|暂停到拔电	Till unplug
+电池格|已停充	Stopped
+电池格|状态未知	Unknown
+充到 100%	To 100%
+%s到%d%%	%s→%d%%

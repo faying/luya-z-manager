@@ -79,7 +79,9 @@ pub fn for_job(j: &Value) -> Option<Say> {
         "done" => match reason {
             "no_data" => Some(CHECK_APN),
             "identity_stuck" => Some(GAVE_UP),
-            "inactive_slot" => Some(AFTER_RESTART),
+            // the card switched, the card lock then went bad: no reset, so after a restart
+            // (luyaz-esim, esim-card-guard.md §1)
+            "inactive_slot" | "card_lock" => Some(AFTER_RESTART),
             _ => Some(RECOVERED),
         },
         "error" if reason == "cancelled" => None,
@@ -140,6 +142,7 @@ mod tests {
         );
         assert_eq!(job("done", "", ""), Some("已恢复"));
         assert_eq!(job("done", "inactive_slot", ""), Some("这张卡重启设备后生效"));
+        assert_eq!(job("done", "card_lock", ""), Some("这张卡重启设备后生效"));
         assert_eq!(job("done", "no_data", ""), Some("可能要查 APN"));
         assert_eq!(job("done", "identity_stuck", ""), Some(GAVE_UP.zh));
         assert_eq!(job("error", "card_busy", "x"), Some(GAVE_UP.zh));

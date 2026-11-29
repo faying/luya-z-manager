@@ -134,7 +134,19 @@ function chargeControl(): ChargeControl {
     charge_limit: limit.limit,
     hysteresis: limit.hysteresis,
     manual_override: limit.manual_override,
+    override: limit.manual_override ? "stop" : "none",
+    plugged: chargerConnected(),
+    reason: chargeReason(),
   } satisfies ChargeControl;
+}
+
+/** luyaz-core plugin/charge.rs `state_of`, without heat and ③ (fake-agent.mjs `/__lw/charge` fakes those). */
+function chargeReason(): string {
+  if (!chargerConnected()) return "unplugged";
+  if (!chargingStopped()) return "none";
+  if (limit.manual_override) return "manual";
+  if (limit.enabled && (battery.battery_capacity ?? 0) > limit.limit - limit.hysteresis) return "limit";
+  return "other";
 }
 
 /** luyaz-core api/sys_reads.rs battery: sysfs battery + usb. Charging stops cut the USB input to 0. */
@@ -282,6 +294,9 @@ export const routes: Route[] = [
     handler: (ctx: Ctx) => {
       if (!isObject(ctx.body)) return fail("invalid JSON", 400);
       const b = ctx.body;
+      if (b.charging_stopped === true && !chargerConnected()) {
+        return { status: 409, error: "没插电，不用停充", errorEn: "not plugged in" };
+      }
       if (typeof b.charging_stopped === "boolean") {
         setCharging(!b.charging_stopped);
         limit.manual_override = b.charging_stopped;

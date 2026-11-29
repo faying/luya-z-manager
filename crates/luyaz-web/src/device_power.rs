@@ -46,6 +46,8 @@ use crate::i18n::Lang;
 use crate::pages::{Shared, StreamQuery, split_leaves};
 use crate::write;
 
+mod charge_state;
+
 pub const PATH: &str = "/router/device";
 const CHARGE: &str = "/api/device/charge-control";
 const POWER_SAVE: &str = "/api/device/power-save";
@@ -156,6 +158,8 @@ pub struct Row {
 pub struct ModeRow {
     pub key: &'static str,
     pub label: &'static str,
+    /// 「当前 · …」, its own line above what the switch does.
+    pub now: Option<String>,
     pub sub: String,
     pub on: Option<bool>,
     pub disabled: bool,
@@ -215,6 +219,35 @@ fn cap_known(c: &Value) -> bool {
         && c["battery_status"].as_str().is_none_or(str::is_empty))
 }
 
+/// A state word inside a sentence ("Battery 80%, held at 80%").
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_lowercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// "Status: Charging, Charge limit 80%".
+fn facts(c: &Value, l: Lang) -> String {
+    let mut parts = Vec::new();
+    if let Some(b) = c["battery_status"].as_str().filter(|b| !b.is_empty()) {
+        parts.push(match l {
+            Lang::En => format!("Status: {}", status_word(b, l)),
+            Lang::Zh => format!("状态：{}", status_word(b, l)),
+        });
+    }
+    let limit = int(&c["charge_limit"]).unwrap_or(0);
+    parts.push(if c["charge_limit_enabled"].as_bool() == Some(true) {
+        match l {
+            Lang::En => format!("Charge limit {limit}%"),
+            Lang::Zh => format!("充电上限 {limit}%"),
+        }
+    } else {
+        l.pick("No charge limit", "没有充电限制").into()
+    });
+    parts.join(l.pick(", ", "，"))
+}
+
 /// The status block from `charge-control`.
 fn status(g: &Got, l: Lang) -> (&'static str, String, Option<String>, Option<String>, bool) {
     let s = &g.charge;
@@ -245,7 +278,15 @@ fn status(g: &Got, l: Lang) -> (&'static str, String, Option<String>, Option<Str
     let limit_on = c["charge_limit_enabled"].as_bool() == Some(true);
     let limit = int(&c["charge_limit"]).unwrap_or(0);
     let hyst = int(&c["hysteresis"]).unwrap_or(0);
-    let (mut tone, state, reason) = if c["charging_stopped"].as_bool() == Some(true) {
+    let (mut tone, state, reason) = if let Some(s) = charge_state::say(c, l) {
+        let state = match l {
+            _ if !known => s.head,
+            Lang::En => format!("Battery {cap}, {}", lower_first(&s.head)),
+            Lang::Zh => format!("电量 {cap} · {}", s.head),
+        };
+        let tone = if !known && s.tone == "ok" { "warn" } else { s.tone };
+        (tone, state, s.detail)
+    } else if c["charging_stopped"].as_bool() == Some(true) {
         (
             "warn",
             match l {
@@ -274,22 +315,7 @@ fn status(g: &Got, l: Lang) -> (&'static str, String, Option<String>, Option<Str
         } else {
             l.pick("Battery level not readable", "读不到电量").into()
         };
-        let mut parts = Vec::new();
-        if let Some(b) = c["battery_status"].as_str().filter(|b| !b.is_empty()) {
-            parts.push(match l {
-                Lang::En => format!("Status: {}", status_word(b, l)),
-                Lang::Zh => format!("状态：{}", status_word(b, l)),
-            });
-        }
-        parts.push(if limit_on {
-            match l {
-                Lang::En => format!("Charge limit {limit}%"),
-                Lang::Zh => format!("充电上限 {limit}%"),
-            }
-        } else {
-            l.pick("No charge limit", "没有充电限制").into()
-        });
-        (if known { "ok" } else { "warn" }, state, parts.join(l.pick(", ", "，")))
+        (if known { "ok" } else { "warn" }, state, facts(c, l))
     };
     let stale = s.stale();
     if stale {
@@ -465,10 +491,18 @@ fn mode_rows(g: &Got, l: Lang) -> (Vec<ModeRow>, Option<String>) {
     let reading = l.pick("Reading…", "正在读取…");
     let ps = g.ps.v.as_ref().map(|v| flag(&v["power_saver_mode"]));
     let fb = g.fb.v.as_ref().map(|v| flag(&v["fast_boot"]));
+    // the core can't say the charge state (its `charging_stopped` is only a false then): like a
+    // setting the device didn't report
+    let dps = c.filter(|c| c["reason"] != "unknown");
     let rows = vec![
         ModeRow {
             key: "dps",
             label: l.pick("Stop charging", "停止充电"),
+            // the switch is on for the limit's and the heat's stops too: say which it is
+            now: c.and_then(|c| charge_state::say(c, l)).map(|s| match l {
+                Lang::En => format!("Now · {}", s.head),
+                Lang::Zh => format!("当前 · {}", s.head),
+            }),
             sub: if c.is_none() {
                 reading.into()
             } else {
@@ -478,12 +512,13 @@ fn mode_rows(g: &Got, l: Lang) -> (Vec<ModeRow>, Option<String>) {
                 )
                 .into()
             },
-            on: c.map(|c| c["charging_stopped"].as_bool() == Some(true)),
-            disabled: c.is_none() || g.charge.stale(),
+            on: dps.map(|c| c["charging_stopped"].as_bool() == Some(true)),
+            disabled: dps.is_none() || g.charge.stale(),
         },
         ModeRow {
             key: "ps",
             label: l.pick("Power-save mode", "省电模式"),
+            now: None,
             sub: match (&ps, &g.ps.err) {
                 (None, None) => reading.into(),
                 (Some(None), _) => l
@@ -497,6 +532,7 @@ fn mode_rows(g: &Got, l: Lang) -> (Vec<ModeRow>, Option<String>) {
         ModeRow {
             key: "fb",
             label: l.pick("Fast boot", "快速启动"),
+            now: None,
             sub: match (&fb, &g.fb.err) {
                 (None, None) => reading.into(),
                 (Some(None), _) => l
@@ -1095,6 +1131,45 @@ fn mode_key(k: &str) -> Option<&'static str> {
     ["dps", "ps", "fb"].into_iter().find(|x| *x == k)
 }
 
+/// What the 停止充电 confirm says. A core with `override` ends the stop on unplug; its resume
+/// beats a heat pause (not at the critical level).
+fn dps_what(cur: &Value, on: bool, l: Lang) -> String {
+    if on {
+        return if cur["override"].is_string() {
+            l.pick(
+                "The charger input is cut and the battery runs the device, so the level drops even when plugged in. Ends when unplugged, or when you change the charge limit; until then the limit stays out of it.",
+                "切断充电输入，设备改用电池供电，插着电电量也会往下掉。拔电后自动失效，改充电上限也会结束；在那之前上限不会来接管。",
+            )
+        } else {
+            l.pick(
+                "The charger input is cut and the battery runs the device, so the level drops even when plugged in. The charge limit stays out of it until you change the limit.",
+                "切断充电输入，设备改用电池供电，插着电电量也会往下掉。改充电上限之前，上限不会来接管。",
+            )
+        }
+        .into();
+    }
+    let back: String = if cur["charge_limit_enabled"].as_bool() == Some(true) {
+        let lim = int(&cur["charge_limit"]).unwrap_or(0);
+        match l {
+            Lang::En => format!("The charger input comes back. The charge limit is on: above {lim}% it stops charging again by itself."),
+            Lang::Zh => format!("恢复充电输入。充电上限开着：电量在 {lim}% 以上时它会自己再停充。"),
+        }
+    } else {
+        l.pick(
+            "The charger input comes back and the battery charges again.",
+            "恢复充电输入，电池接着充电。",
+        )
+        .into()
+    };
+    if cur["reason"] != "heat" {
+        return back;
+    }
+    match l {
+        Lang::En => format!("Charging is paused because of heat: resuming overrides that until unplugged (when too hot it still stops). {back}"),
+        Lang::Zh => format!("现在是因为热暂停：恢复会压过热暂停，直到拔电（过热时仍会停充）。{back}"),
+    }
+}
+
 pub async fn mode_ask(
     State(app): State<Shared>,
     Query(q): Query<ModeQ>,
@@ -1128,25 +1203,7 @@ pub async fn mode_ask(
     let (action, what) = match k {
         "dps" => (
             on_off(l, q.on, "stop charging", "charge again", "停止充电", "恢复充电"),
-            if q.on {
-                l.pick(
-                    "The charger input is cut and the battery runs the device, so the level drops even when plugged in. The charge limit stays out of it until you change the limit.",
-                    "切断充电输入，设备改用电池供电，插着电电量也会往下掉。改充电上限之前，上限不会来接管。",
-                )
-                .into()
-            } else if cur["charge_limit_enabled"].as_bool() == Some(true) {
-                let lim = int(&cur["charge_limit"]).unwrap_or(0);
-                match l {
-                    Lang::En => format!("The charger input comes back. The charge limit is on: above {lim}% it stops charging again by itself."),
-                    Lang::Zh => format!("恢复充电输入。充电上限开着：电量在 {lim}% 以上时它会自己再停充。"),
-                }
-            } else {
-                l.pick(
-                    "The charger input comes back and the battery charges again.",
-                    "恢复充电输入，电池接着充电。",
-                )
-                .into()
-            },
+            dps_what(&cur, q.on, l),
         ),
         "ps" => (
             on_off(l, q.on, "turn power-save on", "turn power-save off", "打开省电模式", "关闭省电模式"),

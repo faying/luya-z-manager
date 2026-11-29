@@ -82,9 +82,10 @@ good	system	Debug page
 *	system	Light
 *	system	Dark
 *	system	Auto
-*	system	Battery & load
-*	system	Battery
-*	system	Charger
+# 11-28: the battery readings and Stop charging moved to Battery & charging
+# (docs/designs/touch-battery-charging.md); System has the one way in, Load keeps CPU, memory, uptime.
+*	system	Battery & charging
+*	system	Load
 *	system	CPU
 *	system	Memory
 *	system	Uptime
@@ -94,18 +95,14 @@ good	system	Debug page
 *	system	USB
 *	system	Health
 *	system	Switches
-*	system	Stop charging
 *	system	Status bar speed in Mbps
 *	system	Switch to stock UI
-good	system	78% · 33°C 4.05V -349mA
-good	system	Unplugged
 good	system	74% · 1184M / 1590M
 good	system	9h 00m
 good	system	BD_CNMU5250V1.0.0B27
 good	system	4901********518
 good	system	Debug off
 good	system	OpenWrt 23.05.4
-full-charging	system	4.67V 1203mA
 *	wifi	Hotspot
 *	wifi	Security
 *	wifi	Password
@@ -375,9 +372,6 @@ us	home	T-Mobile · 5G SA · Roaming
 jp	home	4G+
 jp	home	SoftBank · 4G LTE-A · Roaming
 nosignal	home	SOS
-full-charging	system	Fully charged
-weak	system	At limit; charging paused
-core-down	system	Estimate
 bandlock	lock	n78
 bandlock	lock	B3
 bandlock	lock	n41

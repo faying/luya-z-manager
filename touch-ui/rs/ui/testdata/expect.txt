@@ -100,9 +100,10 @@ good	system	调试页
 *	system	浅色
 *	system	深色
 *	system	自动
-*	system	电池与负载
-*	system	电池
-*	system	充电器
+# 11-28: the battery readings and 停止充电 moved to 电池与充电 (docs/designs/touch-battery-charging.md);
+# 系统 has the one way in, and 负载 keeps CPU, memory and uptime.
+*	system	电池与充电
+*	system	负载
 *	system	CPU
 *	system	内存
 *	system	运行
@@ -112,12 +113,9 @@ good	system	调试页
 *	system	USB
 *	system	健康
 *	system	开关
-*	system	停止充电
 *	system	状态栏网速用 Mbps
 *	system	切换到原厂界面
 *	system	电源键：短按 亮屏/息屏  长按 电源菜单
-good	system	78% · 33°C 4.05V -349mA
-good	system	未接入
 good	system	占用 15% · 42°C
 good	system	74% · 1184M / 1590M
 good	system	9h00m
@@ -126,7 +124,6 @@ good	system	4901********518
 good	system	调试关闭
 good	system	一切正常
 good	system	OpenWrt 23.05.4
-full-charging	system	4.67V 1203mA
 *	wifi	热点
 *	wifi	加密
 *	wifi	密码
@@ -490,13 +487,6 @@ abroad	home	中華電信 · 5G SA · 漫游
 nosignal	home	SOS
 nosvc	home	无服务
 nosvc	home	正在搜网，换个位置试试
-# 电池预估
-good	system	约可用 14 小时 51 分
-lowbat	system	约可用 1 小时 32 分
-full-charging	system	已充满
-weak	system	已到上限，暂停充电
-long-names	system	约 3 小时 18 分充到 80%
-core-down	system	预估
 bandlock	lock	n78
 bandlock	lock	B3
 bandlock	lock	n41

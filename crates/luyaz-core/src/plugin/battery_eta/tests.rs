@@ -223,3 +223,81 @@ fn power_now_gives_the_level_and_plug_only_when_known() {
     assert_eq!(now_of(Some(40), None), json!({"pct": 40}));
     assert_eq!(now_of(Some(104), Some(false)), json!({"pct": 100, "plugged": false}));
 }
+
+/// What the host feeds: "held at the limit" is the stop reason (`limit`), not any stop with the
+/// limit on; "to 100 % this time" is no limit, so the target is 100.
+#[test]
+fn held_at_limit_and_full_once_from_the_hub() {
+    use crate::block::{BlockSpec, NoSink};
+    use serde_json::json;
+    use std::time::Duration;
+    let hub = Hub::new(
+        vec![
+            BlockSpec::new(
+                "battery",
+                "zwrt_bsp.battery",
+                "list",
+                Duration::from_secs(5),
+            ),
+            BlockSpec::new(
+                "charger",
+                "zwrt_bsp.charger",
+                "list",
+                Duration::from_secs(5),
+            ),
+        ],
+        Box::new(NoSink),
+    );
+    let now = tokio::time::Instant::now();
+    hub.record(
+        "battery",
+        Ok(json!({"charger_connect": 1, "chg_uv": 5_210_000})),
+        now,
+    );
+    hub.record(
+        "charger",
+        Ok(json!({"direct_supply": {"enabled": true}})),
+        now,
+    );
+    let limit = Limit {
+        enabled: true,
+        limit: 80,
+        hysteresis: 5,
+    };
+    let read = |soc: i64, ovr: Override, heat: bool| {
+        reading_of(&hub, limit, ovr, heat, |f| match f {
+            "capacity" => Some(soc),
+            "current_now" => Some(if soc < 100 { 2_000_000 } else { 0 }),
+            "charge_full" => Some(11_000_000),
+            _ => None,
+        })
+    };
+    // the report's kind and target for one reading
+    let report = |r: &Reading| {
+        let out = Tracker::new().feed(r, 0.0, 1, &mut |i| p::estimate(i));
+        (out.kind, out.target_pct)
+    };
+    let r = read(79, Override::None, false);
+    assert_eq!(r.held_at_limit, Some(true));
+    assert_eq!(report(&r), (Kind::PausedAtLimit, 80));
+    // stopped by the heat, by ④, or at the band's bottom: not held at the limit
+    for (soc, ovr, heat) in [
+        (79, Override::None, true),
+        (79, Override::Stop, false),
+        (75, Override::None, false),
+    ] {
+        let r = read(soc, ovr, heat);
+        assert_eq!(r.held_at_limit, Some(false), "{soc} {ovr:?} {heat}");
+        assert_ne!(report(&r).0, Kind::PausedAtLimit, "{soc} {ovr:?} {heat}");
+    }
+    // ③: under, over the limit and full: the target is 100, never paused at the limit
+    for (soc, kind) in [
+        (79, Kind::ChargingEta),
+        (81, Kind::ChargingEta),
+        (100, Kind::ReachedTarget),
+    ] {
+        let r = read(soc, Override::FullOnce, false);
+        assert_eq!((r.limit_enabled, r.held_at_limit), (false, Some(false)));
+        assert_eq!(report(&r), (kind, 100), "{soc}");
+    }
+}

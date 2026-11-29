@@ -53,6 +53,8 @@ pub struct Activity {
     pub ladder: bool,
     /// 系统 (the battery estimate)
     pub sys: bool,
+    /// 电池与充电 (the battery estimate)
+    pub battery: bool,
     /// 健康与告警
     pub alerts: bool,
     /// 网络诊断
@@ -181,6 +183,11 @@ pub trait Source {
     /// 「检查更新」 (component versions)
     fn versions_check(&mut self);
     fn esim_select(&mut self, card: usize, i: usize) -> i32;
+    /// 电池与充电: one write (a PUT on its own thread; the direct stop through /control). The
+    /// model's `charge_write` follows it. false = one is still out, nothing sent.
+    fn charge_ask(&mut self, ask: crate::data::battery::Ask) -> bool;
+    /// 电池与充电 opened: ended messages go
+    fn charge_dismiss(&mut self) {}
     /// 重新读取卡槽 n (an off slot of a dual-slot unit): the request goes out on its own
     /// thread; false = it could not be sent
     fn sim_reread(&mut self, slot: i32) -> bool;

@@ -68,7 +68,6 @@ async function own(p) {
   ok(rows >= 9, `battery details: ${rows} rows`);
   const bt = await txt(p, "#dc-battery");
   ok(/预估/.test(bt) && /电压/.test(bt) && /健康度/.test(bt) && /循环次数/.test(bt) && /满充 \/ 设计容量/.test(bt), "battery rows named");
-  ok(/当前电量/.test(await txt(p, "#dc-cap")), `capacity row: ${await txt(p, "#dc-cap")}`);
 
   // ---- the charge-limit draft ----
   ok(await p.locator("#dc-form [role=switch]").getAttribute("aria-checked") === "false", "limit starts off");
@@ -135,7 +134,7 @@ async function own(p) {
     ok(done.test(await area(p, "dc-mode")), `${k}: ${await area(p, "dc-mode")}`);
     await p.waitForFunction((key) => document.querySelector(`#dc-modes button[aria-labelledby="dc-m-${key}"]`)?.getAttribute("aria-checked") === "true", k, { timeout: 12000 }).catch(() => {});
     ok(await s.getAttribute("aria-checked") === "true", `${k}: the switch shows the device value (on)`);
-    if (k === "dps") ok(/已停止充电/.test(await txt(p, "#dc-status .nd-status__state")), `dps: status says stopped: ${await txt(p, "#dc-status .nd-status__state")}`);
+    if (k === "dps") ok(/暂停到拔电/.test(await txt(p, "#dc-status .nd-status__state")), `dps: status says stopped: ${await txt(p, "#dc-status .nd-status__state")}`);
     await s.click();
     await p.waitForSelector("#dc-mode-op .nd-confirm");
     await p.click("#dc-mode-op .nd-btn--confirm");

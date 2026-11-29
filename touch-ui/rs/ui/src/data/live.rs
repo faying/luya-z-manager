@@ -5,7 +5,7 @@
 use super::core_api::CoreApi;
 use super::background::{Cached, Task};
 use super::alerts::Alerts;
-use super::battery::BatteryEst;
+use super::battery::{Ask, BatteryEst, ChargeCtl, CHARGE_PATH};
 use super::landing::Landing;
 use super::usage::Usage;
 use super::latency::DirectLat;
@@ -57,6 +57,9 @@ pub struct Live {
     aux: Option<Task<(i32, i32, i32)>>,
     /// 重新读取卡槽: the one request out
     reread: Option<Task<(i32, String)>>,
+    /// 电池与充电's write and the PUT out for it
+    charge: ChargeCtl,
+    charge_put: Option<Task<super::core_api::Reply>>,
     pub bl: Backlight,
     pub key: Key,
 }
@@ -85,6 +88,8 @@ impl Live {
             chill: Cached::new(Chill::default()),
             aux: None,
             reread: None,
+            charge: ChargeCtl::default(),
+            charge_put: None,
             bl: Backlight::init(),
             key,
         }
@@ -208,6 +213,7 @@ impl Live {
             battery_est: Some(self.bat.text().into()),
             battery_kind: self.bat.est().kind,
             battery_min: self.bat.est().minutes,
+            charge_write: self.charge.view(),
             versions: self.vers.rows().to_vec(),
             versions_checked: Some(self.vers.checked().into()),
             landing: self.landing.get().cloned(),
@@ -225,6 +231,26 @@ impl Live {
             boot_s: util::boot_s(),
             now: util::wall(),
         }
+    }
+
+    /// The PUT's answer if it is in, then the write against the newest snapshot.
+    fn charge_step(&mut self, d: &ui_model::core_snapshot_t) {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(task) = &self.charge_put {
+            let reply = match task.take() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Disconnected) => Some((0, None)),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some((status, body)) = reply {
+                self.charge_put = None;
+                self.charge.answered(status, body.as_deref(), d.charge.as_ref(), util::mono_ms());
+            }
+        }
+        let notice = self.core.notice(NOTICE_MS);
+        // before core has answered the empty snapshot's 0 is no reading
+        let dps = if d.populated != 0 { d.dps_mode } else { -1 };
+        self.charge.tick(d.charge.as_ref(), dps, notice.as_ref(), util::mono_ms());
     }
 
     /// POST /control journal.list, read at once.
@@ -269,7 +295,9 @@ impl Source for Live {
         let diag = a.diag;
         p.diagnose = self.diag.poll(move |s| s.poll(&mut ag, diag) as u32) != 0;
         // The main loop establishes core in the background. Never retry synchronously here.
-        if !self.core.refresh().0 { return p; }
+        let (up, snap) = self.core.refresh();
+        self.charge_step(&snap);
+        if !up { return p; }
         let version = self.core.version();
         if a.lit && !self.core.silent() {
             p.screen = self.sf.poll(move |s| s.poll(version) as u32) != 0;
@@ -309,7 +337,7 @@ impl Source for Live {
         let mut ag = self.agent.clone();
         let sys = a.sys;
         // Home's battery cell: time left / to full
-        let bat_on = sys || (a.home && a.lit);
+        let bat_on = sys || a.battery || (a.home && a.lit);
         p.battery = self.bat.poll(move |s| s.poll(&mut ag, bat_on) as u32) != 0;
         let mut ag = self.agent.clone();
         p.versions = self.vers.poll(move |s| s.poll(&mut ag, sys) as u32) != 0;
@@ -448,6 +476,32 @@ impl Source for Live {
     }
     fn esim_select(&mut self, card: usize, i: usize) -> i32 {
         self.esim.select(&mut self.agent, card, i)
+    }
+    fn charge_ask(&mut self, ask: Ask) -> bool {
+        let now = util::mono_ms();
+        if !self.charge.send(ask, now) {
+            return false;
+        }
+        match ask {
+            Ask::Direct(on) => {
+                let (params, args) = if on { ("{\"enabled\":true}", "enabled=1") } else { ("{\"enabled\":false}", "enabled=0") };
+                let ok = self.core.control_fb(super::battery::DIRECT_ACTION, params, super::battery::DIRECT_ACTION, Some(args));
+                self.charge.direct_sent(ok, now, util::mono_ms32());
+            }
+            _ => {
+                let mut api = self.agent.clone();
+                let body = ask.body().unwrap_or_default();
+                self.charge_put = Task::start_own(move || api.api("PUT", CHARGE_PATH, Some(&body), 4096));
+                if self.charge_put.is_none() {
+                    // no thread: nothing went out
+                    self.charge.answered(500, None, None, now);
+                }
+            }
+        }
+        true
+    }
+    fn charge_dismiss(&mut self) {
+        self.charge.dismiss();
     }
     fn sim_reread(&mut self, slot: i32) -> bool {
         if self.reread.is_some() {

@@ -201,3 +201,159 @@ fn owned_the_loop_hands_out_jobs_instead_of_proposing() {
     );
     assert!(g.proposals.is_empty(), "{:?}", g.proposals);
 }
+
+/// Heat care's "plugged": the one rule, but a failed usb voltage read (0, or missing) with
+/// charger_connect still 1 keeps the last known answer, so the heat pause does not let go for one
+/// read; stale blocks are unknown whatever was known.
+#[test]
+fn heat_plugged_keeps_the_last_over_a_failed_voltage_read() {
+    const UV: i64 = 5_210_000;
+    for last in [None, Some(true), Some(false)] {
+        assert_eq!(heat_plugged_of(Some((Some(1), Some(UV))), last), Some(true));
+        assert_eq!(
+            heat_plugged_of(Some((Some(1), Some(20_000))), last),
+            Some(false)
+        );
+        assert_eq!(
+            heat_plugged_of(Some((Some(0), Some(UV))), last),
+            Some(false)
+        );
+        // a failed read (0) or none: the last known
+        assert_eq!(heat_plugged_of(Some((Some(1), Some(0))), last), last);
+        assert_eq!(heat_plugged_of(Some((Some(1), None)), last), last);
+        // charger_connect unknown, or not 0/1, or a block stale: unknown
+        assert_eq!(heat_plugged_of(Some((None, Some(UV))), last), None);
+        assert_eq!(heat_plugged_of(Some((Some(2), Some(0))), last), None);
+        assert_eq!(heat_plugged_of(None, last), None);
+    }
+}
+
+/// The tick's inputs from a real Hub: "plugged" needs both blocks fresh, the stop flag the
+/// charger block fresh; a block that went stale counts as not there.
+#[test]
+fn hub_inputs_need_fresh_blocks() {
+    use crate::block::{BlockSpec, Hub, NoSink};
+    let hub = || {
+        Hub::new(
+            vec![
+                BlockSpec::new(
+                    "battery",
+                    "zwrt_bsp.battery",
+                    "list",
+                    Duration::from_secs(5),
+                ),
+                BlockSpec::new(
+                    "charger",
+                    "zwrt_bsp.charger",
+                    "list",
+                    Duration::from_secs(5),
+                ),
+            ],
+            Box::new(NoSink),
+        )
+    };
+    let now = tokio::time::Instant::now();
+    let bat = || Ok(serde_json::json!({"charger_connect": 1, "chg_uv": 5_210_000}));
+    let chg = || Ok(serde_json::json!({"direct_supply": {"enabled": true}}));
+    // never read: nothing known
+    let h = hub();
+    assert_eq!(hub_inputs(&h), HubInputs::default());
+    // both fresh
+    h.record("battery", bat(), now);
+    h.record("charger", chg(), now);
+    assert_eq!(
+        hub_inputs(&h),
+        HubInputs {
+            connected: Some(true),
+            stopped: Some(true),
+            plug: Some((Some(1), Some(5_210_000))),
+        }
+    );
+    // only the battery block: no stop flag, no plug state
+    let h = hub();
+    h.record("battery", bat(), now);
+    assert_eq!(hub_inputs(&h), HubInputs::default());
+    // only the charger block: the stop flag, but no plug state
+    let h = hub();
+    h.record("charger", chg(), now);
+    assert_eq!(
+        hub_inputs(&h),
+        HubInputs {
+            stopped: Some(true),
+            ..HubInputs::default()
+        }
+    );
+    // both read, then both gone stale
+    let h = hub();
+    h.record("battery", bat(), now);
+    h.record("charger", chg(), now);
+    h.expire(now + Duration::from_secs(3600), Duration::from_secs(1));
+    assert_eq!(hub_inputs(&h), HubInputs::default());
+}
+
+/// The `charge` block from the hub: "plugged" by the voltage (never the heat's kept one), unknown
+/// while a block is missing; what it publishes fits its contract.
+#[test]
+fn charge_block_from_the_hub() {
+    use crate::block::{BlockSpec, NoSink};
+    use crate::plugin::charge::{Limit, Override};
+    use serde_json::json;
+    let limit = Limit {
+        enabled: true,
+        limit: 80,
+        hysteresis: 5,
+    };
+    let hub = Hub::new(
+        vec![
+            BlockSpec::new(
+                "battery",
+                "zwrt_bsp.battery",
+                "list",
+                Duration::from_secs(5),
+            ),
+            BlockSpec::new(
+                "charger",
+                "zwrt_bsp.charger",
+                "list",
+                Duration::from_secs(5),
+            ),
+        ],
+        Box::new(NoSink),
+    );
+    let block = |ovr| {
+        let i = state_in(&hub_inputs(&hub), Some(80), limit, ovr, false);
+        let v = block_of(&i, true);
+        assert_eq!(crate::contract::shape_error("charge", &v), None, "{v}");
+        v
+    };
+    let want = |plugged: Value, ovr: &str, reason: &str| {
+        json!({"owned": true, "plugged": plugged, "override": ovr, "reason": reason,
+            "limit_enabled": true, "limit": 80, "hysteresis": 5})
+    };
+    let now = tokio::time::Instant::now();
+    let bat = |uv: i64| Ok(json!({"charger_connect": 1, "chg_uv": uv}));
+    hub.record("battery", bat(5_210_000), now);
+    assert_eq!(block(Override::None), want(Value::Null, "none", "unknown"));
+    hub.record(
+        "charger",
+        Ok(json!({"direct_supply": {"enabled": true}})),
+        now,
+    );
+    assert_eq!(block(Override::None), want(json!(true), "none", "limit"));
+    assert_eq!(block(Override::Stop), want(json!(true), "stop", "manual"));
+    hub.record("battery", bat(20_000), now);
+    assert_eq!(
+        block(Override::None),
+        want(json!(false), "none", "unplugged")
+    );
+    // a failed voltage read: unknown
+    hub.record("battery", bat(0), now);
+    assert_eq!(block(Override::None), want(Value::Null, "none", "unknown"));
+    // a stale block (its last read failed): unknown
+    hub.record("battery", bat(5_210_000), now);
+    for _ in 0..5 {
+        hub.record("charger", Err("silent".into()), now);
+    }
+    assert!(hub.view("charger").unwrap().stale);
+    assert_eq!(block(Override::None), want(Value::Null, "none", "unknown"));
+}

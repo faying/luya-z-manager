@@ -255,6 +255,9 @@ fn ts_check_over_a_real_socket() {
             );
         }
         let (mut c, _) = l.accept().unwrap();
+        // read the request first: closing with it unread resets the connection, and the
+        // client then sees a failed read instead of the 403
+        let _ = c.read(&mut [0u8; 512]);
         let _ = c.write_all(b"HTTP/1.0 403 Forbidden\r\n\r\n");
     });
     assert_eq!(ts_check(&p.ts_sock), Some(true));

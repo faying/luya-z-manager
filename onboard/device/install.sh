@@ -491,12 +491,16 @@ do_ui() {
 do_esim() {   # lpac 组件 + 读一次卡
     put_tree "$P/esim.tgz" /data/esim   # 整个目录换新
     # 装完顺手读一次卡：两个卡槽都试（双卡槽设计 §2）；插的是普通 SIM 时读不到，不算失败
-    # 和核心共用一把卡锁（luyaz-esim CARD_FLOCK），免得两边同时动卡；没有 flock 就直接读。
+    # 和核心共用一把卡锁（luyaz-esim CARD_FLOCK），免得两边同时动卡；没有 flock 就不读
+    # （读卡只为记一行日志，不值得和核心抢卡；esim-card-guard.md §2）。
     # 设备的 busybox flock 没有 -w（11-16 实测：带 -w 只打印用法、什么都不读）
-    _flock=; command -v flock >/dev/null 2>&1 && _flock="flock /var/run/luyaz-esim.lock"
+    if ! command -v flock >/dev/null 2>&1; then
+        log "$(tx 'eSIM: 组件已装；设备上没有 flock，不读卡（免得和后台同时动卡）' 'eSIM: installed; no flock on the device, so the card is not read (it would race the core)')"
+        return 0
+    fi
     _found=
     for _slot in 1 2; do
-        _eid=$($_flock /data/esim/qmi_uim_probe eid $_slot 2>/dev/null | sed -n 's/^EID=\([0-9A-Fa-f]*\)$/\1/p')
+        _eid=$(flock /var/run/luyaz-esim.lock /data/esim/qmi_uim_probe eid $_slot 2>/dev/null | sed -n 's/^EID=\([0-9A-Fa-f]*\)$/\1/p')
         [ -n "$_eid" ] || continue
         _found=1
         log "$(tx "eSIM: 卡槽 $_slot 读到 eUICC 卡，EID $_eid" "eSIM: eUICC card in slot $_slot, EID $_eid")"

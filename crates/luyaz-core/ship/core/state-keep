@@ -10,6 +10,7 @@
 /data/luyaz/core/sim-salt identity 不改写
 /data/luyaz/core/ops/ device 进行中的写操作和历史，不能倒退
 /data/luyaz/core/loop.json device 换回旧的 spent 可能重跑已执行的提议
+/data/luyaz/core/charge-override.json device 手动停充（④），跟这次插线走；旧版不认、留着不删
 /data/luyaz/core/wifi-dfs.json device 记着要换回的 Wi-Fi 设置
 /data/luyaz/core/esim-pending.json device 进行中的 eSIM 写
 /data/luyaz/core/esim-auto-reboot device 重启间隔保护

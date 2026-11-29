@@ -911,4 +911,138 @@ mod tests {
         assert_eq!(text_of("D83DDE00"), "😀");
         assert_eq!(text_of("hello"), "hello");
     }
+
+    // ---- 1128-S1：`seen` 只留 90 天 ----
+
+    /// 时钟拨不动（`now_unix` 直接读系统时间）：改成把日志里已有的记录往前挪 91 天，效果一样。
+    fn age_91_days(j: &mut Journal) {
+        let by = SEEN_KEEP_SECS + 86_400;
+        for s in &mut j.data.seen {
+            s.at -= by;
+        }
+        for e in &mut j.data.entries {
+            e.at -= by;
+        }
+    }
+
+    #[test]
+    fn after_91_days_an_sms_whose_entry_is_still_in_the_journal_is_not_taken_again() {
+        let d = dir();
+        let mut j = ready(&d.0.join("sms-journal.json"));
+        let old = sms(1, "10086", "26,10,27,09,00,00", "旧短信");
+        let key = key_of(
+            "10086",
+            "26,10,27,09,00,00",
+            old["content"].as_str().unwrap(),
+        );
+        j.ingest(std::slice::from_ref(&old), false, &card())
+            .unwrap();
+        age_91_days(&mut j);
+        // 只有它自己：不重收；没有变化就不整理，过期的键也还在
+        let got = j.ingest(std::slice::from_ref(&old), true, &card()).unwrap();
+        assert!(got.is_empty());
+        assert!(j.data.seen.iter().any(|s| s.key == key));
+        // 来了一条新的：整理时过期的键被清掉
+        let both = [old, sms(2, "10010", "27,01,27,09,00,00", "新短信")];
+        assert_eq!(j.ingest(&both, true, &card()).unwrap(), vec![2]);
+        assert!(!j.data.seen.iter().any(|s| s.key == key));
+        // 再扫：日志条目里还有它，照样认得
+        assert!(j.ingest(&both, true, &card()).unwrap().is_empty());
+        assert_eq!(j.data.entries.len(), 2);
+    }
+
+    /// 已知问题（1128-S1），这里记的是现在的行为，不是想要的行为。
+    ///
+    /// 三个条件都满足时，SIM 上还在的旧短信会被当成新短信重收、标成要推（`push: true`；插件收件箱
+    /// 另有自己的去重表，iPhone 会不会真的再收到不在这里测）：它的 `seen` 键超过 90 天被清掉，
+    /// 它的日志条目也被上限（2000 条 / 2 MB）挤掉，之后又整库扫到它。键过期但条目还在不会
+    /// （上一个测试）；条目挤掉但键没过期也不会（下面的对照）。
+    #[test]
+    fn known_issue_1128_s1_an_expired_and_evicted_sms_is_taken_again_and_marked_for_push() {
+        for expired in [false, true] {
+            let d = dir();
+            let mut j = ready(&d.0.join("sms-journal.json"));
+            let old = sms(1, "10086", "26,10,27,09,00,00", "旧短信");
+            let key = key_of(
+                "10086",
+                "26,10,27,09,00,00",
+                old["content"].as_str().unwrap(),
+            );
+            j.ingest(std::slice::from_ref(&old), false, &card())
+                .unwrap();
+            if expired {
+                age_91_days(&mut j);
+            }
+            // 原厂库里：旧的那条还在，后来又来了一整份日志上限那么多条
+            let mut on_device = vec![old];
+            on_device.extend(
+                (0..MAX_ENTRIES as u64).map(|i| sms(i + 2, "10010", &i.to_string(), "后来的")),
+            );
+            let got = j.ingest(&on_device, true, &card()).unwrap();
+            assert_eq!(got.len(), MAX_ENTRIES);
+            assert!(!j.data.entries.iter().any(|e| e.key == key), "evicted");
+            assert_eq!(j.data.seen.iter().any(|s| s.key == key), !expired);
+
+            let again = j.ingest(&on_device, true, &card()).unwrap();
+            if !expired {
+                assert!(again.is_empty());
+                continue;
+            }
+            assert_eq!(again, vec![MAX_ENTRIES as u64 + 2]);
+            let e = j.data.entries.last().unwrap();
+            assert_eq!(e.key, key);
+            assert!(e.push);
+            // 还记到现在这张卡头上
+            assert_eq!(e.sim, Some(sim_key(b"salt", "8986001")));
+        }
+    }
+
+    // ---- 1128-S2：解不开的信封 ----
+
+    /// `sms::plain_item` 解不开时把密文原值当号码、内容交下来（`sms.rs` 363–373 行）。
+    /// 这里造一个信封的样子：base64、40 字以上、不是纯 hex、解出来超过 28 字节。
+    fn envelope(fill: u8) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode([fill; 48])
+    }
+
+    fn unopened(number: &str, content: &str) -> Value {
+        json!({"id": 1, "number": number, "date": "26,10,27,09,00,00,+32",
+               "content": content, "tag": "1"})
+    }
+
+    #[test]
+    fn an_unopened_envelope_scanned_twice_unchanged_is_one_entry() {
+        let d = dir();
+        let mut j = ready(&d.0.join("sms-journal.json"));
+        let item = unopened(&envelope(0xA5), &envelope(0x5A));
+        assert_eq!(
+            j.ingest(std::slice::from_ref(&item), true, &card())
+                .unwrap(),
+            vec![1]
+        );
+        assert!(j.ingest(&[item], true, &card()).unwrap().is_empty());
+        // 密文原样记下，照样推
+        let e = &j.data.entries[0];
+        assert_eq!((&e.sender, &e.text), (&envelope(0xA5), &envelope(0x5A)));
+        assert!(e.push);
+    }
+
+    /// 已知问题（1128-S2），这里记的是现在的行为，不是想要的行为。
+    ///
+    /// 去重键用固件给的原值算。同一条短信（id、时间相同）解不开、而两次读到的密文不一样，就是
+    /// 两条；之后解开了读到明文，又是一条。固件会不会每次读都换密文还没在真机上核实。
+    #[test]
+    fn known_issue_1128_s2_one_sms_read_as_different_raw_values_is_taken_each_time() {
+        let d = dir();
+        let mut j = ready(&d.0.join("sms-journal.json"));
+        let first = unopened(&envelope(0xA5), &envelope(0x5A));
+        let rewrapped = unopened(&envelope(0xB6), &envelope(0x6B));
+        assert_eq!(j.ingest(&[first], true, &card()).unwrap(), vec![1]);
+        assert_eq!(j.ingest(&[rewrapped], true, &card()).unwrap(), vec![2]);
+        let mut opened = sms(1, "10086", "26,10,27,09,00,00,+32", "验证码 123456");
+        opened["tag"] = json!("1");
+        assert_eq!(j.ingest(&[opened], true, &card()).unwrap(), vec![3]);
+        assert!(j.data.entries.iter().all(|e| e.fw_id == 1 && e.push));
+    }
 }
