@@ -90,6 +90,10 @@ pub struct Params {
     /// have changed ([`Leave::Moved`]).
     #[cfg_attr(feature = "serde", serde(default = "default_blip_hold"))]
     pub blip_hold_secs: u64,
+    /// Tailscale unreachable this long while the engine has the APs off: Wi-Fi comes back on
+    /// (away) until Tailscale has been up for [`TAILNET_STABLE_SECS`]. 0 = never.
+    #[cfg_attr(feature = "serde", serde(default = "default_tailnet_restore"))]
+    pub tailnet_restore_secs: u64,
 }
 
 fn default_leave_rssi() -> f64 {
@@ -100,6 +104,9 @@ fn default_blip_strong() -> f64 {
 }
 fn default_blip_hold() -> u64 {
     120
+}
+fn default_tailnet_restore() -> u64 {
+    600
 }
 
 impl Default for Params {
@@ -114,6 +121,7 @@ impl Default for Params {
             leave_rssi_dbm: default_leave_rssi(),
             blip_strong_dbm: default_blip_strong(),
             blip_hold_secs: default_blip_hold(),
+            tailnet_restore_secs: default_tailnet_restore(),
         }
     }
 }
@@ -440,15 +448,7 @@ pub fn validate(cfg: &Config) -> Result<(), String> {
             }
         }
         // Every failure lands on the fallback: it must never turn the APs off.
-        if matches!(s.detect, Detect::Fallback)
-            && s.actions.iter().any(|a| {
-                a.action.path == "/api/wifi/radio"
-                    && a.action.body.as_ref().is_some_and(|b| {
-                        b.get("ap_2g") == Some(&Json::Bool(false))
-                            || b.get("ap_5g") == Some(&Json::Bool(false))
-                    })
-            })
-        {
+        if matches!(s.detect, Detect::Fallback) && turns_wifi_off(s) {
             return Err(format!(
                 "scenario {:?} is the fallback and must not turn Wi-Fi off",
                 s.id
@@ -484,7 +484,32 @@ pub fn validate(cfg: &Config) -> Result<(), String> {
     if p.blip_hold_secs > 3600 {
         return Err("blip_hold_secs must be at most 3600".into());
     }
+    if p.tailnet_restore_secs != 0 && p.tailnet_restore_secs < TAILNET_RESTORE_MIN_SECS {
+        return Err(format!(
+            "tailnet_restore_secs must be 0 (off) or at least {TAILNET_RESTORE_MIN_SECS}"
+        ));
+    }
     Ok(())
+}
+
+/// A Wi-Fi switch action of `s` sets `key` to `on`.
+fn sets_ap(s: &Scenario, on: bool) -> bool {
+    s.actions.iter().any(|a| {
+        a.action.path == "/api/wifi/radio"
+            && a.action.body.as_ref().is_some_and(|b| {
+                b.get("ap_2g") == Some(&Json::Bool(on)) || b.get("ap_5g") == Some(&Json::Bool(on))
+            })
+    })
+}
+
+/// Entering `s` turns an AP off (what the fallback may never do).
+pub fn turns_wifi_off(s: &Scenario) -> bool {
+    sets_ap(s, false)
+}
+
+/// Entering `s` turns at least one AP on.
+pub fn turns_wifi_on(s: &Scenario) -> bool {
+    sets_ap(s, true)
 }
 
 // ── restore on exit ─────────────────────────────────────────────────────────
@@ -707,6 +732,158 @@ pub fn takeover_state(
             *seen = Some((content.to_string(), now));
             Takeover::Active
         }
+    }
+}
+
+// ── Tailscale lost while the APs are off (1128-W3) ──────────────────────────
+
+/// The shortest non-zero [`Params::tailnet_restore_secs`].
+pub const TAILNET_RESTORE_MIN_SECS: u64 = 300;
+/// Tailscale is read at most this often (monotonic seconds).
+pub const TAILNET_CHECK_SECS: u64 = 60;
+/// Up this long without a break ends the hold (tailscale's start.sh `TS_STABLE`).
+pub const TAILNET_STABLE_SECS: f64 = 600.0;
+/// The most one reading adds: a gap longer than this (a sleep) is not counted.
+pub const TAILNET_GAP_CAP_SECS: f64 = 120.0;
+/// `Off` this many readings in a row: Tailscale is not in use (a single one may be a restart).
+pub const TAILNET_OFF_READINGS: u8 = 2;
+
+/// One reading of Tailscale, as the host classifies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// Not installed, disabled, logged out or stopped: not in use.
+    Off,
+    /// Running and connected.
+    Up,
+    /// Meant to be up and not connected.
+    Down,
+    /// tailscaled did not answer at all: `Down` once it has been seen up, else `Off`.
+    NoAnswer,
+    /// An answer that says nothing: neither counts nor resets.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Idle,
+    Counting,
+    /// Down for `n`: the host restores Wi-Fi, then calls [`TailnetWatch::enter_hold`].
+    Trigger,
+    Held,
+    /// Up for [`TAILNET_STABLE_SECS`] (or not in use any more): the host ends the hold.
+    Release,
+}
+
+/// What to do with the "seen up" mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    Keep,
+    Remember,
+    Forget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatchStep {
+    pub verdict: Verdict,
+    pub seen: Seen,
+}
+
+/// The watch's clock: one accumulator, down-time before the hold and up-time during it, in
+/// monotonic seconds counted from the first reading of the run.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TailnetWatch {
+    pub acc: f64,
+    pub last: Option<f64>,
+    pub offs: u8,
+    pub held: bool,
+}
+
+impl TailnetWatch {
+    /// The host restored Wi-Fi after [`Verdict::Trigger`] (its marker written first).
+    pub fn enter_hold(&mut self) {
+        *self = TailnetWatch {
+            held: true,
+            ..TailnetWatch::default()
+        };
+    }
+
+    fn run(&mut self, add: bool, now: f64) {
+        if add {
+            let dt = self
+                .last
+                .map_or(0.0, |l| (now - l).clamp(0.0, TAILNET_GAP_CAP_SECS));
+            self.acc += dt;
+            self.last = Some(now);
+        } else {
+            self.acc = 0.0;
+            self.last = None;
+        }
+    }
+}
+
+/// One reading of Tailscale at monotonic `now`. `seen`: it has been up on this device before
+/// (the host's mark); `wifi_off_by_engine`: the current scenario turned the APs off and the
+/// engine's last write says so; `n`: down this long triggers; `m`: up this long releases.
+pub fn tailnet_watch(
+    w: &mut TailnetWatch,
+    r: Reading,
+    seen: bool,
+    now: f64,
+    wifi_off_by_engine: bool,
+    n: f64,
+    m: f64,
+) -> WatchStep {
+    let r = match r {
+        Reading::NoAnswer if seen => Reading::Down,
+        Reading::NoAnswer => Reading::Off,
+        r => r,
+    };
+    w.offs = if r == Reading::Off {
+        w.offs.saturating_add(1)
+    } else {
+        0
+    };
+    let seen = match r {
+        Reading::Up if !seen => Seen::Remember,
+        Reading::Off if seen && w.offs >= TAILNET_OFF_READINGS => Seen::Forget,
+        _ => Seen::Keep,
+    };
+    let step = |verdict| WatchStep { verdict, seen };
+    if !w.held {
+        if !wifi_off_by_engine {
+            *w = TailnetWatch::default();
+            return step(Verdict::Idle);
+        }
+        match r {
+            Reading::Down => w.run(true, now),
+            Reading::Unknown => {
+                if w.last.is_some() {
+                    w.last = Some(now);
+                }
+            }
+            _ => w.run(false, now),
+        }
+        return step(if w.last.is_some() && w.acc >= n {
+            Verdict::Trigger
+        } else if w.last.is_some() {
+            Verdict::Counting
+        } else {
+            Verdict::Idle
+        });
+    }
+    match r {
+        Reading::Up => w.run(true, now),
+        Reading::Unknown => {
+            if w.last.is_some() {
+                w.last = Some(now);
+            }
+        }
+        _ => w.run(false, now),
+    }
+    if w.offs >= TAILNET_OFF_READINGS || (w.last.is_some() && w.acc >= m) {
+        step(Verdict::Release)
+    } else {
+        step(Verdict::Held)
     }
 }
 

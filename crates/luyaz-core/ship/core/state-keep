@@ -22,6 +22,7 @@
 /data/scenario/restore.json device 待还原的设置
 /data/scenario/pin device 令牌，不变格式
 /data/scenario/disabled device 开关
+/data/scenario/tailnet.seen device 见过 Tailscale 连通（1128-W3），只建只删、不变格式
 /data/scenario/log log 只追加
 /data/chill/ device CHILL 自己的配置和订阅，脚本 chill.sh 也写
 /data/luyaz/core/planned-reboot counter 开机路径要读，不能被换掉

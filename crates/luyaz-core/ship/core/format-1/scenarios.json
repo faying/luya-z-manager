@@ -9,7 +9,8 @@
     "min_rssi_dbm": -70.0,
     "scan_interval_away_battery_secs": 300,
     "scan_interval_away_charging_secs": 60,
-    "scan_interval_home_secs": 60
+    "scan_interval_home_secs": 60,
+    "tailnet_restore_secs": 600
   },
   "scenarios": [
     {

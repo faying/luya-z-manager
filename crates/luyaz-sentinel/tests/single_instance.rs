@@ -21,7 +21,13 @@ fn the_lock_is_exclusive_and_goes_with_its_file() {
     let e = luyaz_sentinel::sys::single_instance(p).expect_err("second");
     assert!(e.contains("another luyaz-sentinel"), "{e}");
     drop(a);
-    luyaz_sentinel::sys::single_instance(p).expect("free again");
+    // the other test spawns a child: between its fork and exec that child still holds a copy of
+    // `a` (and so the lock), so give it a moment
+    let t0 = Instant::now();
+    while let Err(e) = luyaz_sentinel::sys::single_instance(p) {
+        assert!(t0.elapsed() < Duration::from_secs(5), "free again: {e}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 

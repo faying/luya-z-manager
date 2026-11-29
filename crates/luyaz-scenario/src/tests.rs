@@ -531,3 +531,509 @@ fn leaving_follows_the_signal_and_says_why() {
     tick_after(&f, &e, 20);
     assert_eq!(e.run_state().current, "away");
 }
+
+// ── the Tailscale hold (1128-W3) ────────────────────────────────────────────
+
+use sc::Reading;
+
+/// Both clocks on by `secs`, then one tick (the hold reads on the monotonic clock).
+fn step(f: &Fake, e: &Engine, secs: i64) {
+    {
+        let mut d = f.d();
+        d.now += secs;
+        d.mono += secs as f64;
+    }
+    e.tick();
+}
+
+fn reading(f: &Fake, r: Reading) {
+    let mut d = f.d();
+    d.tailnet.clear();
+    d.last_tailnet = Some(r);
+}
+
+/// Booted with `cfg`, home seen twice: in home with the APs off (the engine's write).
+fn at_home_with(name: &str, cfg: &Config) -> (Arc<Fake>, Engine) {
+    let f = Fake::new(name);
+    f.write_config(cfg);
+    f.d().gets.insert(sc::CHILL_STATUS.into(), json!({"ok": true, "data": {"region": {"active": "JP"}}}));
+    let e = Engine::new(f.clone());
+    e.bootsafe();
+    f.scan_returns(vec![home_net()]);
+    step(&f, &e, 60);
+    step(&f, &e, 60);
+    assert_eq!(e.run_state().current, "home");
+    assert!(!f.beaconing());
+    f.calls();
+    (f, e)
+}
+
+fn at_home(name: &str) -> (Arc<Fake>, Engine) {
+    at_home_with(name, &config())
+}
+
+fn marker(f: &Fake) -> Option<String> {
+    fs::read_to_string(f.file(TAILNET_HOLD_FILE)).ok()
+}
+
+/// Down for the full 600 s: readings at 0, 60, …, 540 count, the one at 600 triggers.
+fn down_until_trigger(f: &Fake, e: &Engine) {
+    reading(f, Reading::Down);
+    for _ in 0..10 {
+        step(f, e, 60);
+        assert!(!e.tailnet_held(), "{}", f.log());
+    }
+    step(f, e, 60);
+}
+
+/// In the hold, Wi-Fi back on.
+fn held(name: &str) -> (Arc<Fake>, Engine) {
+    let (f, e) = at_home(name);
+    down_until_trigger(&f, &e);
+    assert!(e.tailnet_held());
+    (f, e)
+}
+
+#[test]
+fn tailnet_hold_turns_wifi_back_on() {
+    let (f, e) = at_home("tn-on");
+    reading(&f, Reading::Down);
+    for _ in 0..10 {
+        step(&f, &e, 60);
+    }
+    assert_eq!(e.run_state().current, "home");
+    assert!(marker(&f).is_none());
+    step(&f, &e, 60);
+    assert!(e.tailnet_held());
+    assert_eq!(e.run_state().current, "away");
+    assert!(f.beaconing());
+    // marker before the switch (its log line comes first), restored once Wi-Fi was seen on
+    let log = f.log();
+    let said = log.find("Tailscale unreachable for 600 s while scenario \"home\" had Wi-Fi off").unwrap();
+    assert!(said < log.find("entering scenario \"外出\" (away)").unwrap(), "{log}");
+    assert!(marker(&f).unwrap().contains("restored=1"));
+    assert_eq!(e.run_state().applied.get(luyaz_wifi::AP_2G).map(String::as_str), Some("0"));
+    // sleep held after the switch gave it back
+    let calls = f.calls();
+    let on = calls.iter().position(|c| c == "wifi true true").unwrap();
+    let held = calls.iter().rposition(|c| c == "auto-sleep false").unwrap();
+    assert!(on < held && calls.iter().rposition(|c| c == "auto-sleep true").unwrap() < held, "{calls:?}");
+    assert_eq!(fs::read_to_string(f.file(RTC_WAKEALARM)).unwrap(), (1000 + 60 + 30).to_string());
+    assert!(e.state_json()["tailnet_hold"].as_bool().unwrap());
+    assert_eq!(f.d().switched.last().cloned(), Some(("away".into(), true, Some(WHY_TAILNET.into()))));
+
+    // an AP switched on by hand at home: left alone
+    let (f, e) = at_home("tn-by-hand");
+    f.d().uci.insert(luyaz_wifi::AP_2G.into(), "0".into());
+    down_until_trigger(&f, &e);
+    assert!(!e.tailnet_held());
+    assert_eq!(e.run_state().current, "home");
+    assert!(f.log().contains("an AP is up (switched on by hand)"));
+    assert!(!f.calls().iter().any(|c| c.starts_with("wifi")));
+}
+
+#[test]
+fn tailnet_hold_retries_failed_restore() {
+    let (f, e) = at_home("tn-retry");
+    {
+        let mut d = f.d();
+        d.wifi_fails = true;
+        d.locked_fails = true;
+    }
+    down_until_trigger(&f, &e);
+    assert!(e.tailnet_held());
+    assert_eq!(e.run_state().current, "away");
+    assert!(!f.beaconing());
+    assert!(marker(&f).unwrap().contains("restored=0"));
+    assert_eq!(f.d().switched.last().cloned(), Some(("away".into(), false, Some(WHY_TAILNET.into()))));
+    f.calls();
+    // not before the next reading
+    step(&f, &e, 15);
+    assert!(!f.calls().iter().any(|c| c.starts_with("wifi")));
+    step(&f, &e, 45);
+    assert_eq!(f.calls().iter().filter(|c| *c == "wifi true true").count(), 1);
+    assert!(f.log().contains("Tailscale hold: turning Wi-Fi on failed"));
+    // it works again: on, latched, then left alone
+    {
+        let mut d = f.d();
+        d.wifi_fails = false;
+        d.locked_fails = false;
+    }
+    step(&f, &e, 60);
+    assert!(f.beaconing());
+    assert!(marker(&f).unwrap().contains("restored=1"));
+    assert_eq!(e.run_state().applied.get(luyaz_wifi::AP_5G).map(String::as_str), Some("0"));
+    f.calls();
+    step(&f, &e, 60);
+    // switched off by hand afterwards: not touched
+    f.d().uci.insert(luyaz_wifi::AP_2G.into(), "1".into());
+    f.d().uci.insert(luyaz_wifi::AP_5G.into(), "1".into());
+    for _ in 0..3 {
+        step(&f, &e, 60);
+    }
+    assert!(!f.calls().iter().any(|c| c.starts_with("wifi")));
+    assert!(e.tailnet_held());
+}
+
+#[test]
+fn tailnet_hold_vetoes_home_and_pin() {
+    let (f, e) = held("tn-veto");
+    for _ in 0..20 {
+        step(&f, &e, 60);
+        let st = e.run_state();
+        assert_eq!(st.current, "away");
+        assert!(!(st.candidate == "home" && st.hits >= 2), "{st:?}");
+    }
+    assert_eq!(f.log().matches("Tailscale hold: not entering \"home\"").count(), 1);
+    assert!(f.beaconing());
+    // the pin is held off too
+    fs::write(f.file(PIN_FILE), "home").unwrap();
+    for _ in 0..3 {
+        step(&f, &e, 15);
+    }
+    assert_eq!(e.run_state().current, "away");
+    // a scenario that keeps Wi-Fi on is entered as usual
+    fs::write(f.file(PIN_FILE), "abroad").unwrap();
+    step(&f, &e, 15);
+    assert_eq!(e.run_state().current, "abroad");
+    assert!(e.tailnet_held());
+    assert_eq!(f.d().auto_sleep, Some(false));
+}
+
+#[test]
+fn tailnet_hold_after_core_restart() {
+    let (f, e) = held("tn-restart");
+    drop(e);
+    let e = Engine::new(f.clone());
+    assert!(e.tailnet_held());
+    e.bootsafe();
+    assert_eq!(e.run_state().current, "");
+    assert_eq!(f.d().auto_sleep, Some(true));
+    f.calls();
+    step(&f, &e, 15);
+    assert_eq!(e.run_state().current, "away");
+    assert_eq!(f.d().auto_sleep, Some(false));
+    assert_eq!(f.d().switched.last().cloned(), Some(("away".into(), true, None)));
+    // the APs were on already: nothing rebuilt
+    assert!(!f.calls().iter().any(|c| c.starts_with("wifi")));
+}
+
+#[test]
+fn tailnet_hold_after_kept_restart() {
+    // the core died between the marker and the switch, well after boot
+    let (f, e) = at_home("tn-kept");
+    drop(e);
+    f.d().mono += 300.0;
+    fs::create_dir_all(std::path::Path::new(&f.file(TAILNET_HOLD_FILE)).parent().unwrap()).unwrap();
+    fs::write(f.file(TAILNET_HOLD_FILE), "since=1\nrestored=0\n").unwrap();
+    let e = Engine::new(f.clone());
+    e.bootsafe();
+    assert!(f.log().contains("core restart"), "{}", f.log());
+    assert_eq!(e.run_state().current, "home");
+    reading(&f, Reading::Down);
+    step(&f, &e, 15);
+    assert_eq!(e.run_state().current, "away");
+    assert!(f.beaconing());
+    assert!(marker(&f).unwrap().contains("restored=1"));
+}
+
+#[test]
+fn tailnet_hold_release_then_home() {
+    let (f, e) = held("tn-release");
+    reading(&f, Reading::Up);
+    let mut n = 0;
+    while e.tailnet_held() {
+        // home one scan short of entering, every time
+        {
+            let mut st = lk(&e.state);
+            st.candidate = "home".into();
+            st.hits = 1;
+        }
+        step(&f, &e, 60);
+        n += 1;
+        assert!(n <= 11, "{}", f.log());
+    }
+    assert_eq!(n, 11);
+    assert!(marker(&f).is_none());
+    assert!(f.log().contains("Tailscale hold ended (Tailscale has been up for 10 min)"));
+    assert_eq!(f.d().auto_sleep, Some(true));
+    // the release cleared the candidate: the scan on that tick was the first of enter_hits again
+    let st = e.run_state();
+    assert_eq!(st.current, "away");
+    assert!(st.hits <= 1, "{st:?}");
+    f.calls();
+    for _ in 0..12 {
+        if e.run_state().current == "home" {
+            break;
+        }
+        step(&f, &e, 60);
+    }
+    assert_eq!(e.run_state().current, "home");
+    assert!(!f.beaconing());
+    // enter_hits whole scans before the switch (the one on the release tick, if any, was the first)
+    let calls = f.calls();
+    let off = calls.iter().position(|c| c == "wifi false false").unwrap();
+    assert!(calls[..off].iter().filter(|c| *c == "scan").count() + usize::from(st.hits == 1) >= 2, "{calls:?}");
+}
+
+#[test]
+fn tailnet_hold_exit_paths_restore_sleep() {
+    let check = |f: &Fake, e: &Engine, why: &str| {
+        assert!(!e.tailnet_held(), "{why}");
+        assert!(marker(f).is_none(), "{why}");
+        assert_eq!(f.d().auto_sleep, Some(true), "{why}");
+        assert!(f.log().contains(&format!("Tailscale hold ended ({why})")), "{}", f.log());
+    };
+    let (f, e) = held("tn-exit-off");
+    fs::write(f.file(DISABLED_FLAG), "").unwrap();
+    step(&f, &e, 15);
+    check(&f, &e, "the engine was switched off");
+
+    let (f, e) = held("tn-exit-zero");
+    let mut cfg = config();
+    cfg.params.tailnet_restore_secs = 0;
+    f.write_config(&cfg);
+    step(&f, &e, 15);
+    check(&f, &e, "tailnet_restore_secs is 0");
+
+    let (f, e) = held("tn-exit-rm");
+    fs::remove_file(f.file(TAILNET_HOLD_FILE)).unwrap();
+    step(&f, &e, 15);
+    check(&f, &e, "its marker was removed");
+
+    let (f, e) = held("tn-exit-http");
+    let (code, body) = e.http_enabled(br#"{"enabled": false}"#);
+    assert_eq!(code, 200);
+    assert_eq!(body["data"]["tailnet_hold"], false);
+    check(&f, &e, "the engine was switched off");
+}
+
+#[test]
+fn tailnet_hold_marker_write_fails() {
+    let (f, e) = at_home("tn-nomarker");
+    // a file where the marker's directory should be
+    fs::write(f.file("/tmp/luyaz"), "").unwrap();
+    down_until_trigger(&f, &e);
+    assert!(e.tailnet_held());
+    assert_eq!(e.run_state().current, "away");
+    assert!(f.beaconing());
+    assert!(f.log().contains("holding Wi-Fi on anyway"));
+    // no marker to miss: the hold goes on
+    step(&f, &e, 60);
+    assert!(e.tailnet_held());
+    // the engine off and on again ends it all the same
+    let (_, body) = e.http_enabled(br#"{"enabled": false}"#);
+    assert_eq!(body["data"]["tailnet_hold"], false);
+    e.http_enabled(br#"{"enabled": true}"#);
+    step(&f, &e, 60);
+    assert!(!e.tailnet_held());
+}
+
+#[test]
+fn tailnet_hold_battery_cap() {
+    let (f, e) = held("tn-battery");
+    for _ in 0..29 {
+        step(&f, &e, 60);
+        assert_eq!(f.d().auto_sleep, Some(false));
+    }
+    step(&f, &e, 60);
+    step(&f, &e, 60);
+    assert_eq!(f.d().auto_sleep, Some(true));
+    assert!(e.tailnet_held());
+    assert_eq!(f.log().matches("the device may sleep again").count(), 1);
+    // on the charger: awake again
+    f.d().charging = true;
+    step(&f, &e, 60);
+    assert_eq!(f.d().auto_sleep, Some(false));
+    // off the charger again: given back again
+    f.d().charging = false;
+    step(&f, &e, 60);
+    assert_eq!(f.d().auto_sleep, Some(true));
+    assert_eq!(f.log().matches("the device may sleep again").count(), 2);
+
+    // Wi-Fi not back yet: the 30 min do not start
+    let (f, e) = at_home("tn-battery-off");
+    f.d().wifi_fails = true;
+    f.d().locked_fails = true;
+    down_until_trigger(&f, &e);
+    for _ in 0..40 {
+        step(&f, &e, 60);
+    }
+    assert_eq!(f.d().auto_sleep, Some(false));
+}
+
+#[test]
+fn tailnet_seen_persists_and_forgets() {
+    let (f, e) = at_home("tn-seen");
+    let seen = f.file(TAILNET_SEEN_FILE);
+    reading(&f, Reading::Up);
+    step(&f, &e, 60);
+    assert!(Path::new(&seen).exists());
+    fs::write(&seen, "x").unwrap();
+    step(&f, &e, 60);
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "x");
+    // a new engine (a core restart): no answer at all counts as down
+    drop(e);
+    let e = Engine::new(f.clone());
+    reading(&f, Reading::NoAnswer);
+    for _ in 0..11 {
+        step(&f, &e, 60);
+    }
+    assert!(e.tailnet_held(), "{}", f.log());
+    // not in use twice in a row: the mark goes, the hold ends
+    reading(&f, Reading::Off);
+    step(&f, &e, 60);
+    assert!(Path::new(&seen).exists() && e.tailnet_held());
+    step(&f, &e, 60);
+    assert!(!Path::new(&seen).exists());
+    assert!(f.log().contains("Tailscale hold ended (Tailscale is not in use any more)"));
+
+    // without the mark, no answer is "not in use"
+    let (f, e) = at_home("tn-unseen");
+    reading(&f, Reading::NoAnswer);
+    for _ in 0..20 {
+        step(&f, &e, 60);
+    }
+    assert!(!e.tailnet_held());
+    assert_eq!(e.run_state().current, "home");
+}
+
+#[test]
+fn tailnet_off_never_holds() {
+    let (f, e) = at_home("tn-off");
+    reading(&f, Reading::Off);
+    for _ in 0..60 {
+        step(&f, &e, 60);
+    }
+    assert!(!e.tailnet_held());
+    assert_eq!(e.run_state().current, "home");
+    assert!(!f.calls().iter().any(|c| c.starts_with("wifi")));
+}
+
+#[test]
+fn tailnet_not_read_when_away() {
+    let f = Fake::new("tn-away");
+    f.write_config(&config());
+    let e = Engine::new(f.clone());
+    e.bootsafe();
+    reading(&f, Reading::Down);
+    f.scan_returns(vec![net("Cafe", "02:00:00:00:00:09", -50.0)]);
+    for _ in 0..60 {
+        step(&f, &e, 60);
+    }
+    assert_eq!(e.run_state().current, "away");
+    assert_eq!(f.d().tailnet_reads, 0);
+}
+
+#[test]
+fn tailnet_manual_override_home_not_restored() {
+    let f = Fake::new("tn-manual");
+    f.write_config(&config());
+    let e = Engine::new(f.clone());
+    e.bootsafe();
+    f.scan_returns(vec![net("Cafe", "02:00:00:00:00:09", -50.0)]);
+    step(&f, &e, 60);
+    step(&f, &e, 60);
+    assert_eq!(e.run_state().current, "away");
+    // Wi-Fi switched off by hand in away, then home: the engine keeps the hand-made "off" and
+    // does not count it as its own
+    f.d().uci.insert(luyaz_wifi::AP_2G.into(), "1".into());
+    f.d().uci.insert(luyaz_wifi::AP_5G.into(), "1".into());
+    f.scan_returns(vec![home_net()]);
+    for _ in 0..6 {
+        if e.run_state().current == "home" {
+            break;
+        }
+        step(&f, &e, 300);
+    }
+    assert_eq!(e.run_state().current, "home");
+    assert!(f.log().contains("manual-override kept"));
+    reading(&f, Reading::Down);
+    for _ in 0..20 {
+        step(&f, &e, 60);
+    }
+    assert!(!e.tailnet_held());
+    assert_eq!(e.run_state().current, "home");
+    assert_eq!(f.d().tailnet_reads, 0);
+}
+
+#[test]
+fn tailnet_skipped_during_takeover() {
+    let (f, e) = held("tn-takeover");
+    fs::write(f.file(TAKEOVER_FILE), "1234\n").unwrap();
+    let mut cfg = config();
+    cfg.params.tailnet_restore_secs = 0;
+    f.write_config(&cfg);
+    let reads = f.d().tailnet_reads;
+    for _ in 0..3 {
+        step(&f, &e, 60);
+    }
+    assert_eq!(f.d().tailnet_reads, reads);
+    assert!(marker(&f).is_some());
+    assert!(e.tailnet_held());
+}
+
+#[test]
+fn tailnet_away_without_wifi_on() {
+    let mut cfg = config();
+    if let Some(away) = cfg.scenarios.iter_mut().find(|s| s.id == AWAY_ID) {
+        away.actions.clear();
+    }
+    let (f, e) = at_home_with("tn-noaway", &cfg);
+    reading(&f, Reading::Down);
+    for _ in 0..30 {
+        step(&f, &e, 60);
+    }
+    assert!(!e.tailnet_held());
+    assert_eq!(e.run_state().current, "home");
+    assert_eq!(f.log().matches("the away scenario turns no AP on").count(), 1);
+}
+
+#[test]
+fn tailnet_hold_scans_do_not_count_towards_home() {
+    let (f, e) = held("tn-scans");
+    f.calls();
+    let mut scans = Vec::new();
+    for i in 0..30 {
+        let before = e.state_writes.load(Ordering::SeqCst);
+        step(&f, &e, 60);
+        let writes = e.state_writes.load(Ordering::SeqCst) - before;
+        let scanned = f.calls().iter().any(|c| c == "scan");
+        let st = e.run_state();
+        assert_eq!((st.current.as_str(), st.candidate.as_str(), st.hits), ("away", "", 0), "tick {i}");
+        assert!(writes <= 1, "tick {i}: {writes} writes");
+        if scanned {
+            scans.push(i);
+        }
+    }
+    // on battery in away: a scan every 300 s, not every 60 s
+    assert!(scans.len() >= 4, "{scans:?}");
+    assert!(scans.windows(2).all(|w| w[1] - w[0] >= 5), "{scans:?}");
+    assert_eq!(f.log().matches("Tailscale hold: not entering \"home\"").count(), 1);
+}
+
+#[test]
+fn tailnet_next_read_counts_from_the_return() {
+    let (f, e) = at_home("tn-slow");
+    {
+        let mut d = f.d();
+        d.wifi_fails = true;
+        d.locked_fails = true;
+    }
+    down_until_trigger(&f, &e);
+    assert!(e.tailnet_held());
+    // every Wi-Fi attempt now takes 90 s and fails
+    f.d().wifi_secs = 90.0;
+    f.calls();
+    step(&f, &e, 60);
+    assert_eq!(f.calls().iter().filter(|c| *c == "wifi true true").count(), 1);
+    let returned = f.d().mono;
+    // 15 s later, and 45: not yet
+    step(&f, &e, 15);
+    step(&f, &e, 30);
+    assert!(!f.calls().iter().any(|c| c.starts_with("wifi")));
+    // a full minute after it returned
+    step(&f, &e, 15);
+    assert_eq!(f.calls().iter().filter(|c| *c == "wifi true true").count(), 1);
+    assert!(f.d().mono - 90.0 - returned >= 60.0);
+}

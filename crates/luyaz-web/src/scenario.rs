@@ -790,6 +790,12 @@ pub fn view(g: &Got, l: Lang, sid: &str) -> View {
                     "The Wi-Fi watchdog took over while the agent was not responding. Staying in away; the pin is paused until 10 minutes of steady running.",
                     "后台曾无响应，Wi-Fi 看门狗已接管：保持在外出情景，固定暂停，稳定运行 10 分钟后恢复。",
                 ).into());
+            } else if s["tailnet_hold"].as_bool() == Some(true) {
+                tone = "warn";
+                reason = Some(l.pick(
+                    "Tailscale is unreachable, so Wi-Fi was turned back on: staying in away; scenarios turn Wi-Fi off again once Tailscale has been back for 10 minutes.",
+                    "Tailscale 连不上，Wi-Fi 已开回：保持外出，Tailscale 恢复 10 分钟后再按情景关 Wi-Fi。",
+                ).into());
             } else if let Some(e) = s["last_error"].as_str().filter(|e| !e.is_empty()) {
                 tone = "warn";
                 reason = Some(e.to_owned());
@@ -1959,6 +1965,22 @@ mod tests {
         let v = view(&got(Some(s), Some(Fail::Unreachable)), l, "");
         assert_eq!(v.tone, "stale");
         assert!(v.locked && v.meta.unwrap().contains("Settings stopped at"));
+    }
+
+    #[test]
+    fn scenario_card_tailnet_hold() {
+        let mut s = state(true);
+        s["current"] = json!("away");
+        s["tailnet_hold"] = json!(true);
+        let v = view(&got(Some(s.clone()), None), Lang::En, "");
+        assert_eq!((v.tone, v.state.as_str()), ("warn", "Away"));
+        assert!(v.reason.unwrap().contains("Tailscale is unreachable"));
+        let v = view(&got(Some(s.clone()), None), Lang::Zh, "");
+        assert!(v.reason.unwrap().starts_with("Tailscale 连不上，Wi-Fi 已开回"));
+        // the watchdog's takeover says its own reason first
+        s["guard_takeover"] = json!(true);
+        let v = view(&got(Some(s), None), Lang::En, "");
+        assert!(v.reason.unwrap().contains("watchdog"));
     }
 
     #[test]

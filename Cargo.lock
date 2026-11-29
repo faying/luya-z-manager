@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "luyaz-core"
-version = "1.108.0"
+version = "1.109.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "luyaz-web"
-version = "1.62.0"
+version = "1.63.0"
 dependencies = [
  "askama",
  "axum",

@@ -121,6 +121,26 @@ pub const HEARTBEAT_FILE: &str = "/tmp/scenario.heartbeat";
 pub const TAKEOVER_FILE: &str = "/tmp/luyaz/wifiguard.took-over";
 /// Uptime past which bootsafe treats its start as a core restart, not a boot.
 const RESTART_MIN_UPTIME: u64 = 300;
+
+// ── Tailscale lost while a scenario has the APs off (1128-W3) ────────────────
+//
+// The engine turned the APs off and Tailscale, the only way in from outside, has been gone for
+// `params.tailnet_restore_secs`: back to away (Wi-Fi on) and hold there — scenarios that turn
+// Wi-Fi off are not entered — until Tailscale has been up for `sc::TAILNET_STABLE_SECS`. Only
+// ever turns Wi-Fi on; turning it off again is detection's, as always. The decisions are
+// u60-policy's `tailnet_watch`; docs/designs/scenario-ap-restore.md has the whole design.
+
+/// Present while the hold lasts (tmpfs: a reboot starts clean, a core restart keeps it).
+/// `since=<uptime>` and `restored=0|1` (whether Wi-Fi was seen back on). Removing it by hand
+/// ends the hold.
+pub const TAILNET_HOLD_FILE: &str = "/tmp/luyaz/tailnet.hold";
+/// Tailscale has been seen up on this device: from then on "no answer at all" counts as down.
+/// Written once, removed when Tailscale reads as not in use twice in a row.
+pub const TAILNET_SEEN_FILE: &str = "/data/scenario/tailnet.seen";
+/// On battery, the hold keeps the device awake this long after Wi-Fi came back (monotonic).
+const HOLD_AWAKE_BATTERY_SECS: f64 = 1800.0;
+/// The `why` of a switch the hold made ([`Io::switched`]).
+pub const WHY_TAILNET: &str = "tailnet";
 /// The agent's tick records (`/tmp/scenario.tick.json`), read by u60d's shadow.
 pub const TICK_FILE: &str = "/tmp/scenario.tick.json";
 const TICK_RING: usize = 8;
@@ -264,13 +284,21 @@ pub trait Io: Send + Sync + 'static {
     /// The SIM's home MCC (`sc::sim_mcc_from`).
     fn sim_mcc(&self) -> Option<String>;
 
+    /// Tailscale right now, for the hold ([`TAILNET_HOLD_FILE`]); read at most once a minute and
+    /// only while a scenario has the APs off or the hold lasts. `Off` = this host cannot tell,
+    /// and the hold never starts.
+    fn tailnet(&self) -> sc::Reading {
+        sc::Reading::Off
+    }
+
     /// The tick records after a new one, as [`TICK_FILE`] holds them (the last eight, newest
     /// last): the agent writes the file for u60d's shadow; nobody else needs them.
     fn publish(&self, _ring: &str) {}
 
     /// A switch by detection finished: from `from` to `to` (named `name`); `ok` false = apply
-    /// failed and the engine fell back to away. Rare (hysteresis), so the host may keep it.
-    fn switched(&self, _from: &str, _to: &str, _name: &str, _ok: bool) {}
+    /// failed and the engine fell back to away; `why` = [`WHY_TAILNET`] when the Tailscale hold
+    /// made it. Rare (hysteresis), so the host may keep it.
+    fn switched(&self, _from: &str, _to: &str, _name: &str, _ok: bool, _why: Option<&str>) {}
 
     /// The decisions: u60-policy's built-in step, or a host's component of it.
     fn step(&self, i: &TickInput) -> TickOutcome {
@@ -407,6 +435,46 @@ pub struct Engine {
     /// The config file as last read or written (mtime, length): a hand edit is picked up on the
     /// next tick, not only when the core restarts (10-20: a copied scenarios.json sat unread).
     cfg_seen: Mutex<FileStamp>,
+    /// The Tailscale hold ([`TAILNET_HOLD_FILE`]).
+    tailnet: Mutex<Hold>,
+    /// `state.json` writes, for the tests that count them.
+    #[cfg(test)]
+    state_writes: std::sync::atomic::AtomicUsize,
+}
+
+/// The Tailscale hold's runtime state; the marker file carries `held` and `restored` across a
+/// core restart.
+#[derive(Default)]
+struct Hold {
+    w: sc::TailnetWatch,
+    /// When Tailscale may be read next (monotonic).
+    next_read: Option<f64>,
+    /// Uptime when the hold began (the marker's `since`).
+    since: u64,
+    /// Wi-Fi was seen back on; from then on the hold leaves the APs alone.
+    restored: bool,
+    restored_at: Option<f64>,
+    /// The marker was written: its disappearance ends the hold.
+    marker_ok: bool,
+    /// Sleep given back (on battery, past [`HOLD_AWAKE_BATTERY_SECS`]).
+    slept: bool,
+    vetoed_said: bool,
+    retry_said: bool,
+    /// Said (once per start) that away turns no AP on.
+    no_away_said: bool,
+}
+
+/// What the engine last wrote turned every AP it wrote off.
+fn aps_off_as_written(applied: &std::collections::BTreeMap<String, String>) -> bool {
+    !applied.is_empty() && applied.iter().all(|(k, v)| k.ends_with(".disabled") && v == "1")
+}
+
+/// The current scenario turns Wi-Fi off and the engine's last write did (not a hand-made
+/// "off", which the override latch keeps out of `applied`).
+fn engine_turned_wifi_off(cfg: &Config, st: &RunState) -> bool {
+    st.current != AWAY_ID
+        && cfg.scenario(&st.current).is_some_and(sc::turns_wifi_off)
+        && aps_off_as_written(&st.applied)
 }
 
 type FileStamp = Option<(Option<std::time::SystemTime>, u64)>;
@@ -432,6 +500,25 @@ impl Engine {
         let (state, state_bad): (RunState, _) = read_json_noted(&io.path(STATE_FILE));
         // a moved config is a new file state: `reload_config` must not take it as unchanged
         let cfg_seen = if cfg_bad.is_some() { stamp(&io.path(CONFIG_FILE)) } else { cfg_seen };
+        // a hold this process inherits (the core restarted during one)
+        let hold = match fs::read_to_string(io.path(TAILNET_HOLD_FILE)) {
+            Ok(text) => {
+                let mut h = Hold { marker_ok: true, ..Hold::default() };
+                h.w.enter_hold();
+                for line in text.lines() {
+                    match line.trim().split_once('=') {
+                        Some(("restored", v)) => h.restored = v == "1",
+                        Some(("since", v)) => h.since = v.parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+                if h.restored {
+                    h.restored_at = Some(io.mono());
+                }
+                h
+            }
+            Err(_) => Hold::default(),
+        };
         let e = Engine {
             io,
             cfg: Mutex::new(cfg),
@@ -442,6 +529,9 @@ impl Engine {
             tick_ring: Mutex::new(TickRing::default()),
             beat: Mutex::new(None),
             cfg_seen: Mutex::new(cfg_seen),
+            tailnet: Mutex::new(hold),
+            #[cfg(test)]
+            state_writes: Default::default(),
         };
         for bad in [cfg_bad, state_bad].into_iter().flatten() {
             e.log(&format!("at start: {bad}; using the defaults"));
@@ -473,6 +563,8 @@ impl Engine {
     }
 
     fn write_state(&self, st: &RunState) {
+        #[cfg(test)]
+        self.state_writes.fetch_add(1, Ordering::SeqCst);
         self.write_json(STATE_FILE, st);
     }
 
@@ -676,13 +768,11 @@ impl Engine {
     /// it wrote off.
     fn kept_after_restart(&self, prev: &RunState) -> Option<String> {
         let up = self.io.uptime_secs()?;
-        let off = |(k, v): (&String, &String)| k.ends_with(".disabled") && v == "1";
         (up >= RESTART_MIN_UPTIME
             && !Path::new(&self.p(TAKEOVER_FILE)).exists()
             && !prev.current.is_empty()
             && prev.current != AWAY_ID
-            && !prev.applied.is_empty()
-            && prev.applied.iter().all(off))
+            && aps_off_as_written(&prev.applied))
         .then(|| format!("Wi-Fi off by scenario \"{}\" (core restart, up {up} s)", prev.current))
     }
 
@@ -965,7 +1055,7 @@ impl Engine {
         }
     }
 
-    fn switch_to(&self, cfg: &Config, id: &str) {
+    fn switch_to(&self, cfg: &Config, id: &str, why: Option<&str>) {
         let Some(scen) = cfg.scenario(id) else {
             return;
         };
@@ -1020,7 +1110,11 @@ impl Engine {
         drop(st);
         // switch_to is only reached from tick (the HTTP paths go through bootsafe)
         self.publish(rec);
-        self.io.switched(&from, &to, &scen.name, applied_ok);
+        self.io.switched(&from, &to, &scen.name, applied_ok, why);
+        // switch_to just gave sleep back (or held it for this scenario): the hold decides
+        if self.tailnet_held() {
+            self.hold_awake(cfg);
+        }
     }
 
     /// One tick: the decisions are [`Io::step`]'s (u60-policy `scenario::step`), called before the
@@ -1037,6 +1131,10 @@ impl Engine {
         self.reload_config();
         let takeover = self.guard_takeover();
         let cfg = self.config();
+        // The guard's takeover comes first: no Tailscale counting, no marker touched meanwhile.
+        if !takeover && self.tailnet_tick(&cfg) {
+            return;
+        }
         let st = self.run_state();
         let enabled = self.enabled();
         let pin = self.pin();
@@ -1070,7 +1168,7 @@ impl Engine {
                 self.publish(json!({"kind": "takeover", "current": current, "enabled": enabled, "switch_to": would.then_some(AWAY_ID)}));
                 if let Some(to) = to {
                     self.log("Wi-Fi watchdog takeover: returning to away");
-                    self.switch_to(&cfg, &to);
+                    self.switch_to(&cfg, &to, None);
                 }
                 return;
             }
@@ -1101,7 +1199,9 @@ impl Engine {
                     "switch_to": (pinned != current).then_some(&pinned),
                 }));
                 if let Intent::Switch { to } = &out.intent {
-                    self.switch_to(&cfg, to);
+                    if !self.hold_vetoes_pin(&cfg, to) {
+                        self.switch_to(&cfg, to, None);
+                    }
                 } else if let Some(r) = &out.restores {
                     // No scans while pinned, so failed restores get their retry
                     // here instead (same rule as the scan path below).
@@ -1158,7 +1258,7 @@ impl Engine {
                 }));
                 if let Intent::Switch { to } = &out.intent {
                     self.log("cannot scan and Wi-Fi is off — failing open to the away scenario");
-                    self.switch_to(&cfg, to);
+                    self.switch_to(&cfg, to, None);
                 }
                 return;
             }
@@ -1199,12 +1299,22 @@ impl Engine {
         }
         let detected = sc::detect(&cfg, &all, mcc.as_deref()).unwrap_or_else(|| AWAY_ID.to_string());
 
-        *lk(&self.state) = out.state.clone();
-        self.write_state(&out.state);
-        let switch = match &out.intent {
+        let mut switch = match &out.intent {
             Intent::Switch { to } => Some(to.clone()),
             _ => None,
         };
+        // The Tailscale hold: neither a switch into a scenario that turns Wi-Fi off nor the
+        // count towards one (the candidate would speed scanning up and flicker on the screen).
+        let blocked = switch.as_deref().is_some_and(|to| self.hold_blocks(&cfg, to))
+            || (!out.state.candidate.is_empty() && self.hold_blocks(&cfg, &out.state.candidate));
+        if blocked {
+            switch = None;
+            out.state.candidate.clear();
+            out.state.hits = 0;
+            out.state.misses = 0;
+        }
+        *lk(&self.state) = out.state.clone();
+        self.write_state(&out.state);
         // nets[..first] is the first scan; the rest (if rechecked) the second
         self.publish(json!({
             "kind": "scan", "before": before, "interval": interval, "charging": charging,
@@ -1214,8 +1324,326 @@ impl Engine {
         }));
 
         if let Some(to) = switch {
-            self.switch_to(&cfg, &to);
+            self.switch_to(&cfg, &to, None);
         }
+    }
+
+    // ── the Tailscale hold (1128-W3) ────────────────────────────────────────
+
+    /// The hold lasts (for the status endpoints too).
+    pub fn tailnet_held(&self) -> bool {
+        let (held, marker_ok) = {
+            let h = lk(&self.tailnet);
+            (h.w.held, h.marker_ok)
+        };
+        // a marker removed by hand ends the hold at once, even before the next tick's exit_hold
+        // (during a guard takeover, when the tick skips the hold, too)
+        held && !(marker_ok && !Path::new(&self.p(TAILNET_HOLD_FILE)).exists())
+    }
+
+    /// The hold's part of a tick, before the decisions: read Tailscale when due, and start, keep
+    /// or end the hold. True = it switched, and this tick is over.
+    fn tailnet_tick(&self, cfg: &Config) -> bool {
+        let enabled = self.enabled();
+        let n = cfg.params.tailnet_restore_secs;
+        let (held, marker_ok) = {
+            let h = lk(&self.tailnet);
+            (h.w.held, h.marker_ok)
+        };
+        let off = if !enabled {
+            Some("the engine was switched off")
+        } else if cfg.scenarios.is_empty() {
+            Some("no scenarios configured")
+        } else if n == 0 {
+            Some("tailnet_restore_secs is 0")
+        } else {
+            None
+        };
+        if let Some(why) = off {
+            if held {
+                self.exit_hold(cfg, why);
+            } else {
+                lk(&self.tailnet).w = sc::TailnetWatch::default();
+            }
+            return false;
+        }
+        if held && marker_ok && !Path::new(&self.p(TAILNET_HOLD_FILE)).exists() {
+            self.exit_hold(cfg, "its marker was removed");
+            return false;
+        }
+        let now = self.io.mono();
+        let st = self.run_state();
+        let off_by_engine = engine_turned_wifi_off(cfg, &st);
+        {
+            let mut h = lk(&self.tailnet);
+            if !h.w.held && !off_by_engine {
+                h.w = sc::TailnetWatch::default();
+                h.next_read = None;
+                return false;
+            }
+            if h.next_read.is_some_and(|t| now < t) {
+                return false;
+            }
+            h.next_read = Some(now + sc::TAILNET_CHECK_SECS as f64);
+        }
+        let seen_path = self.p(TAILNET_SEEN_FILE);
+        let seen = Path::new(&seen_path).exists();
+        let r = self.io.tailnet();
+        let (step, offs) = {
+            let mut h = lk(&self.tailnet);
+            let s = sc::tailnet_watch(&mut h.w, r, seen, now, off_by_engine, n as f64, sc::TAILNET_STABLE_SECS);
+            (s, h.w.offs)
+        };
+        match step.seen {
+            sc::Seen::Remember => {
+                let _ = fs::create_dir_all(self.p(DIR));
+                if let Err(e) = atomic_write(&seen_path, b"1\n") {
+                    self.log(&format!("could not write {seen_path}: {e}"));
+                }
+            }
+            sc::Seen::Forget => {
+                let _ = fs::remove_file(&seen_path);
+            }
+            sc::Seen::Keep => {}
+        }
+        match step.verdict {
+            sc::Verdict::Trigger => {
+                let switched = self.tailnet_trigger(cfg, &st, n);
+                self.tailnet_read_later();
+                switched
+            }
+            sc::Verdict::Release => {
+                let why = if offs >= sc::TAILNET_OFF_READINGS {
+                    "Tailscale is not in use any more"
+                } else {
+                    "Tailscale has been up for 10 min"
+                };
+                self.exit_hold(cfg, why);
+                false
+            }
+            sc::Verdict::Held => {
+                let switched = self.tailnet_check(cfg, &st);
+                self.tailnet_read_later();
+                switched
+            }
+            sc::Verdict::Idle | sc::Verdict::Counting => false,
+        }
+    }
+
+    /// The next reading a full minute after a `switch_to` or a Wi-Fi retry returned (either can
+    /// take minutes), not after it began.
+    fn tailnet_read_later(&self) {
+        let next = self.io.mono() + sc::TAILNET_CHECK_SECS as f64;
+        lk(&self.tailnet).next_read = Some(next);
+    }
+
+    /// Down for `n` seconds with the APs off: marker first (a crash after it still ends in
+    /// away), then away. No retry in this tick if that did not bring Wi-Fi up: the next reading's.
+    fn tailnet_trigger(&self, cfg: &Config, st: &RunState, n: u64) -> bool {
+        if self.io.beaconing() {
+            lk(&self.tailnet).w = sc::TailnetWatch::default();
+            self.log("Tailscale unreachable while the scenario has Wi-Fi off, but an AP is up (switched on by hand): leaving Wi-Fi as it is");
+            return false;
+        }
+        if !cfg.scenario(AWAY_ID).is_some_and(sc::turns_wifi_on) {
+            let first = {
+                let mut h = lk(&self.tailnet);
+                h.w = sc::TailnetWatch::default();
+                !std::mem::replace(&mut h.no_away_said, true)
+            };
+            if first {
+                self.log("Tailscale unreachable while Wi-Fi is off, but the away scenario turns no AP on: not restoring Wi-Fi");
+            }
+            return false;
+        }
+        let since = self.io.uptime_secs().unwrap_or(0);
+        let marker_ok = self.write_hold_marker(since, false);
+        {
+            let mut h = lk(&self.tailnet);
+            let no_away_said = h.no_away_said;
+            *h = Hold { since, marker_ok, no_away_said, next_read: h.next_read, ..Hold::default() };
+            h.w.enter_hold();
+        }
+        self.log(&format!(
+            "Tailscale unreachable for {n} s while scenario {:?} had Wi-Fi off: turning Wi-Fi back on (away); scenarios that turn it off wait until Tailscale has been up for 10 min",
+            st.current
+        ));
+        self.switch_to(cfg, AWAY_ID, Some(WHY_TAILNET));
+        if self.io.beaconing() {
+            self.hold_latch();
+        }
+        true
+    }
+
+    /// One reading while the hold lasts: back in away (a core restart left nothing applied, or
+    /// a crash came between the marker and the switch), Wi-Fi on until it is seen on, sleep.
+    fn tailnet_check(&self, cfg: &Config, st: &RunState) -> bool {
+        let mut switched = false;
+        if st.current.is_empty() || (st.current != AWAY_ID && cfg.scenario(&st.current).is_some_and(sc::turns_wifi_off))
+        {
+            self.log("Tailscale hold: back to away");
+            self.switch_to(cfg, AWAY_ID, None);
+            switched = true;
+        }
+        if !lk(&self.tailnet).restored {
+            if self.io.beaconing() {
+                self.hold_latch();
+            } else if !switched {
+                match self.io.wifi_apply(true, true) {
+                    Ok(()) if self.io.beaconing() => self.hold_latch(),
+                    Ok(()) => {}
+                    Err(e) => {
+                        let first = !std::mem::replace(&mut lk(&self.tailnet).retry_said, true);
+                        if first {
+                            self.log(&format!("Tailscale hold: turning Wi-Fi on failed ({e}); trying again every minute"));
+                        }
+                    }
+                }
+            }
+        }
+        if !switched {
+            self.hold_awake(cfg);
+        }
+        switched
+    }
+
+    /// Wi-Fi is seen on for the first time in this hold: what the engine wrote is now "on" (so a
+    /// later "off" scenario is not mistaken for a hand-made change), and the hold leaves the APs
+    /// alone from here.
+    fn hold_latch(&self) {
+        {
+            let mut st = lk(&self.state);
+            let mut changed = false;
+            for k in sc::WIFI_KEYS {
+                let v = self.io.uci_get(k).unwrap_or_default();
+                if st.applied.get(k) != Some(&v) {
+                    st.applied.insert(k.to_string(), v);
+                    changed = true;
+                }
+            }
+            // a switch to away that worked latched these already
+            if changed {
+                self.write_state(&st);
+            }
+        }
+        let (since, marker_ok) = {
+            let mut h = lk(&self.tailnet);
+            h.restored = true;
+            h.restored_at = Some(self.io.mono());
+            (h.since, h.marker_ok)
+        };
+        if marker_ok {
+            let ok = self.write_hold_marker(since, true);
+            lk(&self.tailnet).marker_ok = ok;
+        }
+        self.log("Tailscale hold: Wi-Fi is on");
+    }
+
+    fn write_hold_marker(&self, since: u64, restored: bool) -> bool {
+        let path = self.p(TAILNET_HOLD_FILE);
+        let text = format!("since={since}\nrestored={}\n", u8::from(restored));
+        let r = match Path::new(&path).parent() {
+            Some(dir) => fs::create_dir_all(dir),
+            None => Ok(()),
+        }
+        .and_then(|()| atomic_write(&path, text.as_bytes()));
+        if let Err(e) = &r {
+            self.log(&format!("could not write {path}: {e}; holding Wi-Fi on anyway"));
+        }
+        r.is_ok()
+    }
+
+    /// The hold keeps the device awake: always on the charger; on battery until
+    /// [`HOLD_AWAKE_BATTERY_SECS`] after Wi-Fi came back, then sleep is given back and the hold
+    /// stays. Called after any `switch_to`, which sets sleep for its scenario.
+    fn hold_awake(&self, cfg: &Config) {
+        if !self.tailnet_held() {
+            return;
+        }
+        let charging = self.io.charging().unwrap_or(false);
+        let now = self.io.mono();
+        let give_back = {
+            let mut h = lk(&self.tailnet);
+            let give_back = !charging && h.restored_at.is_some_and(|t| now - t >= HOLD_AWAKE_BATTERY_SECS);
+            if give_back && std::mem::replace(&mut h.slept, true) {
+                return; // already given back
+            }
+            if !give_back {
+                h.slept = false;
+            }
+            give_back
+        };
+        if give_back {
+            // the scenario's own sleep rule, as exit_hold
+            let current = self.run_state().current;
+            if !cfg.scenario(&current).is_some_and(|s| s.inhibit_sleep) {
+                self.io.set_auto_sleep(true);
+                self.clear_wakealarm();
+                self.log("Tailscale hold: on battery for 30 min since Wi-Fi came back; the device may sleep again");
+            }
+        } else {
+            self.io.set_auto_sleep(false);
+            self.arm_wakealarm(cfg.params.scan_interval_home_secs.max(sc::TAILNET_CHECK_SECS) as i64 + 30);
+        }
+    }
+
+    /// Every way out of the hold: marker gone, the count and the candidate cleared (re-entering
+    /// a scenario takes its full `enter_hits` again), sleep given back unless the scenario holds it.
+    fn exit_hold(&self, cfg: &Config, why: &str) {
+        let was = {
+            let mut h = lk(&self.tailnet);
+            let was = h.w.held;
+            let no_away_said = h.no_away_said;
+            *h = Hold { no_away_said, ..Hold::default() };
+            was
+        };
+        let _ = fs::remove_file(self.p(TAILNET_HOLD_FILE));
+        if !was {
+            return;
+        }
+        let current = {
+            let mut st = lk(&self.state);
+            st.candidate.clear();
+            st.hits = 0;
+            st.misses = 0;
+            self.write_state(&st);
+            st.current.clone()
+        };
+        if !cfg.scenario(&current).is_some_and(|s| s.inhibit_sleep) {
+            self.io.set_auto_sleep(true);
+            self.clear_wakealarm();
+        }
+        self.log(&format!("Tailscale hold ended ({why}); scenarios may turn Wi-Fi off again"));
+    }
+
+    /// While the hold lasts, `to` turns Wi-Fi off and is not entered (by detection or by the
+    /// pin), nor counted towards. Said once per hold.
+    fn hold_blocks(&self, cfg: &Config, to: &str) -> bool {
+        if !cfg.scenario(to).is_some_and(sc::turns_wifi_off) || !self.tailnet_held() {
+            return false;
+        }
+        let first = !std::mem::replace(&mut lk(&self.tailnet).vetoed_said, true);
+        if first {
+            self.log(&format!(
+                "Tailscale hold: not entering {to:?} (it turns Wi-Fi off) until Tailscale has been up for 10 min"
+            ));
+        }
+        true
+    }
+
+    /// The pin's switch, held off: a candidate left from before the pin is cleared too.
+    fn hold_vetoes_pin(&self, cfg: &Config, to: &str) -> bool {
+        if !self.hold_blocks(cfg, to) {
+            return false;
+        }
+        let mut st = lk(&self.state);
+        if !st.candidate.is_empty() || st.hits != 0 || st.misses != 0 {
+            st.candidate.clear();
+            st.hits = 0;
+            st.misses = 0;
+            self.write_state(&st);
+        }
+        true
     }
 
     // ── CHILL hooks ─────────────────────────────────────────────────────────

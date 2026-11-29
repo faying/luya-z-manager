@@ -41,6 +41,15 @@ fn item(v: &Value, t: i64) -> Option<Value> {
                     format!("Switching to {name} failed; back to away"),
                     "warn",
                 )
+            } else if s("why") == "tailnet" {
+                // the scenario engine's Tailscale hold (1128-W3): Wi-Fi was off, Tailscale gone
+                ev(
+                    t,
+                    "scenario",
+                    "Tailscale 连不上，Wi-Fi 已开回".into(),
+                    "Tailscale unreachable; Wi-Fi back on".into(),
+                    "warn",
+                )
             } else {
                 ev(
                     t,
@@ -306,6 +315,29 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn today_scenario_why_tailnet() {
+        let e = item(&json!({"k": "scenario", "from": "home", "to": "away", "name": "外出", "ok": true, "why": "tailnet"}), 5).unwrap();
+        assert_eq!(
+            (
+                e["text_zh"].as_str(),
+                e["text_en"].as_str(),
+                e["tone"].as_str()
+            ),
+            (
+                Some("Tailscale 连不上，Wi-Fi 已开回"),
+                Some("Tailscale unreachable; Wi-Fi back on"),
+                Some("warn")
+            )
+        );
+    }
+
+    #[test]
+    fn today_scenario_failed_beats_why() {
+        let e = item(&json!({"k": "scenario", "from": "home", "to": "away", "name": "外出", "ok": false, "why": "tailnet"}), 5).unwrap();
+        assert_eq!(e["text_zh"], "切到「外出」没成功，回到外出");
+    }
 
     fn dir(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("u60d-today-{name}-{}", std::process::id()));

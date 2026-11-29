@@ -63,12 +63,15 @@ impl Engine {
         let enabled = self.enabled();
         let pin = self.pin();
         let takeover = self.takeover_marked();
+        let tailnet_hold = self.tailnet_held();
         let cfg = lk(&self.cfg);
         let st = lk(&self.state);
         json!({
             "enabled": enabled,
             "pin": pin,
             "guard_takeover": takeover,
+            // Tailscale lost while Wi-Fi was off: back in away until it has been up for 10 min
+            "tailnet_hold": tailnet_hold,
             "current": st.current,
             "candidate": st.candidate,
             "hits": st.hits,

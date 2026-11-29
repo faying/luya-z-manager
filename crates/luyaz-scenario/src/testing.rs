@@ -25,6 +25,17 @@ pub struct Dev {
     pub exec_fails: Vec<String>,
     pub records: Vec<Value>,
     pub auto_sleep: Option<bool>,
+    /// `wifi_apply_locked` (the rollback's "on") fails too while this is set.
+    pub locked_fails: bool,
+    /// What `tailnet()` returns next, in order (then the last one, again and again).
+    pub tailnet: VecDeque<sc::Reading>,
+    pub last_tailnet: Option<sc::Reading>,
+    pub tailnet_reads: usize,
+    pub charging: bool,
+    /// `Io::switched`: (to, ok, why), in order.
+    pub switched: Vec<(String, bool, Option<String>)>,
+    /// How long each `wifi_apply` takes (both clocks move on by it).
+    pub wifi_secs: f64,
 }
 
 pub struct Fake {
@@ -159,6 +170,9 @@ impl Io for Fake {
     fn wifi_apply(&self, a: bool, b: bool) -> Result<(), String> {
         let mut d = self.d();
         d.calls.push(format!("wifi {a} {b}"));
+        let took = d.wifi_secs;
+        d.mono += took;
+        d.now += took as i64;
         if d.wifi_fails {
             return Err("AP state not observable within deadline".into());
         }
@@ -172,6 +186,9 @@ impl Io for Fake {
     fn wifi_apply_locked(&self, _lk: &luyaz_wifi::WifiLock, a: bool, b: bool) -> Result<(), String> {
         let mut d = self.d();
         d.calls.push(format!("wifi-locked {a} {b}"));
+        if d.locked_fails {
+            return Err("AP state not observable within deadline".into());
+        }
         d.uci.insert(luyaz_wifi::AP_2G.into(), if a { "0" } else { "1" }.into());
         d.uci.insert(luyaz_wifi::AP_5G.into(), if b { "0" } else { "1" }.into());
         Ok(())
@@ -204,10 +221,20 @@ impl Io for Fake {
         d.calls.push(format!("auto-sleep {enabled}"));
     }
     fn charging(&self) -> Option<bool> {
-        Some(false)
+        Some(self.d().charging)
     }
     fn sim_mcc(&self) -> Option<String> {
         self.d().mcc.clone()
+    }
+    fn switched(&self, _from: &str, to: &str, _name: &str, ok: bool, why: Option<&str>) {
+        self.d().switched.push((to.to_string(), ok, why.map(str::to_string)));
+    }
+    fn tailnet(&self) -> sc::Reading {
+        let mut d = self.d();
+        d.tailnet_reads += 1;
+        let next = d.tailnet.pop_front().or(d.last_tailnet).unwrap_or(sc::Reading::Off);
+        d.last_tailnet = Some(next);
+        next
     }
     fn publish(&self, ring: &str) {
         let v: Value = serde_json::from_str(ring).unwrap();

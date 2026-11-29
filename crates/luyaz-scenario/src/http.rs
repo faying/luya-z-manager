@@ -92,6 +92,9 @@ impl Engine {
             let _ = fs::write(self.p(DISABLED_FLAG), "");
             self.log("engine disabled — restoring away scenario");
             self.bootsafe();
+            // off ends a Tailscale hold too, here and now (marker, memory, sleep)
+            let cfg = self.config();
+            self.exit_hold(&cfg, "the engine was switched off");
             self.run_restores(None, false);
         }
         self.ok_state()

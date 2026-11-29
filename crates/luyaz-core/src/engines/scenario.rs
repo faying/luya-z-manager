@@ -17,6 +17,7 @@
 //! slept is not wedged) makes u60d exit, so procd starts it again: the Wi-Fi lock is a flock and
 //! goes only with the process.
 
+use luyaz_scenario::policy::Reading;
 use luyaz_scenario::{Engine as ScenarioEngine, Io};
 use serde_json::{Value, json};
 use std::sync::{
@@ -212,12 +213,24 @@ impl Io for U60dIo {
         format!("{}{p}", self.root)
     }
 
-    /// The home timeline's scenario switches (`long/events.jsonl`, kind `scenario`).
-    fn switched(&self, from: &str, to: &str, name: &str, ok: bool) {
-        crate::longterm::note(
-            "scenario",
-            json!({"from": from, "to": to, "name": name, "ok": ok}),
-        );
+    /// The home timeline's scenario switches (`long/events.jsonl`, kind `scenario`); `why` is
+    /// set when the engine's Tailscale hold made the switch.
+    fn switched(&self, from: &str, to: &str, name: &str, ok: bool, why: Option<&str>) {
+        let mut ev = json!({"from": from, "to": to, "name": name, "ok": ok});
+        if let Some(w) = why {
+            ev["why"] = json!(w);
+        }
+        crate::longterm::note("scenario", ev);
+    }
+
+    fn tailnet(&self) -> Reading {
+        use crate::longterm::power;
+        let h = |p: &str| std::path::PathBuf::from(self.path(p));
+        tailnet_reading(
+            h(TS_DISABLED).exists(),
+            std::fs::read_to_string(h(power::RC_LOCAL)).is_ok_and(|t| t.contains(power::TS_START)),
+            || power::ts_get(&h(power::TS_SOCK), "/localapi/v0/status?peers=false"),
+        )
     }
 
     fn active(&self) -> bool {
@@ -300,6 +313,42 @@ impl Io for U60dIo {
     fn sim_mcc(&self) -> Option<String> {
         let sim = self.hub.as_ref()?.view("sim")?;
         luyaz_scenario::policy::mcc_from_core_sim(&luyaz_scenario::Json::from(sim.data.clone()))
+    }
+}
+
+/// `start.sh disable` creates it and leaves rc.local as it is: Tailscale is off on purpose.
+const TS_DISABLED: &str = "/data/tailscale/disabled";
+
+/// Tailscale for the scenario engine's hold (1128-W3): switched off by its start script, or
+/// not started by rc.local, is `Off` (the socket is not asked); else tailscaled's LocalAPI
+/// status without peers (`ask`, 2 s: `Err` = no answer at all, `Ok(None)` = not HTTP).
+/// An unknown query parameter is ignored by tailscaled, so an older one answers in full.
+pub(crate) fn tailnet_reading(
+    disabled: bool,
+    rc_starts: bool,
+    ask: impl FnOnce() -> Result<Option<(u16, String)>, ()>,
+) -> Reading {
+    if disabled || !rc_starts {
+        return Reading::Off;
+    }
+    let body = match ask() {
+        Err(()) => return Reading::NoAnswer,
+        Ok(Some((200, body))) => body,
+        Ok(Some((500..=599, _))) => return Reading::NoAnswer,
+        Ok(_) => return Reading::Unknown,
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&body) else {
+        return Reading::Unknown;
+    };
+    match v["BackendState"].as_str() {
+        Some("Running") => match v["Self"]["Online"].as_bool() {
+            Some(true) => Reading::Up,
+            Some(false) => Reading::Down,
+            None => Reading::Unknown,
+        },
+        Some("Starting") => Reading::Down,
+        Some("NeedsLogin" | "NeedsMachineAuth" | "Stopped") => Reading::Off,
+        _ => Reading::Unknown,
     }
 }
 
@@ -421,7 +470,109 @@ pub async fn run(c: Compat, make: MakeIo) {
 
 #[cfg(test)]
 mod home_tests {
-    use super::configured_home;
+    use super::{Reading, configured_home, tailnet_reading};
+
+    fn read(answer: Result<Option<(u16, String)>, ()>) -> Reading {
+        tailnet_reading(false, true, || answer)
+    }
+
+    fn status(state: &str, online: Option<bool>) -> Result<Option<(u16, String)>, ()> {
+        let mut v = serde_json::json!({"BackendState": state, "Self": {}});
+        if let Some(o) = online {
+            v["Self"]["Online"] = serde_json::json!(o);
+        }
+        Ok(Some((200, v.to_string())))
+    }
+
+    /// The device's Io over a test root: rc.local, the start script's switch and tailscaled's
+    /// socket are the root's, not the machine's.
+    #[test]
+    fn u60d_io_reads_tailscale_under_its_root() {
+        use luyaz_scenario::Io;
+        use std::io::{Read, Write};
+        let root = std::env::temp_dir().join(format!("luyaz-tn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["etc", "tmp", "data/tailscale"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let io = super::U60dIo {
+            root: root.to_string_lossy().into_owned(),
+            base: String::new(),
+            token: None,
+            hub: None,
+            wifi: super::WifiHost {
+                control: String::new(),
+                token: None,
+            },
+            active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        // no rc.local under the root: not installed
+        assert_eq!(io.tailnet(), Reading::Off);
+        std::fs::write(root.join("etc/rc.local"), "sh /data/tailscale/start.sh &\n").unwrap();
+        // installed, nothing listening under the root
+        assert_eq!(io.tailnet(), Reading::NoAnswer);
+        let sock = root.join("tmp/tailscaled.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 512];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = c.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let body = r#"{"BackendState":"Running","Self":{"Online":true}}"#;
+            c.write_all(format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}").as_bytes())
+                .unwrap();
+            String::from_utf8_lossy(&req).lines().next().unwrap_or("").to_string()
+        });
+        assert_eq!(io.tailnet(), Reading::Up);
+        assert_eq!(server.join().unwrap(), "GET /localapi/v0/status?peers=false HTTP/1.0");
+        // switched off by its start script: the socket is not asked
+        std::fs::write(root.join("data/tailscale/disabled"), "").unwrap();
+        assert_eq!(io.tailnet(), Reading::Off);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tailnet_reading_off_without_asking() {
+        let asked = std::cell::Cell::new(false);
+        let ask = || {
+            asked.set(true);
+            status("Running", Some(true))
+        };
+        // start.sh disable leaves rc.local alone
+        assert_eq!(tailnet_reading(true, true, ask), Reading::Off);
+        assert_eq!(
+            tailnet_reading(false, false, || status("Running", Some(true))),
+            Reading::Off
+        );
+        assert!(!asked.get());
+    }
+
+    #[test]
+    fn tailnet_reading_from_the_status() {
+        assert_eq!(read(status("Running", Some(true))), Reading::Up);
+        assert_eq!(read(status("Running", Some(false))), Reading::Down);
+        assert_eq!(read(status("Running", None)), Reading::Unknown);
+        assert_eq!(read(status("Starting", None)), Reading::Down);
+        for s in ["NeedsLogin", "NeedsMachineAuth", "Stopped"] {
+            assert_eq!(read(status(s, None)), Reading::Off, "{s}");
+        }
+        assert_eq!(read(status("NoState", None)), Reading::Unknown);
+    }
+
+    #[test]
+    fn tailnet_reading_without_a_status() {
+        assert_eq!(read(Err(())), Reading::NoAnswer);
+        assert_eq!(read(Ok(Some((503, String::new())))), Reading::NoAnswer);
+        assert_eq!(read(Ok(Some((404, String::new())))), Reading::Unknown);
+        assert_eq!(read(Ok(None)), Reading::Unknown);
+        assert_eq!(read(Ok(Some((200, "not json".into())))), Reading::Unknown);
+    }
 
     #[test]
     fn home_comes_from_the_saved_config_only() {

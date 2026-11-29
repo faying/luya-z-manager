@@ -21,6 +21,14 @@
 - sentinel：把屏幕交回原厂 UI 或显示说明框之前，若触屏关掉背光后没能再点亮（`/tmp/luyaz/ui-bl-hold` 还在），就把亮度写回去（不超过 `max_brightness`；标记里没有有效亮度只删标记；写失败保留标记）。仍有 luyaz-ui 在跑时跳过，不和它抢着写；没有标记就什么都不做。
 - esim 包：`qmi_uim_probe` 的 `close <通道> [槽]`、`iccid [槽]`（卡会话 6/7，u60g 11-16 只读核对：会话 7 就是槽 2）、`apps`/`provision` 按槽取 USIM；用法行写出 `close <chan> [slot]`，core 看到才按槽关通道（旧 probe 会关到槽 1，所以不关）。装机包读 EID 改成两槽都试；修掉 `flock -w`（设备的 busybox 没有 `-w`，以前这一步总是读不到）。
 
+## lweb 1.63.0 — 2026-11-29
+
+- 情景引擎因为 Tailscale 连不上而保持 Wi-Fi 开着时，情景卡片说明原因。
+
+## core 1.109.0 — 2026-11-29
+
+- 情景关着 Wi-Fi、Tailscale 又连续 10 分钟连不上时（`params.tailnet_restore_secs`，默认 600，0 = 关），情景引擎把 Wi-Fi 开回来（外出），并且保持在外出：会关 Wi-Fi 的情景（包括固定的）都不进，直到 Tailscale 恢复满 10 分钟。只会开、不会关。没装、停用（`/data/tailscale/disabled`）、登出或 `tailscale down` 的 Tailscale 都不会触发。开回失败每分钟重试；用电池时，Wi-Fi 开回后最多再保持清醒 30 分钟。原因写在标记 `/tmp/luyaz/tailnet.hold`（删掉它即结束保持）、情景日志、时间线和 `GET /api/scenario` 的 `tailnet_hold` 里。
+
 ## core 1.108.0 — 2026-11-29
 
 - eSIM 卡锁改成出错就不动卡（`docs/designs/esim-card-guard.md`，1117-E2、1128-M1）。`/var/run/luyaz-esim.lock` 打不开或锁不上时，lpac 和探针一律不跑：写操作、`status`、`reread` 回 409 `card_lock`（在选卡之前就回，双卡机不会一直说「还在认卡」），profile 列表回上次的，通知回 `null`；别的进程拿着锁照旧等。等锁改成 `try_lock` 轮询，信号（EINTR）只算再试一次。锁坏掉时记一行日志，恢复时再记一行。下载、删除、改名和切换的 enable 在写的那一次持锁里重读这一槽的 EID：换了别的卡，改名回 409 `card_changed`，下载、删除、切换的作业 `reason: "card_changed"`；EID 读不出来回 503 / `card_unconfirmed`；两种都什么都不发，下载、删除的在途记录删掉，并记住新卡的 EID。切换的 catBusy 重试中，卡确认不了就跳过这一轮继续等（照样能取消）。切换的「同一张 eUICC」标记只在卡真的换上 profile 之后才记。切换在重置基带前锁坏了，就以 `done`、`reason: "card_lock"`（重启后生效）结束，不会重启设备。体检：卡锁拿不到时多一行 `esim-lock`。装机包没有 `flock` 时不再读 EID。

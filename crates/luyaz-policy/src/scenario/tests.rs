@@ -1458,3 +1458,262 @@ fn the_direct_read_follows_the_data_slot() {
         "current_sim_slot": "2"}));
     assert_eq!(mcc_from_sim_info(&unreported), None);
 }
+
+// ── Tailscale lost while the APs are off (1128-W3) ──
+
+/// Feed `readings` (monotonic second, reading) to a watch; the verdicts.
+fn watch(w: &mut TailnetWatch, seen: bool, readings: &[(f64, Reading)]) -> Vec<Verdict> {
+    readings
+        .iter()
+        .map(|&(t, r)| tailnet_watch(w, r, seen, t, true, 600.0, TAILNET_STABLE_SECS).verdict)
+        .collect()
+}
+
+fn downs(from: f64, to: f64) -> Vec<(f64, Reading)> {
+    let mut v = Vec::new();
+    let mut t = from;
+    while t <= to {
+        v.push((t, Reading::Down));
+        t += 60.0;
+    }
+    v
+}
+
+#[test]
+fn tailnet_watch_triggers_at_n() {
+    let mut w = TailnetWatch::default();
+    let v = watch(&mut w, true, &downs(0.0, 540.0));
+    assert!(v.iter().all(|x| *x == Verdict::Counting), "{v:?}");
+    assert_eq!(
+        watch(&mut w, true, &[(600.0, Reading::Down)]),
+        [Verdict::Trigger]
+    );
+    // the trigger does not hold by itself: the host does, once its marker is written
+    assert!(!w.held);
+    w.enter_hold();
+    assert!(w.held);
+    assert_eq!((w.acc, w.last), (0.0, None));
+}
+
+#[test]
+fn tailnet_watch_up_or_off_resets() {
+    for r in [Reading::Up, Reading::Off] {
+        let mut w = TailnetWatch::default();
+        watch(&mut w, true, &downs(0.0, 300.0));
+        assert_eq!(watch(&mut w, true, &[(360.0, r)]), [Verdict::Idle]);
+        assert_eq!(w.acc, 0.0);
+        // counting starts again from the next down
+        watch(&mut w, true, &downs(420.0, 960.0));
+        assert_eq!(
+            watch(&mut w, true, &[(1020.0, Reading::Down)]),
+            [Verdict::Trigger]
+        );
+    }
+}
+
+#[test]
+fn tailnet_watch_unknown_neither_counts_nor_resets() {
+    let mut w = TailnetWatch::default();
+    watch(
+        &mut w,
+        true,
+        &[
+            (0.0, Reading::Down),
+            (300.0, Reading::Unknown),
+            (360.0, Reading::Down),
+        ],
+    );
+    assert_eq!(w.acc, 60.0);
+    // held: an unknown does not move the stable time on either
+    let mut w = TailnetWatch::default();
+    w.enter_hold();
+    watch(
+        &mut w,
+        true,
+        &[
+            (0.0, Reading::Up),
+            (60.0, Reading::Up),
+            (500.0, Reading::Unknown),
+            (560.0, Reading::Up),
+        ],
+    );
+    assert_eq!(w.acc, 120.0);
+    assert!(w.held);
+    // an unknown before anything is counted starts nothing
+    let mut w = TailnetWatch::default();
+    assert_eq!(
+        watch(&mut w, true, &[(0.0, Reading::Unknown)]),
+        [Verdict::Idle]
+    );
+}
+
+#[test]
+fn tailnet_watch_gap_capped() {
+    let mut w = TailnetWatch::default();
+    watch(
+        &mut w,
+        true,
+        &[(0.0, Reading::Down), (3600.0, Reading::Down)],
+    );
+    assert_eq!(w.acc, TAILNET_GAP_CAP_SECS);
+}
+
+#[test]
+fn tailnet_watch_needs_wifi_off_by_engine() {
+    let mut w = TailnetWatch::default();
+    watch(&mut w, true, &downs(0.0, 300.0));
+    let s = tailnet_watch(&mut w, Reading::Down, true, 360.0, false, 600.0, 600.0);
+    assert_eq!(s.verdict, Verdict::Idle);
+    assert_eq!(w, TailnetWatch::default());
+    for t in [420.0, 1200.0, 2400.0] {
+        assert_eq!(
+            tailnet_watch(&mut w, Reading::Down, true, t, false, 600.0, 600.0).verdict,
+            Verdict::Idle
+        );
+    }
+}
+
+#[test]
+fn tailnet_watch_release_after_m_up() {
+    let ups = |from: f64, to: f64| -> Vec<(f64, Reading)> {
+        let mut v = Vec::new();
+        let mut t = from;
+        while t <= to {
+            v.push((t, Reading::Up));
+            t += 60.0;
+        }
+        v
+    };
+    let mut w = TailnetWatch::default();
+    w.enter_hold();
+    assert!(
+        watch(&mut w, true, &ups(0.0, 540.0))
+            .iter()
+            .all(|x| *x == Verdict::Held)
+    );
+    // one down in between: the stable time starts over
+    assert_eq!(
+        watch(&mut w, true, &[(560.0, Reading::Down)]),
+        [Verdict::Held]
+    );
+    assert!(
+        watch(&mut w, true, &ups(600.0, 1140.0))
+            .iter()
+            .all(|x| *x == Verdict::Held)
+    );
+    assert_eq!(
+        watch(&mut w, true, &[(1200.0, Reading::Up)]),
+        [Verdict::Release]
+    );
+}
+
+#[test]
+fn tailnet_watch_off_twice() {
+    let off =
+        |w: &mut TailnetWatch, t: f64| tailnet_watch(w, Reading::Off, true, t, false, 600.0, 600.0);
+    let mut w = TailnetWatch::default();
+    w.enter_hold();
+    assert_eq!(
+        off(&mut w, 0.0),
+        WatchStep {
+            verdict: Verdict::Held,
+            seen: Seen::Keep
+        }
+    );
+    tailnet_watch(&mut w, Reading::Up, true, 60.0, false, 600.0, 600.0);
+    assert_eq!(off(&mut w, 120.0).verdict, Verdict::Held);
+    assert_eq!(
+        off(&mut w, 180.0),
+        WatchStep {
+            verdict: Verdict::Release,
+            seen: Seen::Forget
+        }
+    );
+    // not held (read while the APs are off): two offs forget the mark too
+    let mut w = TailnetWatch::default();
+    tailnet_watch(&mut w, Reading::Off, true, 0.0, true, 600.0, 600.0);
+    assert_eq!(
+        tailnet_watch(&mut w, Reading::Off, true, 60.0, true, 600.0, 600.0).seen,
+        Seen::Forget
+    );
+    // nothing to forget without a mark
+    let mut w = TailnetWatch::default();
+    tailnet_watch(&mut w, Reading::Off, false, 0.0, true, 600.0, 600.0);
+    assert_eq!(
+        tailnet_watch(&mut w, Reading::Off, false, 60.0, true, 600.0, 600.0).seen,
+        Seen::Keep
+    );
+}
+
+#[test]
+fn tailnet_watch_noanswer_uses_seen() {
+    let mut w = TailnetWatch::default();
+    let s = tailnet_watch(&mut w, Reading::NoAnswer, true, 0.0, true, 600.0, 600.0);
+    assert_eq!(s.verdict, Verdict::Counting);
+    let mut w = TailnetWatch::default();
+    let s = tailnet_watch(&mut w, Reading::NoAnswer, false, 0.0, true, 600.0, 600.0);
+    assert_eq!((s.verdict, w.offs), (Verdict::Idle, 1));
+    // first time up: remember it; after that, keep
+    assert_eq!(
+        tailnet_watch(&mut w, Reading::Up, false, 60.0, true, 600.0, 600.0).seen,
+        Seen::Remember
+    );
+    assert_eq!(
+        tailnet_watch(&mut w, Reading::Up, true, 120.0, true, 600.0, 600.0).seen,
+        Seen::Keep
+    );
+}
+
+#[test]
+fn turns_wifi_off_matches_fallback_check() {
+    let mut c = template();
+    let away = c.scenarios.iter().position(|s| s.id == AWAY_ID).unwrap();
+    assert!(!turns_wifi_off(&c.scenarios[away]));
+    assert!(turns_wifi_off(c.scenario("home").unwrap()));
+    c.scenarios[away].actions = vec![wifi_action(false)];
+    assert_eq!(
+        validate(&c).unwrap_err(),
+        "scenario \"away\" is the fallback and must not turn Wi-Fi off"
+    );
+}
+
+#[test]
+fn turns_wifi_on_one_ap_enough() {
+    let c = template();
+    assert!(turns_wifi_on(c.scenario(AWAY_ID).unwrap()));
+    assert!(!turns_wifi_on(c.scenario("home").unwrap()));
+    let mut s = c.scenario(AWAY_ID).unwrap().clone();
+    s.actions[0].action.body = Some(j(json!({"ap_2g": true})));
+    assert!(turns_wifi_on(&s));
+    s.actions[0].action.body = Some(j(json!({"ap_5g": false, "ap_2g": true})));
+    assert!(turns_wifi_on(&s) && turns_wifi_off(&s));
+    s.actions.clear();
+    assert!(!turns_wifi_on(&s));
+}
+
+#[test]
+fn validate_tailnet_restore_secs() {
+    let mut c = template();
+    for (v, ok) in [
+        (0, true),
+        (600, true),
+        (300, true),
+        (299, false),
+        (1, false),
+    ] {
+        c.params.tailnet_restore_secs = v;
+        assert_eq!(validate(&c).is_ok(), ok, "{v}");
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn tailnet_restore_secs_defaults_when_missing() {
+    let p: Params = serde_json::from_value(json!({
+        "scan_interval_home_secs": 60, "scan_interval_away_battery_secs": 300,
+        "scan_interval_away_charging_secs": 60, "enter_hits": 2, "exit_misses": 2,
+        "min_rssi_dbm": -70.0
+    }))
+    .unwrap();
+    assert_eq!(p.tailnet_restore_secs, 600);
+}
