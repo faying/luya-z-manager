@@ -258,3 +258,249 @@ fn replay_matches_decide() {
     let (d, _, asked) = replay(&s, &seen, B, false, &ApnRead::Unread);
     assert_eq!((d, asked), (NOTHING, true));
 }
+
+// ── card × network ─────────────────────────────────────────────────────────
+
+fn net(iccid: &str, hplmn: &str, mcc: &str) -> NetId {
+    NetId {
+        iccid: iccid.into(),
+        hplmn: hplmn.into(),
+        mcc: mcc.into(),
+    }
+}
+
+fn np(id: &str, apn: &str, at: u64) -> NetPick {
+    NetPick {
+        manual_id: id.into(),
+        apn: apn.into(),
+        at,
+    }
+}
+
+/// Two looks at `id`, committing as the watcher does when there is nothing to switch.
+fn walk(s: &mut Store, w: &mut Watch, id: &NetId, a: Apn) -> Action {
+    assert_eq!(
+        look(s, w, id, false, || a.clone()),
+        NOTHING,
+        "first read never acts"
+    );
+    let d = look(s, w, id, false, || a);
+    if let (Action::None, Some(c)) = (&d.action, &d.card) {
+        s.last_net = seen_net(s, id);
+        s.last_iccid = c.clone();
+    }
+    d.action
+}
+
+/// A on the 455 01 card in the US, with memories.
+fn travelled() -> Store {
+    let mut s = Store {
+        last_iccid: A.into(),
+        last_net: format!("{A}|45501|310"),
+        ..Default::default()
+    };
+    s.by_net
+        .insert(format!("{A}|45501|310"), np("manu5", "us", 10));
+    s.by_net
+        .insert(format!("{A}|45501|302"), np("manu6", "ca", 20));
+    s.by_net
+        .insert(format!("{A}|26201|302"), np("manu7", "de", 30));
+    s
+}
+
+#[test]
+fn home_network_uses_the_cards_mnc_length() {
+    assert_eq!(hplmn("455010000000001", "455", "01"), "45501");
+    assert_eq!(hplmn("310260000000001", "310", "260"), "310260");
+    // the card's MNC unreadable or not this IMSI's: six digits
+    assert_eq!(hplmn("455010000000001", "", ""), "455010");
+    assert_eq!(hplmn("455010000000001", "460", "00"), "455010");
+    assert_eq!(hplmn("455010000000001", "455", "0"), "455010");
+    for bad in ["", "45501", "abcdefgh"] {
+        assert_eq!(hplmn(bad, "455", "01"), "", "{bad}");
+    }
+    assert_eq!(mcc_text(Some(310)), "310");
+    for bad in [None, Some(0), Some(-1), Some(1000), Some(99)] {
+        assert_eq!(mcc_text(bad), "", "{bad:?}");
+    }
+}
+
+#[test]
+fn a_key_needs_all_three_parts() {
+    assert_eq!(net(A, "45501", "310").key(), Some(format!("{A}|45501|310")));
+    for id in [
+        net("", "45501", "310"),
+        net(A, "", "310"),
+        net(A, "45501", ""),
+    ] {
+        assert_eq!(id.key(), None);
+        assert_eq!(NetId::parse(&id.text()), id);
+    }
+}
+
+#[test]
+fn lookup_goes_exact_then_same_home_then_the_card() {
+    let mut s = store_with_pick(); // picks[A] = manu4
+    s.by_net = travelled().by_net;
+    s.by_net
+        .insert(format!("{A}|310260|334"), np("manu8", "other-home", 40));
+    s.by_net
+        .insert(format!("{B}|45501|334"), np("manu9", "other-card", 50));
+    let got = |id: &NetId| lookup(&s, id).map(|(p, f)| (p.manual_id, f));
+    assert_eq!(
+        got(&net(A, "45501", "310")),
+        Some(("manu5".into(), Found::Exact))
+    );
+    // a new country: the latest of this card and home network
+    assert_eq!(
+        got(&net(A, "45501", "334")),
+        Some(("manu6".into(), Found::SameHome))
+    );
+    assert_eq!(
+        got(&net(A, "45501", "")),
+        Some(("manu6".into(), Found::SameHome))
+    );
+    // another home network: only the card's own pick
+    assert_eq!(
+        got(&net(A, "23410", "310")),
+        Some(("manu4".into(), Found::Card))
+    );
+    assert_eq!(got(&net(A, "", "310")), Some(("manu4".into(), Found::Card)));
+    assert_eq!(got(&net(B, "23410", "310")), None);
+}
+
+/// A travel eSIM: one ICCID, the country or the IMSI changes.
+#[test]
+fn a_new_country_or_imsi_is_a_change_after_two_reads() {
+    let s = travelled();
+    // same country, same IMSI: nothing, and no APN read
+    let mut w = Watch::default();
+    for _ in 0..3 {
+        let d = look(&s, &mut w, &net(A, "45501", "310"), false, || {
+            panic!("no read")
+        });
+        assert_eq!(d, NOTHING);
+    }
+    let go = |id: NetId, a: Apn| walk(&mut s.clone(), &mut Watch::default(), &id, a);
+    // the country changes: on our copy → the new country's
+    assert_eq!(
+        go(net(A, "45501", "302"), apn(true, Some("manu5"))),
+        Action::Use("manu6".into())
+    );
+    // the IMSI changes
+    assert_eq!(
+        go(net(A, "26201", "302"), apn(true, Some("manu5"))),
+        Action::Use("manu7".into())
+    );
+    // from automatic too
+    assert_eq!(
+        go(net(A, "45501", "302"), apn(false, None)),
+        Action::Use("manu6".into())
+    );
+    // an IMSI with nothing remembered, while on our copy → automatic
+    assert_eq!(
+        go(net(A, "99999", "302"), apn(true, Some("manu5"))),
+        Action::Auto
+    );
+    assert_eq!(go(net(A, "99999", "302"), apn(false, None)), Action::None);
+    // the owner's own manual APN is never touched
+    assert_eq!(
+        go(net(A, "45501", "302"), apn(true, Some("manu2"))),
+        Action::None
+    );
+}
+
+#[test]
+fn a_flicker_busy_or_an_unreadable_part_is_no_change() {
+    let s = travelled();
+    let mut w = Watch::default();
+    let none = || -> Apn { panic!("no read") };
+    for id in [
+        net(A, "45501", ""),
+        net(A, "", ""),
+        net(A, "", "310"),
+        net("", "45501", "302"),
+    ] {
+        assert_eq!(look(&s, &mut w, &id, false, none), NOTHING);
+        assert!(!pending(&s, &id));
+    }
+    // one read of another country, then the old one again: the count starts over
+    let ca = net(A, "45501", "302");
+    assert!(pending(&s, &ca));
+    assert_eq!(look(&s, &mut w, &ca, false, none), NOTHING);
+    assert_eq!(
+        look(&s, &mut w, &net(A, "45501", "310"), false, none),
+        NOTHING
+    );
+    assert_eq!(look(&s, &mut w, &ca, false, none), NOTHING);
+    assert_eq!(look(&s, &mut w, &ca, true, none), NOTHING);
+    assert_eq!(look(&s, &mut w, &ca, false, none), NOTHING);
+    // an unreadable part keeps what was known
+    assert_eq!(seen_net(&s, &net(A, "45501", "")), format!("{A}|45501|310"));
+    assert_eq!(seen_net(&s, &net(B, "45501", "")), format!("{B}|45501|"));
+}
+
+/// An old file (no `last_net`), a first run, or a part read late: noted, nothing switched.
+#[test]
+fn what_was_never_seen_is_learned_without_switching() {
+    let mut s = store_with_pick();
+    s.by_net
+        .insert(format!("{A}|45501|302"), np("manu6", "ca", 20));
+    let id = net(A, "45501", "302");
+    assert!(!pending(&s, &id));
+    assert_eq!(walk(&mut s, &mut Watch::default(), &id, None), Action::None);
+    assert_eq!(s.last_net, id.text());
+    let mut first = Store::default();
+    assert_eq!(
+        walk(&mut first, &mut Watch::default(), &id, None),
+        Action::None
+    );
+    assert_eq!((first.last_iccid.as_str(), first.last_net), (A, id.text()));
+}
+
+#[test]
+fn a_card_change_picks_by_network() {
+    let mut s = store_with_pick();
+    s.last_net = format!("{A}|45501|310");
+    s.by_net
+        .insert(format!("{B}|44010|310"), np("manu9", "jp", 5));
+    assert_eq!(
+        walk(
+            &mut s.clone(),
+            &mut Watch::default(),
+            &net(B, "44010", "310"),
+            apn(true, Some("manu4"))
+        ),
+        Action::Use("manu9".into())
+    );
+    // coming back: A has only its card pick; a by-network copy counts as ours
+    s.last_iccid = B.into();
+    s.last_net = format!("{B}|44010|310");
+    assert_eq!(
+        walk(
+            &mut s,
+            &mut Watch::default(),
+            &net(A, "45501", "310"),
+            apn(true, Some("manu9"))
+        ),
+        Action::Use("manu4".into())
+    );
+}
+
+/// The card's MNC unreadable for a moment gives six digits instead of five: the same network.
+#[test]
+fn a_five_or_six_digit_reading_of_one_network_is_no_change() {
+    let s = travelled(); // last: 45501 in 310
+    for id in [net(A, "455010", "310"), net(A, "45501", "310")] {
+        assert!(!pending(&s, &id), "{}", id.hplmn);
+        let mut w = Watch::default();
+        for _ in 0..3 {
+            assert_eq!(look(&s, &mut w, &id, false, || panic!("no read")), NOTHING);
+        }
+    }
+    let mut six = travelled();
+    six.last_net = format!("{A}|455010|310");
+    assert!(!pending(&six, &net(A, "45501", "310")));
+    assert!(pending(&six, &net(A, "45502", "310")));
+    assert!(same_home_network("45501", "455010") && !same_home_network("45501", "455020"));
+}

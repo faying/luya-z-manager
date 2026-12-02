@@ -103,6 +103,7 @@ mod plugin;
 mod api;
 #[allow(dead_code)]
 mod block;
+mod card_iccid;
 mod card_watch;
 mod cards;
 #[allow(dead_code)]

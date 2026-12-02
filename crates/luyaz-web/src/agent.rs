@@ -94,6 +94,8 @@ const ON_U60D: &[&str] = &[
     "/api/netinfo/scan",
     // 8d-2: "use for this SIM" on /router/apn (compat ops::apn_use)
     "/api/netinfo/apn",
+    "/api/netinfo/roam-guard",
+    "/api/netinfo/roam-guard/forget",
     "/api/agent/roam-cheap",
     "/api/modem/register",
     "/api/modem/netselect/auto",

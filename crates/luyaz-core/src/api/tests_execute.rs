@@ -173,3 +173,63 @@ fn a_proposal_stays_spent_after_its_attempt_is_pruned_or_refused() {
         "no cooldown from a refusal"
     );
 }
+
+/// The roaming guard's attempts are bounded by its own budget: no §1.4 cooldown or daily stop
+/// for them, and they never use up a person's.
+#[test]
+fn policy_attempts_are_apart_from_a_persons() {
+    let l = Loop::load(tmp("policy"));
+    let with = |id: &str, digest: &str| {
+        let mut p = proposal(id, "c1");
+        p.params_digest = digest.into();
+        p
+    };
+    let by = ApprovedBy::Policy;
+    for (n, digest) in ["a", "b", "c"].iter().enumerate() {
+        let op = l
+            .reserve_as(&with(&format!("p{n}"), digest), n as u64, by)
+            .unwrap();
+        l.end(&op, n as u64, TxnEnd::Unverified, None).unwrap();
+    }
+    // the same candidate again, at once (the guard decides how often)
+    let op = l.reserve_as(&with("p9", "a"), 5, by).unwrap();
+    assert_eq!(
+        l.reserve_as(&with("p10", "a"), 6, by),
+        Err(Exec::Cooldown("attempt_running")),
+        "still one at a time"
+    );
+    l.end(&op, 7, TxnEnd::Unverified, None).unwrap();
+    assert!(
+        l.reserve(&with("h1", "a"), 8).is_ok(),
+        "a person is not blocked"
+    );
+    // never the same proposal twice, whoever asks
+    assert!(matches!(
+        l.reserve_as(&with("p9", "a"), 9, by),
+        Err(Exec::Existing(_))
+    ));
+}
+
+#[test]
+fn who_may_approve() {
+    let a = |by| Approval {
+        proposal_id: "p".into(),
+        params_digest: "d".into(),
+        device_id: "dev".into(),
+        by,
+        via: String::new(),
+        permitted: true,
+        expires_at_boot_ms: 1,
+    };
+    let mut p = proposal("p", "c");
+    for action in ["data.reconnect", "apn.trial", "apn.use", "band.set_lte"] {
+        p.action_id = action.into();
+        assert!(allowed(&a(ApprovedBy::Human), &p));
+        assert!(!allowed(&a(ApprovedBy::AgentRestricted), &p), "{action}");
+        assert_eq!(
+            allowed(&a(ApprovedBy::Policy), &p),
+            matches!(action, "data.reconnect" | "apn.trial"),
+            "{action}"
+        );
+    }
+}

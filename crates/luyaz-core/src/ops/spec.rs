@@ -513,7 +513,21 @@ pub const DATA_SESSION: &str = "data.session";
 
 /// 只给闭环用的动作（decision-execution-loop §4.6 B31）：不在 [`SPECS`] 里，`/control`、触屏、网页、MCP
 /// 都找不到；只有引擎按事务里记的动作名用 [`find_any`] 找回来。
-pub static LOOP_ONLY: &[Spec] = &[Spec {
+pub static LOOP_ONLY: &[Spec] = &[
+    // 漫游数据守护试一条手动 APN（`api::roam_guard`）；`{restore}` 把试之前的设置放回去。
+    // 失败由守护自己换下一条或还原，引擎不自动退回
+    Spec {
+        action: "apn.trial",
+        item: APN,
+        normalize: apn_use,
+        params: apn_restore,
+        deadline_ms: 90_000,
+        deadline_env: "LUYAZ_DEADLINE_APN_TRIAL_MS",
+        confirm: Confirm::Apn,
+        rollback_capability: RollbackCapability::Unsupported,
+        completion_evidence: CompletionEvidence::ReadbackNewConn,
+    },
+    Spec {
     action: "data.reconnect",
     item: DATA_SESSION,
     normalize: session_up,
@@ -524,7 +538,8 @@ pub static LOOP_ONLY: &[Spec] = &[Spec {
     // 重拨没有旧值可回写：不能退回，失败就停下交给人（§1.4）
     rollback_capability: RollbackCapability::Unsupported,
     completion_evidence: CompletionEvidence::ReadbackRegistered,
-}];
+    },
+];
 
 fn session_up(_: &Value) -> Result<Value, String> {
     Ok(Value::from("up"))

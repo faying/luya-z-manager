@@ -341,6 +341,7 @@
 | 「还没有手动配置」空状态 | `/api/router/apn/profiles` | 列表为空 | 无 | 否·透传 |
 | 运营商库里的配置列表：名称 +「使用中」（只在自动模式）+ APN · PDP；2 条以上时每行可「只给这张卡用」（2026-10-03） | `/api/router/apn/auto-profiles` | `apnListArray[].profilename/isEnable/wanapn/pdpType` | 无 | 否·透传 |
 | 自动候选的「物联网」标记、手动列表里的「本卡」、候选行「本卡在用」、换卡自动调整的提示（10 分钟内） | `/api/netinfo?lite=1&apn=1` | `apn.auto[].iot`、`apn.picked_id`、`apn.notice.text/text_en` | 无 | 否（agent 自己判定，apn_pick.rs） |
+| 「漫游自动恢复」：开关现状 + 当前这张卡记住的「国家 → APN」（归属网络、是否当前网络）；当前用的是记住的那条时状态卡写「按网络记住的」（roam-data-guard） | `/api/netinfo?lite=1&apn=1` | `apn.roam.auto`、`apn.roam.remembered[]`、`apn.roam.remembered_id` | 无 | 否（核心 `api/roam_guard.rs`） |
 | 编辑表单预填：名称/APN/用户名/密码/PDP/认证/设为使用中 | `/api/router/apn/profiles` | 对应条目的 `profilename/wanapn/username/password/pdpType/pppAuthMode/isEnable` | 无 | 否·透传 |
 | 运营商 IPv6(WAN)：已让运营商分配 IPv6 / 仅 IPv4 | `/api/router/wan-ipv6` | `ipv6_enabled` | 无 | 否（读 APN 失败回 503） |
 | 运营商 IPv6：PDP 类型 · 当前有/无 IPv6 | `/api/router/wan-ipv6` | `pdp_type`（3=IPv4v6、2=IPv6、其他=IPv4）、`wan_has_ipv6` | 无 | 是：`get_wwaniface` 失败时 `wan_has_ipv6` 为 false，显示「当前无 IPv6」 |
@@ -355,6 +356,8 @@
 | 「添加配置」（卡片右上） | button「添加配置」 | 无（打开表单弹层） | — | — | 无 | —（本地） |
 | 条目「启用」（非使用中才有） | button「启用」（每行同名；建议 `aria-label`「启用 {名称}」） | POST `/api/router/apn/profiles/activate` `{profileId}`（ubus `enable_manu_apn_id`） | 1 | `/api/router/apn/profiles` 对应条目 `isEnable` | 无 | 三（APN 切换） |
 | 自动候选「只给这张卡用」（候选 ≥2 条、且不是本卡正在用的那条才有） | button「只给这张卡用 {APN}」 〔交互后：场景 apn-candidates〕 | POST `/api/netinfo/apn` `{id: "auto…"}`（agent 复制成手动 APN 或复用同样的那条 → `enable_manu_apn_id` + `set_apn_mode 1`，按 ICCID 记住） | 1 个 HTTP 请求（202，后台做） | `/api/netinfo?lite=1&apn=1` `apn.mode == "manual"` 且 `apn.in_use.apn` = 该候选 | 「只给这张卡用 {APN}？」 | 三（APN 切换） |
+| 漫游自动恢复开关（默认开） | button「关闭」/「打开」（表单） | PUT `/api/netinfo/roam-guard` `{auto: bool}` | 1 | `apn.roam.auto` | 无 | 一（只改开关，不动连接） |
+| 记住的网络逐条「忘掉」 | button「忘掉 {MCC} {APN}」（表单） | POST `/api/netinfo/roam-guard/forget` `{hplmn, mcc}`（当前这张卡） | 1 | `apn.roam.remembered[]` 里该条消失 | 无 | 一（只删记忆，不动连接） |
 | 条目铅笔图标 | button「编辑 {名称}」 | 无（打开编辑表单） | — | — | 无 | —（本地） |
 | 条目垃圾桶图标（使用中的禁用） | button「删除 {名称}」 | POST `/api/router/apn/profiles/delete` `{profileId}`（ubus `delete_manu_apn`） | 1 | `/api/router/apn/profiles` 条目消失 | 「删除 APN "{名称}"?」 | 三 |
 | 表单·配置名称 * | 无（`Field` 的 `<label>` 未关联）；建议 textbox「配置名称」 〔现名：textbox「配置名称 *」〕〔交互后：点 button「添加配置」〕 | 无（草稿） | — | — | 无 | —（本地） |

@@ -12,6 +12,7 @@ impl Guest for Policy {
         let store = p::Store {
             picks: s.picks.into_iter().map(|(k, v)| (k, p::Pick { manual_id: v.manual_id, apn: v.apn })).collect(),
             last_iccid: s.last_iccid,
+            ..Default::default()
         };
         let before = p::Watch { pending: before.pending, seen: before.seen, fails: before.fails };
         let apn = match apn {

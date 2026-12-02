@@ -219,3 +219,76 @@ async fn without_an_admission_gate_the_loop_does_not_write() {
     assert_eq!(got, Exec::Refused("gate_not_held".into()));
     assert!(dev.s().writes.is_empty());
 }
+
+/// The roaming guard's approval: only an action on the allow-list, through the same engine
+/// checks, recorded as the policy's.
+#[tokio::test(start_paused = true)]
+async fn a_policy_approval_runs_only_an_allow_listed_action() {
+    let mut a = approval();
+    a.by = ApprovedBy::Policy;
+    a.via = "roam_guard".into();
+    let dev = Dev::new();
+    let e = gated(&dev);
+    let l = Loop::load(file("policy-no"));
+    let got = l
+        .execute(
+            &e,
+            &proposal(),
+            &a,
+            req("Only_LTE", Source::Guard),
+            0,
+            current(3),
+        )
+        .await;
+    assert_eq!(got, Exec::NotAllowed);
+    assert!(dev.s().writes.is_empty());
+    for (n, action) in crate::api::execute::ALLOW.iter().enumerate() {
+        let dev = Dev::new();
+        let e = gated(&dev);
+        let l = Loop::load(file(&format!("policy-{n}")));
+        let mut p = proposal();
+        p.action_id = (*action).into();
+        // the same check under the engine lock: a changed finding still writes nothing
+        let got = l
+            .execute(&e, &p, &a, req("Only_LTE", Source::Guard), 0, current(4))
+            .await;
+        assert_eq!(got, Exec::Refused("finding_changed".into()));
+        assert!(dev.s().writes.is_empty());
+        let mut p = p.clone();
+        p.proposal_id = "p2".into();
+        let mut a = a.clone();
+        a.proposal_id = "p2".into();
+        let got = l
+            .execute(&e, &p, &a, req("Only_LTE", Source::Guard), 1, current(3))
+            .await;
+        assert_eq!(got, Exec::Started("loop-p2".into()), "{action}");
+        assert_eq!(dev.s().writes, ["Only_LTE"]);
+        assert_eq!(e.user_writes(), 0, "not a person's write");
+        let t = txn_end(&settle(&e, "loop-p2").await).expect("final");
+        l.end("loop-p2", 10, t, None).unwrap();
+        let last = l.records().pop().unwrap();
+        assert_eq!(last["by"], "policy");
+    }
+}
+
+/// The roaming guard's writes never take over a change that is still being verified, a
+/// person's or anyone's: busy, and nothing written.
+#[tokio::test(start_paused = true)]
+async fn a_policy_write_never_supersedes_a_change_in_verification() {
+    let who = crate::api::roam_guard::POLICY;
+    assert!(!who.approved_by.may_override() && !who.approved_by.is_user());
+    let dev = Dev::new();
+    let e = gated(&dev);
+    let first = e.submit(req("Only_LTE", Source::Web)).await;
+    assert!(matches!(first, Submit::Applied { .. }), "{first:?}");
+    let l = Loop::load(file("policy-busy"));
+    let mut a = approval();
+    a.by = ApprovedBy::Policy;
+    let mut p = proposal();
+    p.action_id = "apn.trial".into();
+    let got = l
+        .execute(&e, &p, &a, req("Only_5G", who.source), 0, current(3))
+        .await;
+    assert!(matches!(got, Exec::Refused(_)), "{got:?}");
+    assert_eq!(dev.s().writes, ["Only_LTE"]);
+}

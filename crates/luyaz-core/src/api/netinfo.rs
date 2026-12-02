@@ -66,6 +66,10 @@ pub struct NetCache {
     /// an `apn_use` switch is in its trial (u60d's transaction): the per-card pick is written only
     /// once it passes (second phase O4), and the card watcher keeps off meanwhile
     pub(super) apn_trial: AtomicBool,
+    /// the roaming guard is in a round (`super::roam_guard`): the card watcher keeps off
+    pub(super) roam_round: AtomicBool,
+    /// the last IMSI and the home network it gave
+    pub(super) home_net: Mutex<(String, String)>,
     /// the op_id of the latest `apn_use` switch (an older task ending later leaves its state alone)
     pub(super) apn_current: Mutex<String>,
     apn_err: Mutex<String>,
@@ -317,13 +321,20 @@ async fn apn(c: &Compat) -> Value {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    ni::apn_block(
+    let mut block = ni::apn_block(
         reads,
         picked,
         notice,
         c.net.apn_switching.load(Ordering::SeqCst),
         &err,
-    )
+    );
+    // the roaming guard's switch and this card's per-network memories
+    if c.writes
+        && let Some(o) = block.as_object_mut()
+    {
+        o.insert("roam".into(), super::roam_guard::view(c, &iccid).await);
+    }
+    block
 }
 
 /// GET /api/netinfo

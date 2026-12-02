@@ -41,7 +41,7 @@ fn name(key: &str) -> Words {
         "sim.dual" => ("双卡", "Dual SIM"),
         "apn.set_mode" | "apn.mode" => ("APN 方式", "APN mode"),
         "apn.add" | "apn.modify" | "apn.delete" | "apn.enable" | "apn.profile"
-        | "apn.set_pdp_type" | "apn.use" | "apn" => ("APN", "APN"),
+        | "apn.set_pdp_type" | "apn.use" | "apn.trial" | "apn" => ("APN", "APN"),
         "modem.airplane" => ("飞行模式", "Airplane mode"),
         "modem.online" => ("打开移动网络", "Radio on"),
         "netselect.scan" => ("搜网", "Network scan"),

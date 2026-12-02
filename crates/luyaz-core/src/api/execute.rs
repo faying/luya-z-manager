@@ -10,11 +10,13 @@
 //! 5. `check_execution` runs inside the engine's second locked section ([`Precheck`]);
 //! 6. after the transaction ends, one bounded recheck turns it into an [`Outcome`].
 //!
-//! Since 10-20 nothing is missing (step 1 passes). A non-human approval still runs only an
-//! action on [`ALLOW`], which is empty until the owner adds one (§1.1).
+//! Since 10-20 nothing is missing (step 1 passes). Besides a person, only the core's own
+//! policy approval runs here, and only an action on [`ALLOW`] (§1.1).
+//!
+//! A policy approval (`docs/designs/roam-data-guard.md`) is bounded by the roaming guard's own
+//! budget (per card × network), not by §1.4's cooldown and daily stop, and its attempts never
+//! count against a person's.
 
-// No production caller: nothing produces a proposal while every action for a found fault is
-// unverified (B31) or needs a person's own confirm, and `missing()` is non-empty.
 #![allow(dead_code)]
 
 use std::path::PathBuf;
@@ -38,9 +40,9 @@ const DAY_S: u64 = 24 * 3600;
 /// Kept records (the newest).
 const KEEP: usize = 50;
 
-/// §1.1 auto-execution allow-list: the actions an approval that isn't a person's may run.
-/// Empty: the owner adds each one (the first candidate is `data.reconnect`).
-pub const ALLOW: &[&str] = &[];
+/// §1.1 auto-execution allow-list: the actions a policy approval may run. The owner adds each
+/// one; both were authorised on 12-01 for the roaming data guard.
+pub const ALLOW: &[&str] = &["data.reconnect", "apn.trial"];
 
 /// The entry conditions still missing. Every one keeps the loop read-only.
 pub fn missing() -> Vec<Missing> {
@@ -57,6 +59,9 @@ struct Tried {
     ended: Option<u64>,
     #[serde(default)]
     outcome: Option<Outcome>,
+    /// Who approved it; absent on records from before the policy approval (a person's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<ApprovedBy>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -83,7 +88,7 @@ pub struct Loop {
 pub enum Exec {
     /// §3: still read-only.
     ReadOnly(Vec<Missing>),
-    /// §1.1: not approved by a person and the action is not on [`ALLOW`].
+    /// §1.1: neither a person's approval nor a policy approval of an action on [`ALLOW`].
     NotAllowed,
     /// This proposal already has its transaction.
     Existing(String),
@@ -120,9 +125,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// §1.1: a person's approval, or an action on [`ALLOW`].
+/// §1.1: a person's approval, or the policy's for an action on [`ALLOW`]. The agent's own
+/// restricted approval never runs a loop action.
 pub fn allowed(a: &Approval, p: &Proposal) -> bool {
-    a.by == ApprovedBy::Human || ALLOW.contains(&p.action_id.as_str())
+    match a.by {
+        ApprovedBy::Human => true,
+        ApprovedBy::Policy => ALLOW.contains(&p.action_id.as_str()),
+        ApprovedBy::AgentRestricted => false,
+    }
 }
 
 /// A failed or unknown end counts toward the daily stop; recovered / kept / cancelled don't.
@@ -153,20 +163,33 @@ impl Loop {
         std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &self.path).is_ok()
     }
 
-    /// Steps 2–4 under one lock: the existing op, the cooldown, or a saved reservation.
+    /// [`Loop::reserve_as`] for a person's approval.
+    #[cfg(test)]
     fn reserve(&self, p: &Proposal, now: u64) -> Result<String, Exec> {
+        self.reserve_as(p, now, ApprovedBy::Human)
+    }
+
+    /// Steps 2–4 under one lock: the existing op, the cooldown, or a saved reservation.
+    fn reserve_as(&self, p: &Proposal, now: u64, by: ApprovedBy) -> Result<String, Exec> {
+        let policy = by == ApprovedBy::Policy;
         let mut f = lock(&self.file);
         let op_id = format!("loop-{}", p.proposal_id);
         if f.spent.contains(&p.proposal_id) {
             return Err(Exec::Existing(op_id));
         }
-        let k = key(p);
+        // the policy's attempts are a key of their own (per candidate), outside §1.4's limits
+        let k = if policy {
+            format!("auto|{}|{}", key(p), p.params_digest)
+        } else {
+            key(p)
+        };
         let dk = day_key(p);
         let same: Vec<&Tried> = f.tried.iter().filter(|t| t.key == k).collect();
         if same.iter().any(|t| t.ended.is_none()) {
             return Err(Exec::Cooldown("attempt_running"));
         }
-        if f.tried
+        if !policy
+            && f.tried
             .iter()
             .filter(|t| t.key.starts_with(&format!("{dk}|")))
             .filter(|t| t.ended.is_some_and(|e| now.saturating_sub(e) < DAY_S))
@@ -176,9 +199,10 @@ impl Loop {
         {
             return Err(Exec::Cooldown("stopped_after_two_failures"));
         }
-        if same
-            .iter()
-            .any(|t| t.ended.is_some_and(|e| now.saturating_sub(e) < COOLDOWN_S))
+        if !policy
+            && same
+                .iter()
+                .any(|t| t.ended.is_some_and(|e| now.saturating_sub(e) < COOLDOWN_S))
         {
             return Err(Exec::Cooldown("cooldown"));
         }
@@ -192,6 +216,7 @@ impl Loop {
             started: now,
             ended: None,
             outcome: None,
+            by: Some(by),
         });
         f.spent.push(p.proposal_id.clone());
         let n = f.spent.len();
@@ -248,7 +273,7 @@ impl Loop {
     where
         F: FnOnce(bool) -> (FindingSnapshot, Now) + Send + 'static,
     {
-        let op_id = match self.reserve(p, now_unix) {
+        let op_id = match self.reserve_as(p, now_unix, a.by) {
             Ok(op) => op,
             Err(e) => return e,
         };
@@ -296,7 +321,8 @@ impl Loop {
         }
         t.ended = Some(now_unix);
         t.outcome = Some(r.outcome);
-        let line = serde_json::json!({"op_id": op_id, "at": now_unix, "record": r});
+        let by = t.by.unwrap_or(ApprovedBy::Human);
+        let line = serde_json::json!({"op_id": op_id, "at": now_unix, "by": by, "record": r});
         f.records.push(line);
         let n = f.records.len();
         if n > KEEP {

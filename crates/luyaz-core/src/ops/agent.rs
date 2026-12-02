@@ -67,6 +67,10 @@ pub const CHILL_ACTIONS: &[&str] = &["chill.profile", "chill.exit"];
 
 /// 这个动作属于哪一层；None = 不在白名单里。
 pub fn layer_of(action: &str) -> Option<Layer> {
+    // loop-only actions are never the agent's
+    if super::spec::LOOP_ONLY.iter().any(|s| s.action == action) {
+        return None;
+    }
     if action.starts_with("apn.") {
         return Some(Layer::Apn);
     }
@@ -662,6 +666,7 @@ mod tests {
             "sim.dual",
             "wifi.guest",
             "data.reconnect",
+            "apn.trial",
             "op.keep",
             "op.revert",
             "device.reboot",

@@ -454,3 +454,70 @@ fn a_data_slot_switch_is_one_epoch() {
     k.t.observe(2, true, "ready", NEW, 60);
     assert_eq!(k.see(2, NEW, "45407", true, 60), (Phase::Online, 1));
 }
+
+/// Main device 12-01: a plain card's row, then another card (an eUICC after a profile switch)
+/// whose `sim_iccid` reads empty. The old ICCID and "plain" must not stay on the new card.
+#[test]
+fn a_new_imsi_with_no_iccid_drops_the_old_cards_identity() {
+    const OLD: &str = "89860000000000000009";
+    let mut t = Table::default();
+    t.observe_single(true, "ready", OLD, "460010000000001", 0);
+    let first = t.rows[0].generation;
+    t.answer(1, first, Eid::NotEuicc);
+    assert_eq!(
+        t.rows[0].card_id().as_deref(),
+        Some("plain:89860000000000000009")
+    );
+    // the same card, the ICCID flickering empty: nothing moves
+    t.observe_single(true, "ready", "", "460010000000001", 10);
+    assert_eq!((t.rows[0].generation, t.rows[0].plain), (first, true));
+    assert_eq!(t.iccid_for_imsi("460010000000001").as_deref(), Some(OLD));
+    assert_eq!(
+        t.iccid_for_imsi("455010000000002"),
+        None,
+        "never another card's ICCID"
+    );
+    // another IMSI and no ICCID: another card or profile
+    t.observe_single(true, "ready", "", "455010000000002", 20);
+    let r = &t.rows[0];
+    assert_eq!(
+        (r.generation, r.card_id(), r.iccid.as_str()),
+        (first + 1, None, "")
+    );
+    assert_eq!(r.id_state(true, 20), "pending");
+    assert_eq!(t.iccid_for_imsi("455010000000002"), None);
+    // a late answer for the old card is dropped; the new one is identified, then its ICCID read
+    t.answer(1, first, Eid::NotEuicc);
+    assert!(!t.rows[0].plain);
+    t.answer(
+        1,
+        first + 1,
+        Eid::Found("89086000000000000000000000000001".into()),
+    );
+    t.observe_single(
+        true,
+        "ready",
+        "89852000000000000002F",
+        "455010000000002",
+        30,
+    );
+    let r = &t.rows[0];
+    assert_eq!(r.iccid, "89852000000000000002");
+    // its first ICCID is not yet another card: the EID just read stays
+    assert_eq!(r.generation, first + 1);
+    assert_eq!(
+        r.card_id().as_deref(),
+        Some("eid:89086000000000000000000000000001")
+    );
+}
+
+/// A multi-IMSI card: the IMSI moves, the ICCID reads the same: the same card.
+#[test]
+fn a_new_imsi_on_the_same_iccid_is_the_same_card() {
+    let mut t = Table::default();
+    t.observe_single(true, "ready", CARD, "310260000000001", 0);
+    let g = t.rows[0].generation;
+    t.observe_single(true, "ready", CARD, "302720000000001", 10);
+    assert_eq!(t.rows[0].generation, g);
+    assert_eq!(t.rows[0].imsi, "302720000000001");
+}

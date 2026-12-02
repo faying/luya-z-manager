@@ -1087,7 +1087,11 @@ async fn read_inputs(hub: &crate::block::Hub) -> Inputs {
         json!({"source_module":"web","cid":1}),
     )
     .await;
-    let (sim, sim_read) = ubus_ttl_read(30, "zwrt_zte_mdm.api", "get_sim_info", json!({})).await;
+    let (mut sim, sim_read) =
+        ubus_ttl_read(30, "zwrt_zte_mdm.api", "get_sim_info", json!({})).await;
+    if let Ok(v) = &mut sim {
+        fill_iccid(v).await;
+    }
     let imei = ubus_ttl(300, "zwrt_zte_mdm.api", "get_imei", json!({})).await;
     let lan_clients = ubus_ttl(
         10,
@@ -1704,12 +1708,24 @@ pub async fn ubus(service: &str, method: &str, args: Value) -> Result<Value, Str
         .map_err(|e| e.to_string())
 }
 
+/// An empty `sim_iccid` on the single-slot unit is read again from the card (`card_iccid`).
+async fn fill_iccid(sim: &mut Value) {
+    crate::card_iccid::global()
+        .fill(sim, std::time::Instant::now(), || {
+            ubus("zwrt_zte_mdm.api", "get_card_iccid", json!({}))
+        })
+        .await;
+}
+
 /// 采集以外读 `get_sim_info` 的唯一入口（写前检查、读回、切槽等待、兼容层的读）。
 /// 照旧新鲜读——这些地方不能用 30 秒前的卡号或槽号；读到了就放进采集那一轮同一个缓存键，
 /// 下一轮 `sim` 块直接用它，不再多读一次。
 pub async fn sim_info() -> Result<Value, String> {
     const SIM: (&str, &str) = ("zwrt_zte_mdm.api", "get_sim_info");
-    let v = ubus(SIM.0, SIM.1, json!({})).await;
+    let mut v = ubus(SIM.0, SIM.1, json!({})).await;
+    if let Ok(sim) = &mut v {
+        fill_iccid(sim).await;
+    }
     if let Ok(sim) = &v
         && cache_enabled()
     {

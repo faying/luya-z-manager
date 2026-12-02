@@ -342,6 +342,8 @@ pub fn app(
         .route("/router/apn", get(apn::page))
         .route("/router/apn/events", get(apn::events))
         .route("/router/apn/agent-roam", post(apn::agent_roam_set))
+        .route("/router/apn/roam-guard", post(apn::roam_guard_set))
+        .route("/router/apn/roam-guard/forget", post(apn::roam_forget))
         .route("/router/apn/mode/ask", post(apn::mode_ask))
         .route("/router/apn/mode/set", post(apn::mode_set))
         .route("/router/apn/mode/cancel", post(apn::mode_cancel))

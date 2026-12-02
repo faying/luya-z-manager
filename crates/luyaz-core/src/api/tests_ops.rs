@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// The modem and the APN lists as the fake ubus answers them; `/control` writes change them.
 #[derive(Default)]
 pub(super) struct Dev {
-    serving: (u16, u16),
+    pub(super) serving: (u16, u16),
     pub(super) manual_mode: bool,
     result: String,
     connected: bool,
@@ -119,7 +119,8 @@ pub(super) fn ubus(d: &Shared, obj: &str, m: &str) -> Result<Value, String> {
         ("zwrt_data", "get_wwaniface") => json!({"connect_status":
             if d.connected { "ipv4_ipv6_connected" } else { "disconnected" }}),
         ("zwrt_zte_mdm.api", "get_sim_info") => {
-            json!({"sim_states": "modem_init_complete", "sim_iccid": "8981000000000000001F"})
+            json!({"sim_states": "modem_init_complete", "sim_iccid": "8981000000000000001F",
+                "sim_imsi": "440100000000001"})
         }
         ("zwrt_apn_object", "get_apn_mode") => json!({"apn_mode": d.apn_mode}),
         ("zwrt_apn_object", "get_auto_apn_list") => json!({"apnListArray": [

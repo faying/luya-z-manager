@@ -176,6 +176,9 @@ pub struct Row {
     pub provisioned: bool,
     /// normalized; the last one read while the card is in
     pub iccid: String,
+    /// the single-slot unit's last IMSI for this row (not published): a new one with no ICCID
+    /// means another card or profile ([`Table::observe_single`])
+    pub imsi: String,
     pub eid: Option<String>,
     pub plain: bool,
     /// goes up when a card appears or its ICCID becomes another one
@@ -272,6 +275,42 @@ impl Table {
         if !iccid.is_empty() {
             r.iccid = iccid;
         }
+    }
+
+    /// The single-slot unit's reading, with its IMSI. After a profile switch this firmware can
+    /// leave `sim_iccid` empty for a long while (main device 12-01), and an empty ICCID is not
+    /// another card to [`Table::observe`]: the row would keep the old card's ICCID and its
+    /// "plain" / EID. A changed IMSI with no ICCID drops them, and the identity is read again.
+    pub fn observe_single(&mut self, present: bool, app: &str, iccid: &str, imsi: &str, now: u64) {
+        let imsi = imsi.trim();
+        let r = self.row(1);
+        if present
+            && r.present
+            && iccid_norm(iccid).is_empty()
+            && !imsi.is_empty()
+            && !r.imsi.is_empty()
+            && r.imsi != imsi
+        {
+            r.generation += 1;
+            r.iccid.clear();
+            r.eid = None;
+            r.plain = false;
+            r.pending_since = Some(now);
+        }
+        self.observe(1, present, app, iccid, now);
+        if present && !imsi.is_empty() {
+            self.row(1).imsi = imsi.to_string();
+        }
+    }
+
+    /// The row's ICCID, only when it was read for the card with this IMSI (single-slot unit).
+    pub fn iccid_for_imsi(&self, imsi: &str) -> Option<String> {
+        let imsi = imsi.trim();
+        self.rows
+            .iter()
+            .find(|r| r.slot == 1 && r.present)
+            .filter(|r| !imsi.is_empty() && r.imsi == imsi && !r.iccid.is_empty())
+            .map(|r| r.iccid.clone())
     }
 
     /// Ask the EID reader about every present card still pending.
@@ -381,6 +420,14 @@ pub fn data_identity(sim: &Value, fw: Identity, known: Option<&Identity>) -> Ide
         }
     }
     id
+}
+
+/// A raw `get_sim_info` reply from a dual-slot unit.
+pub fn dual_unit(raw: &Value) -> bool {
+    match &raw["support_dual_sim"] {
+        Value::String(s) => s.trim() == "1",
+        v => v.as_i64() == Some(1),
+    }
 }
 
 /// Only a dual-slot unit polls the card status (T6 ③: the single-slot unit never starts it).
@@ -516,7 +563,8 @@ pub fn offer(sim: Option<&Value>) {
     {
         let mut t = lock(&TABLE);
         if let Some((present, app, iccid)) = single_reading(sim) {
-            t.observe(1, present, app, &iccid, uptime());
+            let imsi = sim["imsi"].as_str().unwrap_or("");
+            t.observe_single(present, app, &iccid, imsi, uptime());
         } else if t.rows.is_empty() {
             return; // nothing known yet: no row rather than a wrong one
         }

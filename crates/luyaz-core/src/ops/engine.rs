@@ -651,6 +651,12 @@ impl<D: Device> Engine<D> {
         }
     }
 
+    /// 人批准了一条闭环提议（`loop.approve`）：闭环事务本身不算用户写，这里补记一次，
+    /// 自动路径照样避开人刚动过手的这段时间。
+    pub fn note_person(&self) {
+        self.inner.user_writes.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// 这个引擎自己的 Gate（测试用；设备上走 [`set_txn_gate`]）。
     #[cfg(test)]
     pub fn set_gate(&self, g: TxnGate) {

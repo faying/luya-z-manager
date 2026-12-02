@@ -135,8 +135,9 @@ pub async fn main(raw: Vec<String>) -> Result<()> {
     if addr.ip().is_loopback() {
         ui = Some(c.clone().v2_router());
     }
-    crate::api::start(c);
+    crate::api::start(c.clone());
     app.resume_loop();
+    app.start_roam_guard(c);
     // X9 (supervise.sh's duties): both listeners are ours, so this is the one core
     crate::svcwatch::start(&argv0);
     // lan-client-id.md step 0: only with the opt-in flag file

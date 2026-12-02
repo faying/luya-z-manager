@@ -7,6 +7,11 @@
 //! never touched. [`decide`] is the policy; the watcher thread, the ubus reads, the
 //! writes, the notice and the profile matching (`find_same`, on vendor JSON) stay in the host.
 //!
+//! Per card × network (`docs/designs/roam-data-guard.md`): a travel eSIM keeps its ICCID while
+//! its IMSI and the visited country change, so [`Store::by_net`] remembers an APN per
+//! [`NetId`], and [`look`] (what the host's watcher runs) also acts on a change of network.
+//! [`decide`] stays the card-only rule the recorded looks replay.
+//!
 //! Notes:
 //! - [`Store`] has no `notice` (the decision never reads it; serde skips it when reading the
 //!   file).
@@ -35,6 +40,250 @@ pub struct Store {
     /// The card seen last; a change is what the watcher acts on.
     #[cfg_attr(feature = "serde", serde(default))]
     pub last_iccid: String,
+    /// [`NetId::key`] → the APN proven to reach the internet there.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub by_net: BTreeMap<String, NetPick>,
+    /// [`NetId::text`] of the card and network seen last.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "String::is_empty")
+    )]
+    pub last_net: String,
+}
+
+/// An APN proven on one card × network.
+#[derive(Clone, PartialEq, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NetPick {
+    pub manual_id: String,
+    pub apn: String,
+    /// When it last worked (device clock, seconds).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub at: u64,
+}
+
+impl NetPick {
+    pub fn pick(&self) -> Pick {
+        Pick {
+            manual_id: self.manual_id.clone(),
+            apn: self.apn.clone(),
+        }
+    }
+}
+
+/// A card on a network: ICCID, the IMSI's home network (MCC+MNC) and the country it is
+/// registered in. An empty part is unreadable.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct NetId {
+    pub iccid: String,
+    pub hplmn: String,
+    pub mcc: String,
+}
+
+impl NetId {
+    /// The [`Store::by_net`] key; `None` while any part is unknown.
+    pub fn key(&self) -> Option<String> {
+        (!self.iccid.is_empty() && !self.hplmn.is_empty() && !self.mcc.is_empty())
+            .then(|| self.text())
+    }
+
+    /// `iccid|hplmn|mcc`, unknown parts empty.
+    pub fn text(&self) -> String {
+        format!("{}|{}|{}", self.iccid, self.hplmn, self.mcc)
+    }
+
+    pub fn parse(s: &str) -> NetId {
+        let mut p = s.split('|').map(str::to_string);
+        NetId {
+            iccid: p.next().unwrap_or_default(),
+            hplmn: p.next().unwrap_or_default(),
+            mcc: p.next().unwrap_or_default(),
+        }
+    }
+}
+
+/// The IMSI's home network, "MCC+MNC". The MNC is 2 or 3 digits: the card's own `mnc` when it
+/// agrees with the IMSI, else the first 6 digits. "" for an unreadable IMSI.
+pub fn hplmn(imsi: &str, mcc: &str, mnc: &str) -> String {
+    let (imsi, mcc, mnc) = (imsi.trim(), mcc.trim(), mnc.trim());
+    if imsi.len() < 6 || !imsi.bytes().all(|b| b.is_ascii_digit()) {
+        return String::new();
+    }
+    if mcc.len() == 3 && matches!(mnc.len(), 2 | 3) && imsi.starts_with(&format!("{mcc}{mnc}")) {
+        return imsi[..3 + mnc.len()].to_string();
+    }
+    imsi[..6].to_string()
+}
+
+/// One home network, also when one reading cut the MNC at the six-digit fallback and the other
+/// at the card's two digits.
+pub fn same_home_network(a: &str, b: &str) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// A registered network's MCC as three digits; "" for none (0 while searching).
+pub fn mcc_text(serving: Option<i64>) -> String {
+    match serving {
+        Some(m @ 200..=999) => m.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Where a remembered APN came from, best first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Found {
+    /// this card, home network and country
+    Exact,
+    /// this card and home network, the latest from any country
+    SameHome,
+    /// the card's own pick ([`Store::picks`])
+    Card,
+}
+
+/// This card and home network's memories, the latest first.
+pub fn same_home<'a>(store: &'a Store, id: &NetId) -> Vec<&'a NetPick> {
+    if id.iccid.is_empty() || id.hplmn.is_empty() {
+        return Vec::new();
+    }
+    let prefix = format!("{}|{}|", id.iccid, id.hplmn);
+    let mut v: Vec<&NetPick> = store
+        .by_net
+        .iter()
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .map(|(_, p)| p)
+        .collect();
+    v.sort_by_key(|p| std::cmp::Reverse(p.at));
+    v
+}
+
+/// The remembered APN for `id`, in [`Found`]'s order.
+pub fn lookup(store: &Store, id: &NetId) -> Option<(Pick, Found)> {
+    if let Some(p) = id.key().and_then(|k| store.by_net.get(&k)) {
+        return Some((p.pick(), Found::Exact));
+    }
+    if let Some(p) = same_home(store, id).first() {
+        return Some((p.pick(), Found::SameHome));
+    }
+    store.picks.get(&id.iccid).map(|p| (p.clone(), Found::Card))
+}
+
+/// A manual profile the watcher or the guard put in use (anything else is the owner's own).
+pub fn is_ours(store: &Store, manual_id: &str) -> bool {
+    store.picks.values().any(|p| p.manual_id == manual_id)
+        || store.by_net.values().any(|p| p.manual_id == manual_id)
+}
+
+/// What [`Store::last_net`] becomes once `id` is dealt with: an unreadable part of the same
+/// card keeps what was known.
+pub fn seen_net(store: &Store, id: &NetId) -> String {
+    let mut n = id.clone();
+    let last = NetId::parse(&store.last_net);
+    if last.iccid == n.iccid {
+        if n.hplmn.is_empty() {
+            n.hplmn = last.hplmn;
+        }
+        if n.mcc.is_empty() {
+            n.mcc = last.mcc;
+        }
+    }
+    n.text()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    Same,
+    /// only something to note down, nothing to switch
+    Learn,
+    Moved,
+}
+
+/// What changed since the last card and network dealt with (an unreadable part is no change).
+fn change(store: &Store, id: &NetId) -> Change {
+    if id.iccid.is_empty() {
+        return Change::Same;
+    }
+    if id.iccid != store.last_iccid {
+        return Change::Moved;
+    }
+    let last = NetId::parse(&store.last_net);
+    let same_card = last.iccid == id.iccid;
+    let parts = [(&id.hplmn, &last.hplmn), (&id.mcc, &last.mcc)];
+    let known = |now: &str, was: &str| !now.is_empty() && !was.is_empty();
+    let moved = (known(&id.hplmn, &last.hplmn) && !same_home_network(&id.hplmn, &last.hplmn))
+        || (known(&id.mcc, &last.mcc) && id.mcc != last.mcc);
+    if same_card && moved {
+        return Change::Moved;
+    }
+    if parts
+        .iter()
+        .any(|(now, was)| !now.is_empty() && (!same_card || was.is_empty()))
+    {
+        return Change::Learn;
+    }
+    Change::Same
+}
+
+/// A change of card or network is waiting for [`look`] to deal with it.
+pub fn pending(store: &Store, id: &NetId) -> bool {
+    change(store, id) == Change::Moved
+}
+
+/// [`decide`] for a card on a network: also acts when the home network (IMSI) or the visited
+/// country changes on the same card, and picks by [`lookup`]. Two reads in a row, as there.
+/// When `card` is set, commit it to `last_iccid` and [`seen_net`] to `last_net`.
+pub fn look(
+    store: &Store,
+    w: &mut Watch,
+    id: &NetId,
+    busy: bool,
+    apn: impl FnOnce() -> Option<(bool, Option<String>)>,
+) -> Decision {
+    let change = if busy {
+        Change::Same
+    } else {
+        change(store, id)
+    };
+    if change == Change::Same {
+        *w = Watch::default();
+        return NOTHING;
+    }
+    let seen = id.text();
+    if w.pending == seen {
+        w.seen = w.seen.saturating_add(1);
+    } else {
+        *w = Watch {
+            pending: seen,
+            seen: 1,
+            fails: 0,
+        };
+    }
+    if w.seen < 2 {
+        return NOTHING;
+    }
+    let card = Some(id.iccid.clone());
+    if change == Change::Learn || store.last_iccid.is_empty() {
+        return Decision {
+            action: Action::None,
+            card,
+        };
+    }
+    let Some((manual_mode, selected)) = apn() else {
+        return NOTHING;
+    };
+    let on_our_copy = manual_mode && selected.as_deref().is_some_and(|s| is_ours(store, s));
+    let action = match lookup(store, id) {
+        Some((p, _)) if manual_mode && selected.as_deref() == Some(p.manual_id.as_str()) => {
+            Action::None
+        }
+        Some((p, _)) if !manual_mode || on_our_copy => Action::Use(p.manual_id),
+        Some(_) => Action::None, // on the owner's own manual APN: leave it
+        None if on_our_copy => Action::Auto,
+        None => Action::None,
+    };
+    Decision { action, card }
 }
 
 /// ICCID as the card has it: the ZTE stack appends a BCD pad nibble ("…F").

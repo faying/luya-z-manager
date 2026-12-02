@@ -24,6 +24,19 @@ A Chinese copy is in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 - sentinel: before the vendor UI or the explanation frame gets the screen, a backlight level the touch UI held dark and never lit again (`/tmp/luyaz/ui-bl-hold`) is written back (held to `max_brightness`; a marker without a level is only removed; a failed write keeps the marker). Skipped while a luyaz-ui still runs, so it never races that UI's own writes; with no marker nothing changes.
 - esim bundle: `qmi_uim_probe` gains `close <chan> [slot]`, `iccid [slot]` (card session 6/7; read-only check on u60g 11-16: session 7 is slot 2) and per-slot USIM for `apps`/`provision`; its usage line names `close <chan> [slot]`, and core closes by slot only when it sees that (an older probe would close on slot 1, so it does not). The kit reads the EID in both slots, and no longer uses `flock -w` (the device's busybox has no `-w`, so that read always came back empty).
 
+## core 1.110.1 — 2026-12-01
+
+
+## lweb 1.64.0 — 2026-12-01
+
+- the APN page gains "Roaming auto-recovery": its switch (on by default), the networks remembered for the SIM in now (country → APN, each can be forgotten), and "Remembered for this network" when that APN is the one in use.
+
+## core 1.110.0 — 2026-12-01
+
+- roaming data guard (one travel eSIM across borders): an APN proven to reach the internet is remembered per SIM × home network (IMSI) × visited country, and a change of IMSI or country now switches to the remembered one, as a SIM change already did.
+- **automatic by default** (switch on the APN page): with the "registered but no internet" finding open, the core redials the data session itself; if that is not enough it tries up to four APNs (remembered, the network's default bearer, the carrier list; no IoT ones) and keeps the first that passes the bound HTTPS check, else puts the APN settings back. One round per network per 30 min, three a day; nothing with roaming switched off, within 10 min of a change made by a person, during an eSIM job, a network search or an APN switch; a manual APN you made is never replaced. It never switches eSIM profiles, modes or bands.
+- single-slot unit: when `get_sim_info` leaves the ICCID empty after a card or profile change, it is read with `get_card_iccid`, and a card whose IMSI changed no longer keeps the previous card's ICCID and identity.
+
 ## lweb 1.63.0 — 2026-11-29
 
 - the scenario card says why when the engine is holding Wi-Fi on because Tailscale is unreachable.

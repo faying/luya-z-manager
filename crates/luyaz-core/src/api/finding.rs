@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use luyaz_api::clock::BootTime;
@@ -78,6 +78,15 @@ pub fn home_now() -> Option<Home> {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// See [`Findings::hold`].
+pub struct Held(Arc<Findings>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.holds.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// One round's readings, taken by the sampler.
@@ -317,6 +326,7 @@ pub struct Findings {
     budget: Mutex<budget::Budget>,
     passive: Mutex<sampling::Passive>,
     network: Mutex<Option<StoredNetwork>>,
+    holds: AtomicUsize,
 }
 
 struct StoredNetwork {
@@ -334,6 +344,7 @@ impl Findings {
             .unwrap_or_default()
             .with_epoch(new_epoch());
         let f = Findings {
+            holds: AtomicUsize::new(0),
             store: Mutex::new(store),
             path: path.clone(),
             budget: Mutex::new(budget::Budget::load(
@@ -515,6 +526,13 @@ impl Findings {
                 current: i.current_connection.clone(),
             });
         }
+        if self.held() {
+            // the roaming guard is redialling or trying APNs: what is read meanwhile says
+            // nothing about the fault, which it judges itself
+            return Some(Verdict::Unverified {
+                why: "repair_running",
+            });
+        }
         if !i.readings_current() {
             // Even Unverified carries a card to Store::observe; a stale card must not expire
             // findings belonging to the new connection. Do not mutate the store at all.
@@ -584,6 +602,17 @@ impl Findings {
         let changes = lock(&self.store).dismiss_at(kind, &iccid, now, boot);
         self.apply(&changes, watch, now);
         !changes.is_empty()
+    }
+
+    /// Keep what is open as it is until the guard is dropped (a repair's own writes are
+    /// running).
+    pub fn hold(self: &Arc<Self>) -> Held {
+        self.holds.fetch_add(1, Ordering::SeqCst);
+        Held(self.clone())
+    }
+
+    fn held(&self) -> bool {
+        self.holds.load(Ordering::SeqCst) > 0
     }
 
     /// The decision loop proved its repair (confirmed + bound HTTPS recheck passed): close the

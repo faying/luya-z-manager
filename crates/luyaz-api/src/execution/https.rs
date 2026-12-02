@@ -168,6 +168,18 @@ pub fn dns_layer(samples: &[Sample]) -> Check {
     }
 }
 
+/// The roaming guard's reading of one run (`roam-data-guard.md` §C): `Some(true)` the
+/// application answers over the bound path ([`Verdict::app`] passed); `Some(false)` can't get
+/// online here: every target unreachable, or the operator DNS failed every name (a wrong APN
+/// often gives an address and no DNS); `None` can't tell.
+pub fn online(samples: &[Sample], app: Check) -> Option<bool> {
+    match app {
+        Check::Pass => Some(true),
+        Check::Fail => Some(false),
+        _ => (dns_layer(samples) == Check::Fail).then_some(false),
+    }
+}
+
 /// `fault_recheck` for `data.no_internet` from one run: the `dns` and `exit` (application over
 /// the cellular exit) layers. Valid only with a trusted clock and every epoch known and the same
 /// as when the proposal was made (another card, connection or radio state is another fault).
@@ -406,5 +418,30 @@ mod tests {
         ] {
             assert_eq!(parse_http_date(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn online_is_down_when_every_name_fails_and_otherwise_as_the_application_says() {
+        let read = |a: &[Sample]| online(a, judge(a, Some(T), None).app);
+        let dns = |org| s(org, Attempt::DnsFailed);
+        let dead = |org| s(org, Attempt::Unreachable);
+        // every target DnsFailed: the application layer can't tell, the guard can
+        let all = [dns("apple"), dns("tencent"), dns("baidu")];
+        assert_eq!(judge(&all, Some(T), None).app, Check::Unknown);
+        assert_eq!(read(&all), Some(false));
+        // mixed with unreachable ones: as the application layer says
+        let mixed = [dns("apple"), dead("tencent"), dead("baidu")];
+        assert_eq!(judge(&mixed, Some(T), None).app, Check::Unknown);
+        assert_eq!(read(&mixed), None);
+        assert_eq!(read(&[dead("apple"), dead("tencent")]), Some(false));
+        // any verified answer: never down
+        assert_eq!(read(&[ok("apple", T), dns("tencent"), dns("baidu")]), None);
+        assert_eq!(
+            read(&[ok("apple", T), ok("tencent", T), dns("baidu")]),
+            Some(true)
+        );
+        // one name that says nothing is not "every name failed"
+        assert_eq!(read(&[dns("apple"), s("tencent", Attempt::NoName)]), None);
+        assert_eq!(read(&[]), None);
     }
 }

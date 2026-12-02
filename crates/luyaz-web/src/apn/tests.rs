@@ -191,3 +191,33 @@ fn pick_ids_confirm_and_readback() {
     let html = area(&Act::Pick("auto2".into()), Lang::En, Via::Local, &write::Phase::Ask(c));
     assert!(html.contains("/router/apn/pick/set?id=auto2") && html.contains("ap-pick"));
 }
+
+/// The roaming guard's part: its switch, this SIM's memories, "remembered for this network".
+#[test]
+fn roaming_recovery_switch_and_memories() {
+    let marks = Marks::of(&json!({"apn": {
+        "notice": {"text": "过境后已自动重拨", "text_en": "Redialled automatically", "guard": true},
+        "roam": {"auto": true, "remembered_id": "manu1", "remembered": [
+            {"hplmn": "45501", "mcc": "310", "apn": "cmnet", "at": 1, "here": true},
+            {"hplmn": "45501", "mcc": "302", "apn": "ca.example", "at": 1, "here": false}]}}}));
+    let v = hub_with(block(1), None).read(|st| view(st, Some(&marks), None, Lang::Zh));
+    assert_eq!(v.reason, "按网络记住的");
+    assert_eq!(v.notice.as_deref(), Some("过境后已自动重拨"), "no prefix on the guard's sentence");
+    let html = Leaves { v: &v }.render().unwrap();
+    assert!(html.contains("断网自动恢复：开") && html.contains("name=\"auto\" value=\"0\""), "{html}");
+    assert!(html.contains("美国（310）") && html.contains("加拿大（302）") && html.contains("ca.example"));
+    assert!(html.contains("/router/apn/roam-guard/forget") && html.contains("name=\"mcc\" value=\"302\""));
+    // a leaf of its own, so the stream patches it into the page's (empty) one
+    let leaves = crate::pages::split_leaves(&html);
+    let roam = leaves.iter().find(|(id, _)| id == "ap-roam").expect("ap-roam leaf");
+    assert!(roam.1.contains("ap-roam-t"));
+    // off, nothing remembered, in English with no Chinese
+    let marks = Marks::of(&json!({"apn": {"roam": {"auto": false, "remembered": []}}}));
+    let v = hub_with(block(1), None).read(|st| view(st, Some(&marks), None, Lang::En));
+    let html = Leaves { v: &v }.render().unwrap();
+    assert!(html.contains("name=\"auto\" value=\"1\"") && !cjk(&html), "{html}");
+    assert_eq!(country("999", Lang::En), "MCC 999");
+    // a core without it: no section
+    let v = hub_with(block(1), None).read(|st| view(st, Some(&Marks::of(&json!({"apn": {}}))), None, Lang::Zh));
+    assert!(!Leaves { v: &v }.render().unwrap().contains("ap-roam-t"));
+}

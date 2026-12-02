@@ -49,6 +49,7 @@ pub(crate) mod execute;
 pub(crate) mod finding;
 pub(crate) mod approve;
 pub(crate) mod propose;
+pub(crate) mod roam_guard;
 pub(crate) mod home;
 pub(crate) mod home_exit;
 mod neighbors;
@@ -510,6 +511,8 @@ impl Compat {
                 .route("/api/modem/netselect/auto", post(ops::select_auto))
                 .route("/api/netinfo/scan", post(ops::scan))
                 .route("/api/netinfo/apn", post(ops::apn_use))
+                .route("/api/netinfo/roam-guard", axum::routing::put(roam_guard::put))
+                .route("/api/netinfo/roam-guard/forget", post(roam_guard::forget))
                 .route(
                     "/api/agent/roam-cheap",
                     get(ops::roam_cheap_get).put(ops::roam_cheap_put),

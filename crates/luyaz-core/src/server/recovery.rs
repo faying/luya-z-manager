@@ -224,17 +224,22 @@ mod tests {
     }
 
     #[test]
-    fn allow_list_is_reported_empty() {
+    fn allow_list_is_reported_with_the_two_roaming_actions() {
         let c = catalog(false);
-        assert_eq!(c["allow_list"]["empty"], true);
-        assert_eq!(c["allow_list"]["actions"], json!([]));
-        assert!(
-            c["actions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|a| a["approval"]["auto_allow_list"] == false)
+        assert_eq!(c["allow_list"]["empty"], false);
+        assert_eq!(
+            c["allow_list"]["actions"],
+            json!(["data.reconnect", "apn.trial"])
         );
+        for a in c["actions"].as_array().unwrap() {
+            let listed = ["data.reconnect", "apn.trial"].contains(&a["action"].as_str().unwrap());
+            assert_eq!(
+                a["approval"]["auto_allow_list"] == true,
+                listed,
+                "{}",
+                a["action"]
+            );
+        }
     }
 
     #[test]

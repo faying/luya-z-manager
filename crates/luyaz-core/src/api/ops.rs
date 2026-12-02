@@ -682,22 +682,37 @@ async fn run_scan(c: &Compat, w: &Writer) -> Result<Vec<Value>, String> {
 
 // ── APN ───────────────────────────────────────────────────────────────────
 
-/// The card's ICCID: u60d's `sim` block when fresh, else one read.
+/// The card's ICCID: u60d's `sim` block when fresh, else one read. Read empty on the
+/// single-slot unit: the card table's row, only when it was read for the card with the IMSI
+/// seen now (never a previous card's). Still empty = unreadable.
 pub(super) async fn current_iccid(c: &Compat) -> String {
-    let raw = match c
+    let (raw, imsi, single) = match c
         .src
         .hub
         .as_ref()
         .and_then(|h| h.view("sim"))
         .filter(|v| !v.stale)
     {
-        Some(b) => b.data["iccid"].as_str().unwrap_or("").to_string(),
+        Some(b) => (
+            b.data["iccid"].as_str().unwrap_or("").to_string(),
+            b.data["imsi"].as_str().unwrap_or("").to_string(),
+            b.data["dual_sim"].as_i64() != Some(1),
+        ),
         None => {
             let sim = c.ubus("zwrt_zte_mdm.api", "get_sim_info", json!({})).await;
-            card_field(&sim, data_on_slot2(&sim), "sim_iccid")
+            let slot2 = data_on_slot2(&sim);
+            (
+                card_field(&sim, slot2, "sim_iccid"),
+                card_field(&sim, slot2, "sim_imsi"),
+                !crate::cards::dual_unit(&sim),
+            )
         }
     };
-    crate::cards::iccid_norm(&raw)
+    let id = crate::cards::iccid_norm(&raw);
+    if !id.is_empty() || !single {
+        return id;
+    }
+    crate::cards::current().iccid_for_imsi(&imsi).unwrap_or_default()
 }
 
 /// `get_auto_apn_list`'s args for the card data is on (its list is per slot).
@@ -862,6 +877,10 @@ pub async fn apn_use(State(c): State<Compat>, req: axum::extract::Request) -> Re
                     Some((manual, apn)) => remember(&c2, &iccid, manual, apn),
                     None => forget(&c2, &iccid),
                 }
+                // a person's own choice here: what was remembered for this network goes
+                if let Some(key) = super::roam_guard::net_id(&c2).await.key() {
+                    super::roam_guard::forget_net(&c2, &key);
+                }
                 clear_sticky(&c2);
             } else {
                 eprintln!("[compat] APN switch to {id} ended {end}: the card's pick left as it was");
@@ -977,7 +996,7 @@ pub(super) async fn dial_auto(w: &Writer) -> Result<(), String> {
 
 /// The manual profile for auto candidate `auto_id`: an identical one if it exists, else a copy
 /// added now. Its profileId and APN name.
-async fn manual_for_candidate(
+pub(super) async fn manual_for_candidate(
     c: &Compat,
     w: &Writer,
     auto_id: &str,

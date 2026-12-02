@@ -191,6 +191,10 @@ pub struct Marks {
     pub picked: Option<String>,
     /// (zh, en)
     pub notice: Option<(String, String)>,
+    /// the notice is the roaming guard's: a whole sentence of its own
+    pub guard_notice: bool,
+    /// the roaming guard's switch and this SIM's per-network memories; None = a core without it
+    pub roam: Option<Roam>,
     /// netinfo's own view: manual mode, the APN dialled, a pick still running, its error.
     pub manual: bool,
     pub in_use_apn: String,
@@ -215,6 +219,8 @@ impl Marks {
             notice: a["notice"]["text"].as_str().filter(|s| !s.is_empty()).map(|zh| {
                 (zh.to_owned(), a["notice"]["text_en"].as_str().unwrap_or(zh).to_owned())
             }),
+            guard_notice: a["notice"]["guard"] == true,
+            roam: Roam::of(&a["roam"]),
             manual: a["mode"] == "manual",
             in_use_apn: a["in_use"]["apn"].as_str().unwrap_or("").to_owned(),
             switching: a["switching"].as_bool().unwrap_or(false),
@@ -224,6 +230,71 @@ impl Marks {
     /// This SIM's pick is in use and dials `apn` (the old page's `pickedHere`).
     pub fn picked_here(&self, apn: &str) -> bool {
         self.manual && self.picked.is_some() && !apn.is_empty() && self.in_use_apn == apn
+    }
+}
+
+/// One "country → APN" the roaming guard proved on this SIM.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Remembered {
+    pub hplmn: String,
+    pub mcc: String,
+    pub apn: String,
+    /// the network the device is on now
+    pub here: bool,
+}
+
+/// From the `apn` block's `roam`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Roam {
+    pub auto: bool,
+    pub remembered: Vec<Remembered>,
+    /// the manual profile the memory names for the network now
+    pub remembered_id: Option<String>,
+}
+
+impl Roam {
+    pub fn of(v: &Value) -> Option<Roam> {
+        let auto = v["auto"].as_bool()?;
+        let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_owned();
+        Some(Roam {
+            auto,
+            remembered: v["remembered"]
+                .as_array()
+                .map(|l| {
+                    l.iter()
+                        .map(|x| Remembered {
+                            hplmn: s(x, "hplmn"),
+                            mcc: s(x, "mcc"),
+                            apn: s(x, "apn"),
+                            here: x["here"] == true,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            remembered_id: v["remembered_id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+        })
+    }
+}
+
+/// The country of a mobile country code, for the ones the travel card meets; else the code.
+pub fn country(mcc: &str, l: Lang) -> String {
+    let name = match mcc {
+        "302" => Some(("Canada", "加拿大")),
+        "310" | "311" | "312" | "313" | "314" | "315" | "316" => Some(("United States", "美国")),
+        "334" => Some(("Mexico", "墨西哥")),
+        "454" => Some(("Hong Kong", "香港")),
+        "455" => Some(("Macao", "澳门")),
+        "460" | "461" => Some(("Mainland China", "中国大陆")),
+        "466" => Some(("Taiwan", "台湾")),
+        "440" | "441" => Some(("Japan", "日本")),
+        _ => None,
+    };
+    match name {
+        Some((en, zh)) => match l {
+            Lang::En => format!("{en} ({mcc})"),
+            Lang::Zh => format!("{zh}（{mcc}）"),
+        },
+        None => format!("MCC {mcc}"),
     }
 }
 
@@ -297,6 +368,7 @@ pub struct View {
     pub txn: Option<String>,
     /// A "use for this SIM" is still switching (netinfo).
     pub picking: bool,
+    pub roam: Option<Roam>,
 }
 
 pub fn view(st: &St, marks: Option<&Marks>, wan: Option<&Result<Wan, Fail>>, l: Lang) -> View {
@@ -317,7 +389,10 @@ pub fn view(st: &St, marks: Option<&Marks>, wan: Option<&Result<Wan, Fail>>, l: 
                 (None, true) => l.pick("Manual mode, but no profile is active", "手动模式，但没有启用的配置").into(),
                 (None, false) => l.pick("Automatic APN", "自动 APN").into(),
             };
-            let reason = if d.is_none() && a.manual_mode() {
+            let remembered = m.roam.as_ref().and_then(|r| r.remembered_id.as_deref());
+            let reason = if a.manual_mode() && d.is_some_and(|p| remembered == Some(p.id.as_str())) {
+                l.pick("Remembered for this network", "按网络记住的")
+            } else if d.is_none() && a.manual_mode() {
                 l.pick("Activate one of the manual profiles below, or switch back to Auto.", "在下面启用一个手动配置，或改回「自动」。")
             } else if a.manual_mode() {
                 l.pick("A manual profile you set is in use", "正在用你手动设的配置")
@@ -398,6 +473,9 @@ pub fn view(st: &St, marks: Option<&Marks>, wan: Option<&Result<Wan, Fail>>, l: 
         warn,
         notice: m.notice.map(|(zh, en)| {
             let t = if l == Lang::En { en } else { zh };
+            if m.guard_notice {
+                return t;
+            }
             match l {
                 Lang::En => format!("Changed automatically: {t}"),
                 Lang::Zh => format!("已自动调整：{t}"),
@@ -415,12 +493,16 @@ pub fn view(st: &St, marks: Option<&Marks>, wan: Option<&Result<Wan, Fail>>, l: 
         why: st.stuck.then(|| stuck_reason(l).to_string()),
         txn,
         picking: m.switching,
+        roam: m.roam,
     }
 }
 
 impl View {
     pub fn v6_on(&self) -> bool {
         self.v6.is_some_and(|w| w.on())
+    }
+    pub fn country(&self, mcc: &str) -> String {
+        country(mcc, self.l)
     }
 }
 
@@ -1115,6 +1197,48 @@ pub async fn agent_roam_set(State(app): State<Shared>, req: axum::extract::Reque
     let body = json!({"iccid": iccid, "cheap": cheap == "1"});
     if let Err(e) = crate::agent::put_raw(&app, &who, "/api/agent/roam-cheap", &body).await {
         eprintln!("[apn] roam setting not saved: {e:?}");
+    }
+    axum::response::Redirect::to(PATH).into_response()
+}
+
+/// The fields of one of this page's plain forms (digits and letters only: no decoding needed).
+async fn fields(req: axum::extract::Request) -> Option<HashMap<String, String>> {
+    let b = axum::body::to_bytes(req.into_body(), 4096).await.ok()?;
+    Some(
+        std::str::from_utf8(&b)
+            .ok()?
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+    )
+}
+
+/// POST /router/apn/roam-guard (`auto` = 1 / 0): the roaming guard's switch.
+pub async fn roam_guard_set(State(app): State<Shared>, req: axum::extract::Request) -> Response {
+    let who = Caller::of(&app, &req);
+    let Some(on) = fields(req).await.and_then(|f| f.get("auto").map(|v| v == "1")) else {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    };
+    let body = json!({"auto": on});
+    if let Err(e) = crate::agent::put_raw(&app, &who, "/api/netinfo/roam-guard", &body).await {
+        eprintln!("[apn] roaming guard switch not saved: {e:?}");
+    }
+    axum::response::Redirect::to(PATH).into_response()
+}
+
+/// POST /router/apn/roam-guard/forget (`hplmn`, `mcc`): one remembered network of this SIM.
+pub async fn roam_forget(State(app): State<Shared>, req: axum::extract::Request) -> Response {
+    let who = Caller::of(&app, &req);
+    let f = fields(req).await.unwrap_or_default();
+    let (Some(hplmn), Some(mcc)) = (f.get("hplmn"), f.get("mcc")) else {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    };
+    let body = json!({"hplmn": hplmn, "mcc": mcc});
+    if let Err(e) =
+        crate::agent::post_raw(&app, &who, "/api/netinfo/roam-guard/forget", &body).await
+    {
+        eprintln!("[apn] roaming memory not removed: {e:?}");
     }
     axum::response::Redirect::to(PATH).into_response()
 }

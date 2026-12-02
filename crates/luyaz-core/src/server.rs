@@ -370,6 +370,15 @@ impl App {
         crate::verified::install(self.inner.ops.clone(), self.hub());
     }
 
+    /// The roaming data guard (`api::roam_guard`) runs on this engine.
+    pub fn start_roam_guard(&self, c: crate::api::Compat) {
+        tokio::spawn(crate::api::roam_guard::run(
+            c,
+            self.inner.ops.clone(),
+            self.hub(),
+        ));
+    }
+
     pub fn hub(&self) -> Arc<crate::block::Hub> {
         self.inner.exec.hub().clone()
     }

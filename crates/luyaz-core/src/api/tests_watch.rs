@@ -169,6 +169,66 @@ async fn a_returning_card_gets_its_apn_pick_back_as_auto() {
     );
 }
 
+/// The same card in another country: the APN remembered for it there, unless roaming recovery
+/// is switched off (then it only says so).
+#[tokio::test]
+async fn a_new_country_switches_to_the_apn_remembered_there() {
+    const CARD: &str = "8981000000000000001";
+    for on in [true, false] {
+        let r = root(if on { "apn-net" } else { "apn-net-off" });
+        let store = json!({"last_iccid": CARD, "last_net": format!("{CARD}|440100|440"),
+            "by_net": {format!("{CARD}|440100|302"): {"manual_id": "m2", "apn": "ca.example", "at": 1}}});
+        fs::create_dir_all(r.join("data/luyaz/core")).unwrap();
+        fs::write(r.join("data/apn-pick.json"), store.to_string()).unwrap();
+        if !on {
+            fs::write(
+                r.join("data/luyaz/core/roam-guard.json"),
+                r#"{"auto":false}"#,
+            )
+            .unwrap();
+        }
+        let d: Shared = Arc::new(Mutex::new(Dev::default()));
+        d.lock().unwrap().serving = (302, 720);
+        let url = control_server(d.clone()).await;
+        let d2 = d.clone();
+        let src = Sources {
+            ubus: Arc::new(move |o, m, _a| {
+                let r = ubus(&d2, o, m);
+                Box::pin(async move { r })
+            }),
+            control: Arc::new(control::Client::new(url, None)),
+            ..Sources::none()
+        };
+        let c = Compat::new(r.to_str().unwrap(), src)
+            .with_writes(true)
+            .with_clock(1000);
+        tokio::spawn(watch::apn_watch(c.clone()));
+        let read = || -> Value {
+            serde_json::from_str(&fs::read_to_string(r.join("data/apn-pick.json")).unwrap())
+                .unwrap()
+        };
+        wait("committed", || {
+            read()["last_net"] == format!("{CARD}|440100|302")
+        })
+        .await;
+        let sent: Vec<String> = brief(&d).into_iter().map(|(a, _, _)| a).collect();
+        let s = read();
+        if on {
+            assert_eq!(sent, ["apn.enable", "apn.set_mode"]);
+            assert_eq!(
+                s["notice"]["text_en"],
+                "Network changed; using the remembered APN ca.example"
+            );
+        } else {
+            assert!(sent.is_empty(), "{sent:?}");
+            assert_eq!(
+                s["notice"]["text_en"],
+                "Network changed. Auto-recovery is off, the APN was left as it is"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn diagnose_marks_legacy_network_unverified_and_keeps_other_fields() {
     use luyaz_api::diagnose::Level;

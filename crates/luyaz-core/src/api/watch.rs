@@ -629,7 +629,7 @@ pub async fn diagnose_dismiss(State(c): State<Compat>, body: Bytes) -> Response 
 // ── the APN SIM-change monitor (the agent's apn_pick thread, D39) ─────────────────
 
 /// Manual mode, and the manual profile in use; None = could not read.
-async fn apn_state(c: &Compat) -> Option<(bool, Option<String>)> {
+pub(super) async fn apn_state(c: &Compat) -> Option<(bool, Option<String>)> {
     let mode = c
         .ubus_res("zwrt_apn_object", "get_apn_mode", json!({}))
         .await
@@ -649,24 +649,28 @@ async fn apn_state(c: &Compat) -> Option<(bool, Option<String>)> {
     Some((manual, selected))
 }
 
-fn read_store(c: &Compat) -> ap::Store {
+pub(super) fn read_store(c: &Compat) -> ap::Store {
     match std::fs::read_to_string(c.path(ni::APN_PICK_STORE)) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
         Err(_) => Default::default(),
     }
 }
 
-fn commit(c: &Compat, card: &str) {
+/// The card and its network are dealt with.
+fn commit(c: &Compat, id: &ap::NetId) {
+    let net = ap::seen_net(&read_store(c), id);
     super::ops::pick_store(c, |o| {
-        if o.get("last_iccid").and_then(Value::as_str) == Some(card) {
+        let same = |k: &str, v: &str| o.get(k).and_then(Value::as_str) == Some(v);
+        if same("last_iccid", &id.iccid) && same("last_net", &net) {
             return false;
         }
-        o.insert("last_iccid".into(), json!(card));
+        o.insert("last_iccid".into(), json!(id.iccid));
+        o.insert("last_net".into(), json!(net));
         true
     });
 }
 
-fn set_notice(c: &Compat, text: String, text_en: String, sticky: bool) {
+pub(super) fn set_notice(c: &Compat, text: String, text_en: String, sticky: bool) {
     let now = luyaz_netwatch::now_unix();
     super::ops::pick_store(c, |o| {
         o.insert(
@@ -677,8 +681,8 @@ fn set_notice(c: &Compat, text: String, text_en: String, sticky: bool) {
     });
 }
 
-/// Watch for card changes: the one automatic APN write (D39), as
-/// `auto`, through u60d's own `/control`.
+/// Watch for card and network changes: the automatic APN write for a remembered APN (D39,
+/// and per card × network since roam-data-guard), as `auto`, through u60d's own `/control`.
 pub async fn apn_watch(c: Compat) {
     let mut w = ap::Watch::default();
     loop {
@@ -687,23 +691,38 @@ pub async fn apn_watch(c: Compat) {
             _ = c.clock.sleep(wait.as_secs()) => {}
             _ = crate::sim_follow::moved().notified() => {}
         }
-        let iccid = super::ops::current_iccid(&c).await;
+        let id = super::roam_guard::net_id(&c).await;
         let store = read_store(&c);
         let busy = c.net.apn_switching.load(Ordering::SeqCst)
             || c.net.apn_trial.load(Ordering::SeqCst)
+            || c.net.roam_round.load(Ordering::SeqCst)
             || lock(&c.net.ops).kind != ni::OpKind::Idle
             || c.esim.busy();
-        // decide() reads the APN state only for a confirmed change: find out on a copy first
+        // look() reads the APN state only for a confirmed change: find out on a copy first
         let mut asked = false;
-        ap::decide(&store, &mut w.clone(), &iccid, busy, || {
+        ap::look(&store, &mut w.clone(), &id, busy, || {
             asked = true;
             None
         });
         let read = if asked { apn_state(&c).await } else { None };
-        let d = ap::decide(&store, &mut w, &iccid, busy, || read);
+        let d = ap::look(&store, &mut w, &id, busy, || read);
         let Some(card) = d.card else { continue };
         if d.action == ap::Action::None {
-            commit(&c, &card);
+            commit(&c, &id);
+            continue;
+        }
+        let new_card = card != store.last_iccid;
+        // roaming recovery switched off: a change of network on the same card is told, not
+        // acted on (a change of card keeps D39)
+        if !new_card && !super::roam_guard::Files::of(&c).enabled() {
+            commit(&c, &id);
+            w = ap::Watch::default();
+            set_notice(
+                &c,
+                "换了网络。自动恢复已关，APN 没有改".to_string(),
+                "Network changed. Auto-recovery is off, the APN was left as it is".to_string(),
+                false,
+            );
             continue;
         }
         if c.net.apn_switching.swap(true, Ordering::SeqCst) {
@@ -739,23 +758,29 @@ pub async fn apn_watch(c: Compat) {
             d.action,
             res
         );
-        let apn = store
-            .picks
-            .get(&card)
-            .map(|p| p.apn.clone())
+        let apn = ap::lookup(&store, &id)
+            .map(|(p, _)| p.apn)
             .unwrap_or_default();
         match res {
             Ok(()) => {
-                commit(&c, &card);
+                commit(&c, &id);
                 w = ap::Watch::default();
-                let (t, te) = match d.action {
-                    ap::Action::Auto => (
+                let (t, te) = match (&d.action, new_card) {
+                    (ap::Action::Auto, true) => (
                         "换了卡，APN 已切回自动".to_string(),
                         "SIM changed; APN back to automatic".to_string(),
                     ),
-                    _ => (
+                    (ap::Action::Auto, false) => (
+                        "换了网络，APN 已切回自动".to_string(),
+                        "Network changed; APN back to automatic".to_string(),
+                    ),
+                    (_, true) => (
                         format!("换回这张卡，APN 用回 {apn}"),
                         format!("This SIM is back; APN {apn} again"),
+                    ),
+                    (_, false) => (
+                        format!("换了网络，按记住的用 APN {apn}"),
+                        format!("Network changed; using the remembered APN {apn}"),
                     ),
                 };
                 set_notice(&c, t, te, false);
@@ -764,13 +789,13 @@ pub async fn apn_watch(c: Compat) {
                 w.fails += 1;
                 if w.fails >= MAX_FAILS {
                     // give up: the notice stays until an APN change works
-                    commit(&c, &card);
+                    commit(&c, &id);
                     w = ap::Watch::default();
                     set_notice(
                         &c,
-                        format!("换卡后切 APN 试了 {MAX_FAILS} 次没成功：{e}"),
+                        format!("换卡或换网络后切 APN 试了 {MAX_FAILS} 次没成功：{e}"),
                         format!(
-                            "Couldn't switch APN after the SIM change ({MAX_FAILS} tries): {e}"
+                            "Couldn't switch APN after the SIM or network change ({MAX_FAILS} tries): {e}"
                         ),
                         true,
                     );

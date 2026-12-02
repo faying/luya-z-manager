@@ -14,6 +14,9 @@
 /data/luyaz/core/wifi-dfs.json device 记着要换回的 Wi-Fi 设置
 /data/luyaz/core/esim-pending.json device 进行中的 eSIM 写
 /data/luyaz/core/esim-auto-reboot device 重启间隔保护
+/data/luyaz/core/roam-guard.json device 漫游自动恢复的开关；旧版不认、留着不删
+/data/luyaz/core/roam-guard-state.json counter 自动恢复的次数预算和最近一次人工操作时间
+/data/luyaz/core/roam-trial.json device 试 APN 中途的原设置，核心启动后照它还原
 /data/luyaz/core/voice-slot device 跟卡的现状走
 /data/luyaz/core/voice-card device 电话设置跟的那张卡（D3），跟 voice-slot 一起走
 /data/luyaz/core/net-tune.want device 开关，文本不会变格式

@@ -5,7 +5,8 @@
 //! address → `data.reconnect`) is a [`Proposal`] made, and only with every binding known:
 //! the finding's store epoch + revision, the full card, the SIM/connection/radio epochs from one
 //! collector scope, this boot. Nothing here runs anything: a proposal waits for an approval
-//! ([`super::execute::Loop::execute`]), and [`super::execute::ALLOW`] is empty.
+//! ([`super::execute::Loop::execute`]): a person's, or the roaming guard's policy approval for
+//! an action on [`super::execute::ALLOW`] (`super::roam_guard`).
 //!
 //! Where the evidence comes from:
 //! - premises and registration: the finding check's own inputs (same round);
@@ -109,7 +110,18 @@ pub struct Binding<'a> {
 
 /// A proposal for `advice`, or None: no action, or any binding unknown.
 pub fn build(advice: &Advice, b: &Binding) -> Option<Proposal> {
-    let action = advice.action()?;
+    let reason = match advice {
+        Advice::ReadOnly { layer, .. } => serde_json::to_value(layer)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    build_for(advice.action()?, &json!({}), reason, b)
+}
+
+/// A proposal for one action with these parameters, or None when any binding is unknown.
+pub fn build_for(action: &str, params: &Value, reason: String, b: &Binding) -> Option<Proposal> {
     let known = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.is_empty());
     if b.finding_epoch.is_empty()
         || b.iccid.is_empty()
@@ -119,6 +131,7 @@ pub fn build(advice: &Advice, b: &Binding) -> Option<Proposal> {
         return None;
     }
     let at = b.boot_ms?;
+    let digest = params_digest(action, params);
     let mut h = Sha256::new();
     for part in [
         b.boot_id,
@@ -132,6 +145,10 @@ pub fn build(advice: &Advice, b: &Binding) -> Option<Proposal> {
     ] {
         h.update(part.as_bytes());
         h.update(b"\n");
+    }
+    // another candidate under the same binding is another proposal
+    if params.as_object().is_some_and(|o| !o.is_empty()) {
+        h.update(digest.as_bytes());
     }
     Some(Proposal {
         proposal_id: hex(&h.finalize()[..12]),
@@ -148,14 +165,8 @@ pub fn build(advice: &Advice, b: &Binding) -> Option<Proposal> {
         },
         epochs: b.epochs.clone(),
         action_id: action.into(),
-        params_digest: params_digest(action, &json!({})),
-        reason: match advice {
-            Advice::ReadOnly { layer, .. } => serde_json::to_value(layer)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default(),
-            _ => String::new(),
-        },
+        params_digest: digest,
+        reason,
         excluded: vec!["expected_outage".into(), "sim_changed".into()],
         // the redial can't be undone (`ops/reconnect.rs`: Unsupported)
         rollback_policy: RollbackPolicy::None,
@@ -191,10 +202,23 @@ impl Pending {
     }
 }
 
+/// What the last finding check saw for the current card's open finding (the roaming guard
+/// reads it between rounds).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Facts {
+    pub at_boot_ms: u64,
+    /// as the finding is keyed
+    pub iccid: String,
+    /// a SIM switch counts as one; None = a premise unreadable
+    pub expected_outage: Option<bool>,
+    pub registered: Option<bool>,
+}
+
 /// The current proposal (at most one: there is one finding kind and one action).
 #[derive(Default)]
 pub struct Producer {
     pending: Mutex<Option<Pending>>,
+    facts: Mutex<Option<Facts>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -218,6 +242,17 @@ impl Producer {
 
     pub fn clear(&self) {
         *lock(&self.pending) = None;
+    }
+
+    pub fn set_facts(&self, f: Option<Facts>) {
+        *lock(&self.facts) = f;
+    }
+
+    /// The last check's facts while they are at most `max_ms` old.
+    pub fn facts(&self, boot_ms: u64, max_ms: u64) -> Option<Facts> {
+        lock(&self.facts)
+            .clone()
+            .filter(|f| boot_ms.saturating_sub(f.at_boot_ms) <= max_ms)
     }
 
     /// Keep `p` unless the same binding is already pending (same id): no new id, no new read.
@@ -310,10 +345,12 @@ pub fn after_round(
 ) {
     use luyaz_netwatch::finding::FindingHost;
     let (Some(hub), Some(r)) = (hub, readings) else {
+        prod.set_facts(None);
         return prod.clear();
     };
     let iccid = r.connection.iccid.as_str();
     let Some(id) = findings.identity(KIND_NO_INTERNET, iccid) else {
+        prod.set_facts(None);
         return prod.clear();
     };
     let boot = BootTime::read();
@@ -334,6 +371,12 @@ pub fn after_round(
         .unwrap_or_else(|e| e.into_inner())
         .phase();
     sim_switching(&mut e, phase);
+    prod.set_facts(Some(Facts {
+        at_boot_ms: crate::evlog::boottime_ms(),
+        iccid: iccid.to_string(),
+        expected_outage: e.expected_outage,
+        registered: e.registered,
+    }));
     let advice = replay(&e);
     if advice.action().is_none() {
         return prod.clear();

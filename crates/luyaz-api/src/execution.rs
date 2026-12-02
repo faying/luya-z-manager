@@ -13,7 +13,8 @@
 //! - another card, the same card re-seated, another connection, a radio change, another Finding
 //!   epoch/revision, a human write or expiry voids the proposal (O5);
 //! - an approval only carries the permission decision made elsewhere (`ops/agent.rs` for the
-//!   MCP's restricted APN/CHILL self-approval, Web/Screen for a human); it adds none.
+//!   MCP's restricted APN/CHILL self-approval, Web/Screen for a human, the core's allow-list
+//!   for [`ApprovedBy::Policy`]); it adds none.
 
 use serde::{Deserialize, Serialize};
 
@@ -110,6 +111,9 @@ pub enum ApprovedBy {
     Human,
     /// The MCP agent's restricted self-approval, as `ops/agent.rs` decided it.
     AgentRestricted,
+    /// The core itself, for an action on the allow-list the owner authorised (the roaming data
+    /// guard, `docs/designs/roam-data-guard.md`). Its caller holds the switch and the budget.
+    Policy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

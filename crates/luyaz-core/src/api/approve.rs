@@ -90,8 +90,12 @@ pub fn approval(p: &Pending, device_id: &str, who: Who) -> Approval {
 }
 
 pub fn request(p: &Pending, who: Who) -> Option<Request> {
+    request_with(p, who, json!({}))
+}
+
+/// [`request`] for an action that takes parameters (the proposal's digest is of these).
+pub fn request_with(p: &Pending, who: Who, params: Value) -> Option<Request> {
     let spec = crate::ops::spec::find_any(&p.proposal.action_id)?;
-    let params = json!({});
     Some(Request {
         spec,
         target: spec.target(&params).ok()?,
@@ -140,6 +144,8 @@ pub async fn run<D: Device + 'static>(
         .await;
     match &exec {
         Exec::Started(op) => {
+            // a person acted: the roaming guard stays quiet for a while after it
+            engine.note_person();
             sh.producer.clear();
             let (e, op, hub) = (engine.clone(), op.clone(), hub.clone());
             let target = Target::of(&p);
@@ -160,7 +166,7 @@ pub async fn run<D: Device + 'static>(
 }
 
 /// The transaction runs at most its deadline plus confirmation; past this it counts as unknown.
-const FOLLOW_MAX: Duration = Duration::from_secs(10 * 60);
+pub(super) const FOLLOW_MAX: Duration = Duration::from_secs(10 * 60);
 const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 
 /// After a restart the engine has to load its transactions first: an attempt past its time
@@ -210,6 +216,24 @@ pub fn settle(sh: &Shared, t: &Target, r: &Record, now: u64) -> bool {
             .resolve(&t.kind, &t.iccid, &t.epoch, &sh.watch, now)
 }
 
+/// The transaction's end, waiting at most [`FOLLOW_MAX`] (past it: unknown).
+pub(super) async fn wait_end<D: Device + 'static>(
+    engine: &Engine<D>,
+    op: &str,
+    max: Duration,
+) -> luyaz_api::execution::TxnEnd {
+    let start = tokio::time::Instant::now();
+    loop {
+        if let Some(t) = txn_end(&engine.status(Some(op))) {
+            return t;
+        }
+        if start.elapsed() > max {
+            return luyaz_api::execution::TxnEnd::Unverified;
+        }
+        tokio::time::sleep(FOLLOW_EVERY).await;
+    }
+}
+
 /// Wait for the end (at most `max`), recheck when it was confirmed and the epochs from the
 /// start are known, record. The record, or None when this loop never started `op`.
 async fn follow<D: Device + 'static>(
@@ -220,16 +244,7 @@ async fn follow<D: Device + 'static>(
     hub: Arc<crate::block::Hub>,
     max: Duration,
 ) -> Option<Record> {
-    let start = tokio::time::Instant::now();
-    let end = loop {
-        if let Some(t) = txn_end(&engine.status(Some(op))) {
-            break t;
-        }
-        if start.elapsed() > max {
-            break luyaz_api::execution::TxnEnd::Unverified;
-        }
-        tokio::time::sleep(FOLLOW_EVERY).await;
-    };
+    let end = wait_end(engine, op, max).await;
     let recheck = match then {
         Some(then) if end == luyaz_api::execution::TxnEnd::Confirmed => {
             tokio::task::spawn_blocking(move || recheck(&hub, &then))
