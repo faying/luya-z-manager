@@ -37,6 +37,12 @@ pub const GRACE_S: u64 = 90;
 pub const ALERT_S: u64 = 300;
 /// The fallback is tried again at most this often while 5 GHz stays down.
 pub const RETRY_S: u64 = 600;
+/// hostapd in `state=DFS` (the radar check before it may send, CAC) is starting, not down, for
+/// at most this long: 60 s on the DFS channels this device uses (52–64; its 5 GHz list has no
+/// weather-radar channel), plus the start around it. Longer is not a CAC any more and counts as
+/// down from then. Whether this firmware's hostapd ever reports `state=DFS` is not yet seen on a
+/// device.
+pub const CAC_MAX_S: u64 = 150;
 /// Radar blocks a channel for 30 min (NOL); put the original back no earlier.
 pub const RESTORE_S: u64 = 1800;
 /// The channel the fallback uses: 36–48 is non-DFS everywhere.
@@ -51,6 +57,8 @@ pub struct Obs {
     pub want_5g: bool,
     /// wlan2's hostapd answers ENABLED
     pub up: bool,
+    /// wlan2's hostapd is in its radar check (`state=DFS`): starting, not down
+    pub cac: bool,
     pub chan: Option<u32>,
     /// MHz
     pub width: Option<u32>,
@@ -104,6 +112,8 @@ pub struct Guard {
     pub ov: Option<Override>,
     pub alerted: bool,
     pub tried_at: Option<u64>,
+    /// when the radar check now under way was first seen
+    pub cac_since: Option<u64>,
 }
 
 /// The 20 MHz channels a 5 GHz channel at `width` covers (the standard 40/80/160 blocks).
@@ -150,6 +160,16 @@ impl Guard {
         let mut s = Step::default();
         let quiet = o.stations == Some(0) && !o.in_call;
         let due = |ov: &Override| now >= ov.at.saturating_add(RESTORE_S);
+        if !o.up && o.cac {
+            // a radar check is how a DFS channel starts: not an outage while it can still be one
+            // (an outage already counting keeps counting; nothing new starts)
+            let since = *self.cac_since.get_or_insert(now);
+            if o.want_5g && now.saturating_sub(since) < CAC_MAX_S {
+                return s;
+            }
+        } else {
+            self.cac_since = None;
+        }
         if !o.want_5g {
             // switched off (scenario, owner): not an outage. An override still due goes back to uci
             // only; the next "on" reload picks it up.
@@ -209,6 +229,14 @@ impl Guard {
     /// The action could not run (the Wi-Fi lock was busy, the write failed): try again next look.
     pub fn deferred(&mut self) {
         self.tried_at = None;
+    }
+
+    /// The second radio is not on 5 GHz (a radio mode): nothing to watch, and what a fallback
+    /// remembered belongs to a layout that is gone. `true` when there was something to drop.
+    pub fn stand_down(&mut self) -> bool {
+        let had = self.ov.is_some();
+        *self = Guard::default();
+        had
     }
 
     pub fn restored(&mut self) {
@@ -289,15 +317,28 @@ fn run(args: &[&str]) -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-/// wlan2: (ENABLED, channel, width). Read-only and cheap: one hostapd_cli, one iw.
-pub fn observe_5g() -> (bool, Option<u32>, Option<u32>) {
-    let up = run(&["hostapd_cli", "-i", IFACE_5G, "-p", HOSTAPD_CTRL, "status"])
-        .is_some_and(|t| t.contains("state=ENABLED"));
+/// hostapd's `status` → (ENABLED, in its radar check: `state=DFS`).
+pub fn parse_hostapd_state(text: &str) -> (bool, bool) {
+    let state = text.lines().find_map(|l| l.trim().strip_prefix("state=")).unwrap_or("");
+    (state == "ENABLED", state == "DFS")
+}
+
+/// wlan2: (ENABLED, radar check under way, channel, width). Read-only and cheap: one hostapd_cli,
+/// one iw.
+pub fn observe_5g() -> (bool, bool, Option<u32>, Option<u32>) {
+    let (up, cac) = run(&["hostapd_cli", "-i", IFACE_5G, "-p", HOSTAPD_CTRL, "status"])
+        .map(|t| parse_hostapd_state(&t))
+        .unwrap_or_default();
     if !up {
-        return (false, None, None);
+        return (false, cac, None, None);
     }
-    let (c, w) = run(&["iw", "dev", IFACE_5G, "info"]).map(|t| parse_iw_info(&t)).unwrap_or_default();
-    (true, c, w)
+    let (c, w) = serving_on(IFACE_5G);
+    (true, false, c, w)
+}
+
+/// `iw dev <iface> info` → (channel, width MHz); nothing read = (None, None).
+pub fn serving_on(iface: &str) -> (Option<u32>, Option<u32>) {
+    run(&["iw", "dev", iface, "info"]).map(|t| parse_iw_info(&t)).unwrap_or_default()
 }
 
 /// Stations on every AP interface; `None` when any could not be read.

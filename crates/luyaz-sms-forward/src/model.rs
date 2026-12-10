@@ -111,6 +111,10 @@ pub enum ForwardDestination {
     Sms {
         /// the phone that receives the copy
         forward_number: String,
+        /// Also forward while the card is roaming (an international SMS is billed per message).
+        /// Off: a job that comes up while roaming ends as "not forwarded while roaming".
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_abroad: bool,
     },
     /// ntfy server + topic, optional bearer token.
     Ntfy {

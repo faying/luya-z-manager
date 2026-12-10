@@ -672,6 +672,7 @@ mod tests {
             "device.reboot",
             "device.reset",
             "wifi.settings",
+            "wifi.radio_mode",
             "cellular.set",
         ] {
             assert_eq!(layer_of(a), None, "{a}");

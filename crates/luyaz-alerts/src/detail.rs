@@ -70,6 +70,16 @@ fn caps<'a>(pat: &str, s: &'a str) -> Option<Vec<&'a str>> {
 
 /// How a supervised program ended (`exit 1`, `killed by SIGABRT`, …), in Chinese when `zh`;
 /// the crash-log list words it too.
+/// luyaz-wifi switch's reason: `<mode> did not come up` / `<mode> came up with settings the vendor
+/// changed`.
+fn switch_why(w: &str) -> Option<String> {
+    if let Some(m) = caps("{} did not come up", w) {
+        return Some(format!("切到 {} 没起来", m[0]));
+    }
+    let m = caps("{} came up with settings the vendor changed", w)?;
+    Some(format!("切到 {} 后原厂改了设置", m[0]))
+}
+
 pub fn exit_why(why: &str, zh: bool) -> String {
     if !zh {
         return why.to_string();
@@ -141,6 +151,10 @@ fn point(kind: &str, b: &str) -> Option<String> {
         "ui-gave-up" => {
             let n = c("{} launches did not stay up; vendor UI on screen")?;
             format!("连续 {} 次启动都没撑住，屏幕换回原厂界面", n[0])
+        }
+        // lz_swap.rs: the card's identity was not known within 5 minutes
+        "sim-changed" if c("SIM identity changed (epoch {}), card identity unconfirmed").is_some() => {
+            "还没认出这张卡是不是你的".to_string()
         }
         "screen-hold-expired"
         | "screen-two-uis"
@@ -250,6 +264,9 @@ fn point(kind: &str, b: &str) -> Option<String> {
             let n = c("{}: the change went ahead; its rollback record could not be saved ({})")?;
             format!("{}：改动已生效，但回滚记录没存下（{}）", n[0], n[1])
         }
+        // luyaz-core ops/wifi_dev/radio.rs: `<why from luyaz-wifi switch>; <what is on now>`
+        "wifi-mode-2g-only" => format!("{}，只开回了 2.4G", switch_why(c("{}; 2.4 GHz only now")?[0])?),
+        "wifi-mode-down" => format!("{}，Wi-Fi 没有恢复", switch_why(c("{}; Wi-Fi did not come back")?[0])?),
         "wifi-5g-fallback" => {
             let n = c("5 GHz Wi-Fi stopped; moved to channel {} at 80 MHz")?;
             format!("5 GHz Wi-Fi 停了，已换到 {} 信道（80 MHz）", n[0])

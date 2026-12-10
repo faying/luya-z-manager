@@ -83,6 +83,9 @@ const ON_U60D: &[&str] = &[
     "/usage/days",
     // the last landing in a country (u60d usage_log.rs)
     "/usage/landing",
+    // the cellular passport: countries, networks, bands (u60d longterm/passport.rs). Only this
+    // path: /api/wifi/share is loopback-only and is never forwarded
+    "/passport",
     // the passive firmware capability report and the recovery-action table (R18-P1-07, agent-api)
     "/device/capabilities",
     "/device/no-service-history",
@@ -96,6 +99,8 @@ const ON_U60D: &[&str] = &[
     "/api/netinfo/apn",
     "/api/netinfo/roam-guard",
     "/api/netinfo/roam-guard/forget",
+    // registration rejects ledger (core 1.121.0; read only)
+    "/api/netinfo/reg-rejects",
     "/api/agent/roam-cheap",
     "/api/modem/register",
     "/api/modem/netselect/auto",
@@ -120,6 +125,13 @@ const ON_U60D: &[&str] = &[
     "/api/lanid/alias",
     "/api/network/qos",
     "/api/wifi/status",
+    "/api/location/scan",
+    // device location (u60d locate.rs; lost-found.md §4): trigger, last, history, key
+    "/api/locate",
+    "/api/locate/",
+    // Lost & Found phase 2 (u60d lz.rs, lz_swap.rs): SMS passphrase settings, stranger's card
+    "/api/lostfound",
+    "/api/lostfound/",
     "/api/wifi/power-save",
     "/api/cell/signal-detect/",
     "/api/alerts/read",
@@ -168,7 +180,7 @@ const ON_U60D: &[&str] = &[
 const ESIM: &str = "/api/esim/";
 const ESIM_TIMEOUT: Duration = Duration::from_secs(60);
 /// 5c paths that wait on the modem or the network as long as eSIM does.
-const SLOW: &[&str] = &["/api/at/", "/api/sim/", "/api/stk/", "/api/ussd/"];
+const SLOW: &[&str] = &["/api/at/", "/api/sim/", "/api/stk/", "/api/ussd/", "/api/location/scan", "/api/locate/key"];
 
 fn on_u60d(path: &str) -> bool {
     let p = path.split('?').next().unwrap_or(path);

@@ -336,7 +336,8 @@ impl Ui {
     fn op_row_paint(&mut self) {
         let sub = self.sub_cur.is_some();
         let (it, state) = self.op_shown();
-        let show = it.is_some() && self.sub_cur != Some(Sub::Op) && (sub || self.cur_tab() != TAB_HOME);
+        // not over the radio-mode list: that sheet reaches up under the status bar
+        let show = it.is_some() && self.sub_cur != Some(Sub::Op) && (sub || self.cur_tab() != TAB_HOME) && !self.radio_visible();
         self.op_row_shift(if it.is_some() { OP_ROW_H } else { 0 });
         let o = &self.op;
         let Some(it) = it.filter(|_| show) else {

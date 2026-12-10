@@ -17,6 +17,7 @@
 <div class="nd-group mt-2"><div class="nd-row"><span class="nd-row__text"><span class="nd-row__label">{{ l.pick("Back to Automatic", "回到自动选网") }}</span><span class="nd-row__sub block">{{ l.pick("Let the modem pick the network again", "让模组重新自动选择网络") }}</span></span><button type="button" class="nd-btn nd-btn--secondary nd-btn--sm" data-attr:disabled="$_sdis" data-on:click="@post('{{ crate::netsel::NET_PATH }}/auto/ask')">{{ l.pick("Back to Auto", "回到自动") }}</button></div></div>
 {{ ops[4]|safe }}
 </section>
+{{ self.leaf("mn-rej")|safe }}
 <section aria-labelledby="mn-d-t"><h2 id="mn-d-t" class="nd-group-title">{{ l.pick("Device Control", "设备控制") }}</h2>
 <div class="nd-group"><div class="nd-row"><span class="nd-row__text"><span class="nd-row__label">{{ l.pick("Reboot Router", "重启路由器") }}</span><span class="nd-row__sub block">{{ l.pick("Use this if the modem stops responding.", "调制解调器没反应时用。") }}</span></span><button type="button" class="nd-btn nd-btn--secondary nd-btn--sm" data-on:click="@post('{{ crate::netsel::NET_PATH }}/reboot/ask')">{{ l.pick("Reboot", "重启") }}</button></div></div>
 {{ ops[5]|safe }}

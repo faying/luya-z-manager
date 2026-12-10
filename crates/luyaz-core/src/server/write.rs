@@ -601,11 +601,12 @@ async fn control_job(
         && !ends
     {
         let ok = response.status().is_success();
-        j.line(
-            &app,
-            if ok { "ok" } else { "failed" },
-            (!ok).then_some(response.status().as_u16()),
-        );
+        let result = match () {
+            _ if !ok => "failed",
+            _ if response.extensions().get::<ResultUnknown>().is_some() => "unknown",
+            _ => "ok",
+        };
+        j.line(&app, result, (!ok).then_some(response.status().as_u16()));
         if ok {
             j.owner(&app);
         }
@@ -617,6 +618,11 @@ async fn control_job(
     }
     Some(response)
 }
+
+/// On a `/control` reply: the device took the write but could not tell whether it happened
+/// (`sms.send_raw`'s `status: "unknown"`, 1207-S1); the ledger says 「结果未知」, not 「已改」.
+#[derive(Clone, Copy)]
+struct ResultUnknown;
 
 fn usb_human(body: &Value) -> bool {
     who_of(body).is_some_and(|who| who.approved_by.can_confirm())
@@ -1216,7 +1222,12 @@ async fn control_task(app: App, action: &str, body: Value) -> Response {
     };
     match crate::control::execute(action, body.get("params").unwrap_or(&json!({}))).await {
         crate::control::Outcome::Ok(value) => {
-            return control_ok(action, value);
+            let unknown = value["status"] == crate::sms::STATUS_UNKNOWN;
+            let mut r = control_ok(action, value);
+            if unknown {
+                r.extensions_mut().insert(ResultUnknown);
+            }
+            return r;
         }
         crate::control::Outcome::Invalid(error) => return invalid_parameter(action, &error),
         crate::control::Outcome::CapabilityDenied(error) => return (

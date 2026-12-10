@@ -94,10 +94,45 @@ fn strip(s: &Value, prefix: char) -> String {
         .unwrap_or(s)
 }
 
-/// Serving cell first, then the CA records.
+/// The 2G/3G generation when the radio is one of those ("3G", "2G"), else None. On 3G the
+/// firmware keeps the last LTE readings (12-09 u60: WCDMA with `lte_rsrp` -125, SNR 0), so
+/// LTE/NR figures are not current then.
+pub fn legacy_gen(sig: &Value) -> Option<&'static str> {
+    let t = sig["type"].as_str().unwrap_or("").to_ascii_uppercase();
+    const G3: &[&str] = &["WCDMA", "UMTS", "HSPA", "HSDPA", "HSUPA", "TD-SCDMA", "TDSCDMA", "CDMA", "EVDO", "EV-DO"];
+    const G2: &[&str] = &["GSM", "GPRS", "EDGE"];
+    if G3.iter().any(|k| t.contains(k)) {
+        Some("3G")
+    } else if G2.iter().any(|k| t.contains(k)) {
+        Some("2G")
+    } else {
+        None
+    }
+}
+
+/// The radio says plain LTE (4G without an NR leg). The firmware keeps the last NR readings after
+/// leaving 5G (measured: `nr_rsrp` -116 next to `lte_rsrp` -95 on LTE), so NR figures and `nrca`
+/// are not current then; the touch screen's `carriers` already skips them. No `type`: false.
+pub fn lte_only(sig: &Value) -> bool {
+    let t = sig["type"].as_str().unwrap_or("").to_ascii_uppercase();
+    let lte = t.contains("LTE") || t.contains("4G");
+    let nr = ["NSA", "ENDC", "EN-DC", "5G", "NR"].iter().any(|k| t.contains(k))
+        || t == "SA"
+        || t.starts_with("SA_")
+        || t.contains("_SA")
+        || t.contains(" SA");
+    lte && !nr
+}
+
+/// Serving cell first, then the CA records. None on 2G/3G ([`legacy_gen`]); no NR on plain LTE
+/// ([`lte_only`]).
 pub fn carriers(sig: &Value) -> Vec<Carrier> {
     let mut out = Vec::new();
-    if nonzero(&sig["nr_rsrp"]) {
+    if legacy_gen(sig).is_some() {
+        return out;
+    }
+    let nr_live = !lte_only(sig);
+    if nr_live && nonzero(&sig["nr_rsrp"]) {
         out.push(Carrier {
             nr: true,
             band: strip(&sig["nr_band"], 'N'),
@@ -122,9 +157,12 @@ pub fn carriers(sig: &Value) -> Vec<Carrier> {
             serving: true,
         });
     }
-    for c in parse_ca(&sig["nrca"], true)
-        .into_iter()
-        .chain(parse_ca(&sig["lteca"], false))
+    let nrca = if nr_live {
+        parse_ca(&sig["nrca"], true)
+    } else {
+        Vec::new()
+    };
+    for c in nrca.into_iter().chain(parse_ca(&sig["lteca"], false))
     {
         if let Some(s) = out
             .iter_mut()
@@ -419,6 +457,11 @@ pub fn signal_view(st: &St, now: Instant, l: Lang) -> SignalView {
         empty: v.is_none(),
         word: word.to_owned(),
     };
+    // on 2G/3G these are LTE/NR-only figures: say so instead of 「没有信号」
+    let legacy_word = legacy_gen(sig).map(|g| match l {
+        Lang::En => format!("Not reported on {g}"),
+        Lang::Zh => format!("{g} 下没有此项"),
+    });
     let rsrp = serving.and_then(|c| c.rsrp).map(|v| v as f64);
     let sinr = serving.and_then(|c| c.sinr);
     let rsrq = serving.and_then(|c| c.rsrq);
@@ -585,9 +628,9 @@ pub fn signal_view(st: &St, now: Instant, l: Lang) -> SignalView {
         meta,
         retry,
         stale: !valid && ever_valid,
-        rsrp: readout(rsrp, level(rsrp, -100.0, -110.0, l)),
-        sinr: readout(sinr, level(sinr, 13.0, 0.0, l)),
-        rsrq: readout(rsrq, level(rsrq, -10.0, -15.0, l)),
+        rsrp: readout(rsrp, &legacy_word.clone().unwrap_or_else(|| level(rsrp, -100.0, -110.0, l).into())),
+        sinr: readout(sinr, &legacy_word.clone().unwrap_or_else(|| level(sinr, 13.0, 0.0, l).into())),
+        rsrq: readout(rsrq, &legacy_word.clone().unwrap_or_else(|| level(rsrq, -10.0, -15.0, l).into())),
         bars: Readout {
             value: if loading {
                 None
@@ -622,6 +665,43 @@ pub fn roaming(st: &St) -> Option<bool> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn no_carriers_on_3g_from_stale_lte_readings() {
+        // 12-09 u60: on WCDMA the firmware still reports the last LTE cell
+        let wcdma = json!({"type":"WCDMA","bars":3,"lte_rsrp":-125,"lte_rsrq":-15,"lte_snr":"0.0","lte_pci":7,"band":"B66"});
+        assert_eq!(legacy_gen(&wcdma), Some("3G"));
+        assert!(carriers(&wcdma).is_empty());
+        assert_eq!(legacy_gen(&json!({"type":"GSM"})), Some("2G"));
+        let lte = json!({"type":"LTE","lte_rsrp":-103,"lte_snr":"19.0","band":"B66"});
+        assert_eq!(legacy_gen(&lte), None);
+        assert_eq!(carriers(&lte).len(), 1);
+        assert_eq!(legacy_gen(&json!({"lte_rsrp":-100})), None, "no type: as before");
+    }
+
+    #[test]
+    fn plain_lte_ignores_the_nr_readings_left_from_5g() {
+        // measured: after leaving 5G the firmware keeps nr_rsrp -116 next to lte_rsrp -95
+        let sig = json!({"type":"LTE","nr_rsrp":-116,"nr_band":"n78","nr_pci":805,"nr_channel":627264,
+            "lte_rsrp":-95,"lte_pci":254,"lte_channel":1750,"band":"B3",
+            "nrca":"805,1,78,627264,100,-116,-11,3.0,0,0,0;","lteca":"254,3,0,1750,20;"});
+        assert!(lte_only(&sig));
+        let cs = carriers(&sig);
+        assert_eq!(cs.len(), 1, "{cs:?}");
+        assert!(!cs[0].nr && cs[0].serving);
+        assert_eq!((cs[0].rsrp, cs[0].bw), (Some(-95), Some(20.0)));
+        // same table as luyaz-core `rat_of` (snapshot `dual_signals_per_role`)
+        for t in ["NSA", "ENDC", "SA", "NR5G_SA", "LTE+NR", "5G"] {
+            assert!(!lte_only(&json!({ "type": t })), "{t}");
+        }
+        for t in ["LTE", "LTE-A", "4G"] {
+            assert!(lte_only(&json!({ "type": t })), "{t}");
+        }
+        assert!(!lte_only(&json!({"nr_rsrp":-100})), "no type: as before");
+        // NSA still lists the NR leg
+        let nsa = json!({"type":"NSA","nr_rsrp":-100,"nr_band":"n78","nr_pci":1,"lte_rsrp":-90});
+        assert!(carriers(&nsa)[0].nr);
+    }
 
     #[test]
     fn selection_mode_in_words() {

@@ -12,29 +12,29 @@
 //!    starts in `mode=4`, reports it unsupported and Wi-Fi stays down. Checked on every model — no
 //!    caller needs three.
 //!
-//! Upstream remaps interface names (`wlanx`) instead; we refuse, because wlan0 = 2.4 GHz and
-//! wlan2 = 5 GHz are written into many places here. A write that leaves the running set as it was
+//! The section names `*_2g` / `*_5g` say which radio an AP is on, not its band: a radio mode
+//! ([`crate::modes`]) can put 5 or 6 GHz on the first radio and 6 or 2.4 GHz on the second. The
+//! rules above are about the two radios (wlan0 / wlan2), so they hold in every mode. Guests have
+//! only been run on the stock bands.
+//!
+//! Upstream remaps interface names (`wlanx`) instead; we refuse. A write that leaves the running set as it was
 //! is never refused (a device already in a bad layout can still be renamed, or repaired).
 
-use std::collections::BTreeMap;
+pub use crate::modes::Uci;
+use crate::modes::{slot_band, Band, SLOT0, SLOT1};
 
-pub type Uci = BTreeMap<String, String>;
-
-/// AP sections, with the band and the radio they sit on when `device` is not set.
-const APS: [(&str, Band, &str); 4] = [
-    ("main_2g", Band::G2, "wifi0"),
-    ("main_5g", Band::G5, "wifi1"),
-    ("guest_2g", Band::G2, "wifi0"),
-    ("guest_5g", Band::G5, "wifi1"),
+/// AP sections, with the radio they sit on when `device` is not set.
+const APS: [(&str, &str); 4] = [
+    ("main_2g", "wifi0"),
+    ("main_5g", "wifi1"),
+    ("guest_2g", "wifi0"),
+    ("guest_5g", "wifi1"),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Band {
-    G2,
-    G5,
-}
-
 pub const NO_2G: &str = "turning 2.4 GHz off while 5 GHz stays on stops all Wi-Fi on this device; turn both off, or only 5 GHz";
+/// [`NO_2G`] when the first radio is not on 2.4 GHz (or the second not on 5 GHz).
+pub const NO_FIRST: &str = "turning the first network off while the second stays on stops all Wi-Fi on this device; turn both off, or only the second";
+pub const GUEST_BAND: &str = "the guest network only runs on the stock 2.4 + 5 GHz layout; change the radio mode first";
 pub const GUEST_ALONE: &str = "a guest network needs the main network of its band on";
 pub const THREE_APS: &str = "this device cannot run exactly three Wi-Fi networks; turn the guest network on for both bands, or off";
 
@@ -49,7 +49,7 @@ pub fn running(m: &Uci) -> Vec<&'static str> {
         return Vec::new();
     }
     APS.iter()
-        .filter(|(sec, _, radio)| {
+        .filter(|(sec, radio)| {
             let device = match get(m, &format!("wireless.{sec}.device")) {
                 "" => *radio,
                 d => d,
@@ -58,7 +58,7 @@ pub fn running(m: &Uci) -> Vec<&'static str> {
                 && get(m, &format!("wireless.{sec}.disabled")) != "1"
                 && get(m, &format!("wireless.{device}.disabled")) != "1"
         })
-        .map(|(sec, ..)| *sec)
+        .map(|(sec, _)| *sec)
         .collect()
 }
 
@@ -69,9 +69,15 @@ pub fn refusal(before: &Uci, after: &Uci) -> Option<&'static str> {
         return None;
     }
     let on = on.as_slice();
-    let band = |b: Band| APS.iter().any(|(s, x, _)| *x == b && on.contains(s));
-    if band(Band::G5) && !band(Band::G2) {
-        return Some(NO_2G);
+    let radio = |r: &str| APS.iter().any(|(s, x)| *x == r && on.contains(s));
+    if radio("wifi1") && !radio("wifi0") {
+        let stock = slot_band(after, SLOT0) == Band::G2 && slot_band(after, SLOT1) == Band::G5;
+        return Some(if stock { NO_2G } else { NO_FIRST });
+    }
+    if (on.contains(&"guest_2g") && slot_band(after, SLOT0) != Band::G2)
+        || (on.contains(&"guest_5g") && slot_band(after, SLOT1) != Band::G5)
+    {
+        return Some(GUEST_BAND);
     }
     if (on.contains(&"guest_2g") && !on.contains(&"main_2g"))
         || (on.contains(&"guest_5g") && !on.contains(&"main_5g"))
@@ -185,6 +191,33 @@ mod tests {
         let mut after = uci(true, true, true, true);
         after.remove("wireless.guest_5g");
         assert_eq!(refusal(&off, &after), Some(THREE_APS));
+    }
+
+    fn on_band(mut m: Uci, radio: &str, hwmode: &str, six: bool) -> Uci {
+        m.insert(format!("wireless.{radio}.hwmode"), hwmode.into());
+        if six {
+            m.insert(format!("wireless.{radio}.band"), "3".into());
+        }
+        m
+    }
+
+    #[test]
+    fn rules_follow_the_radios_in_every_mode() {
+        // 5 + 6 GHz: the first radio still may not go off alone, and neither takes a guest
+        let m = |a: bool, b: bool, g2: bool, g5: bool| {
+            on_band(on_band(uci(a, b, g2, g5), "wifi0", "11bea", false), "wifi1", "11bea", true)
+        };
+        let both = m(true, true, false, false);
+        assert_eq!(refusal(&both, &m(false, true, false, false)), Some(NO_FIRST));
+        assert_eq!(refusal(&both, &m(true, false, false, false)), None);
+        assert_eq!(refusal(&both, &m(true, false, true, false)), Some(GUEST_BAND));
+        assert_eq!(refusal(&both, &m(true, true, true, true)), Some(GUEST_BAND));
+        // 2.4 + 6 GHz: a guest on the 2.4 GHz radio alone is three APs
+        let m = |g2: bool, g5: bool| {
+            on_band(on_band(uci(true, true, g2, g5), "wifi0", "11beg", false), "wifi1", "11bea", true)
+        };
+        assert_eq!(refusal(&m(false, false), &m(true, false)), Some(THREE_APS));
+        assert_eq!(refusal(&m(false, false), &m(true, true)), Some(GUEST_BAND));
     }
 
     #[test]

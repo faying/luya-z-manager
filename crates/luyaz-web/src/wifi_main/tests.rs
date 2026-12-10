@@ -306,11 +306,11 @@ fn the_form_renders_seeded_and_never_with_a_password() {
 
 #[test]
 fn bandwidths_stay_in_the_radios_family() {
-    assert_eq!(ht_choices(0, "EHT40"), ["auto", "EHT20", "EHT40"]);
-    assert_eq!(ht_choices(1, "EHT160"), ["auto", "EHT20", "EHT40", "EHT80", "EHT160"]);
-    assert_eq!(ht_choices(1, "HE80")[3], "HE80");
+    assert_eq!(ht_choices("2g", "2g_5g", "EHT40"), ["auto", "EHT20", "EHT40"]);
+    assert_eq!(ht_choices("5g", "2g_5g", "EHT160"), ["auto", "EHT20", "EHT40", "EHT80", "EHT160"]);
+    assert_eq!(ht_choices("5g", "2g_5g", "HE80")[3], "HE80");
     for old in ["auto", "", "VHT80", "HT20", "EHT", "odd"] {
-        assert_eq!(ht_choices(1, old), HTMODES, "{old:?}: the old list");
+        assert_eq!(ht_choices("5g", "2g_5g", old), HTMODES, "{old:?}: the old list");
     }
 }
 

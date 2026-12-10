@@ -257,15 +257,19 @@ fn judge(samples: &[Sample]) -> (Verdict, Option<i64>, Option<bool>) {
     )
 }
 
-/// The first global address on `iface` (IPv4 first), the source a recheck binds to.
-pub fn cellular_source(iface: &str) -> Option<IpAddr> {
+/// `ip -o addr show dev <iface>`, None when it fails.
+fn addr_show(iface: &str) -> Option<String> {
     let out = std::process::Command::new("ip")
         .args(["-o", "addr", "show", "dev", iface])
         .output()
         .ok()
         .filter(|o| o.status.success())?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let addrs: Vec<IpAddr> = text
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The first global address in `ip -o addr` text (IPv4 first).
+fn pick_cellular_source(ip_addr: &str) -> Option<IpAddr> {
+    let addrs: Vec<IpAddr> = ip_addr
         .lines()
         .filter_map(|l| {
             let mut it = l
@@ -283,18 +287,150 @@ pub fn cellular_source(iface: &str) -> Option<IpAddr> {
         .copied()
 }
 
+/// The source for a recheck: a global address as before, else the carrier-NAT IPv4 that
+/// [`bind_source`] takes (an IPv4-only APN, common when roaming, has only 10.x or 100.64/10;
+/// without this the recheck and roam guard's bound check got no answer there).
+fn pick_check_source(ip_addr: &str) -> Option<IpAddr> {
+    pick_cellular_source(ip_addr).or_else(|| pick_bind_source(ip_addr))
+}
+
+/// An address on `iface` to send from: IPv4 first, a carrier-NAT or private one included (the
+/// cellular interface of most operators has one, 10.x or 100.64/10), then a global IPv6. Not
+/// loopback, link-local or CHILL's fake-ip range.
+pub(crate) fn bind_source(iface: &str) -> Option<IpAddr> {
+    pick_bind_source(&addr_show(iface)?)
+}
+
+pub(crate) fn pick_bind_source(ip_addr: &str) -> Option<IpAddr> {
+    let addrs: Vec<IpAddr> = ip_addr
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace().skip_while(|w| *w != "inet" && *w != "inet6");
+            it.next()?;
+            it.next()?.split('/').next()?.parse().ok()
+        })
+        .collect();
+    let v4 = addrs.iter().find(|a| match a {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            !(v.is_loopback()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_broadcast()
+                || v.is_multicast()
+                || (o[0] == 198 && (o[1] & 0xfe) == 18))
+        }
+        IpAddr::V6(_) => false,
+    });
+    v4.or_else(|| addrs.iter().find(|a| a.is_ipv6() && global(**a))).copied()
+}
+
 /// One bound run over the cellular interface for a recheck after an approved change
-/// (`api/approve.rs`). None = no global source address to bind to. Blocking, ≤ [`BUDGET`].
+/// (`api/approve.rs`, `verified.rs`, roam guard). None = no address to bind to
+/// ([`pick_check_source`]). Blocking, ≤ [`BUDGET`].
 pub fn check(iface: &str) -> Option<(Vec<Sample>, Verdict)> {
     let path = Path {
         interface: iface.to_owned(),
-        source: cellular_source(iface)?,
+        source: pick_check_source(&addr_show(iface)?)?,
         source_kind: "recheck",
         dns: operator_dns(),
     };
     let samples = run(&path);
     let (v, _, _) = judge(&samples);
     Some((samples, v))
+}
+
+/// Why [`https_bound`] got no answer: the clock made the certificate look invalid (expired or
+/// not yet valid), or nothing usable came back over the cellular path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundFail {
+    Clock,
+    Down,
+}
+
+/// Largest reply [`https_bound`] keeps (a geolocation or geocoding answer is a few KB).
+const REPLY_MAX: usize = 256 * 1024;
+
+/// One whole HTTPS exchange to `host`:443 over the cellular interface `iface` and its source
+/// address, the name through the operator DNS on that path (never the system resolver, so a
+/// CHILL fake-ip answer cannot send it into mihomo's TUN). `request` is the complete HTTP
+/// request (the caller asks for HTTP/1.0 and `Connection: close`); the reply is read to the end
+/// or [`REPLY_MAX`]. Everything ends within `budget`. Device location's fallback when the
+/// request through CHILL failed (lost-found.md R1/D6).
+pub(crate) fn https_bound(
+    iface: &str,
+    host: &str,
+    request: &[u8],
+    budget: Duration,
+) -> Result<Vec<u8>, BoundFail> {
+    let began = Instant::now();
+    let path = Path {
+        interface: iface.to_owned(),
+        source: bind_source(iface).ok_or(BoundFail::Down)?,
+        source_kind: "locate",
+        dns: operator_dns(),
+    };
+    let to = match resolve(&path, host, budget.min(DNS_BUDGET)) {
+        Resolved::Addrs(a) => SocketAddr::new(
+            a.into_iter().find(|a| global(*a)).ok_or(BoundFail::Down)?,
+            443,
+        ),
+        _ => return Err(BoundFail::Down),
+    };
+    let left = || {
+        budget
+            .checked_sub(began.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or(BoundFail::Down)
+    };
+    let tcp = bound(&path.interface, path.source, to, left()?).map_err(|_| BoundFail::Down)?;
+    let name =
+        rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| BoundFail::Down)?;
+    let conn = rustls::ClientConnection::new(config(), name).map_err(|_| BoundFail::Down)?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let arm = |s: &TcpStream| -> Result<(), BoundFail> {
+        let l = left()?;
+        s.set_read_timeout(Some(l))
+            .and_then(|_| s.set_write_timeout(Some(l)))
+            .map_err(|_| BoundFail::Down)
+    };
+    arm(&tls.sock)?;
+    tls.write_all(request).map_err(|e| bound_fail(&e))?;
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 4096];
+    while reply.len() < REPLY_MAX {
+        arm(&tls.sock)?;
+        match tls.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => reply.extend_from_slice(&buf[..n]),
+            // a server closing without close_notify: what arrived is the reply
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !reply.is_empty() => break,
+            Err(e) => return Err(bound_fail(&e)),
+        }
+    }
+    Ok(reply)
+}
+
+/// A certificate refused for its dates is the device clock; anything else is the path.
+fn bound_fail(e: &std::io::Error) -> BoundFail {
+    match e
+        .get_ref()
+        .and_then(|i| i.downcast_ref::<rustls::Error>())
+    {
+        Some(r) if cert_dates(r) => BoundFail::Clock,
+        _ => BoundFail::Down,
+    }
+}
+
+/// rustls says the certificate is expired or not yet valid: on this device, the clock is wrong.
+pub(crate) fn cert_dates(e: &rustls::Error) -> bool {
+    match e {
+        rustls::Error::InvalidCertificate(c) => {
+            let s = format!("{c:?}");
+            s.contains("Expired") || s.contains("NotValidYet")
+        }
+        _ => false,
+    }
 }
 
 /// The two `generate_204` hosts the direct-exit probe already asks (`api/watch.rs`: gstatic and
@@ -305,10 +441,11 @@ const NET_TOTAL: Duration = Duration::from_secs(4);
 
 /// One internet probe for the eSIM switch (ext-1030 §3.1): both 204 hosts at once, each bound
 /// to `iface` and its source address (operator DNS on that path, never CHILL's TUN or
-/// mihomo), connect 2 s / total 4 s, no reused connection. Any 204 = `Ok`; no global source
-/// address = `NoSource` (unknown, not healthy). Read-only; only the switch job calls it.
+/// mihomo), connect 2 s / total 4 s, no reused connection. Any 204 = `Ok`; no address to bind
+/// to ([`pick_check_source`]: global, else carrier NAT) = `NoSource` (unknown, not healthy).
+/// Read-only; only the switch job calls it.
 pub fn net_probe(iface: &str) -> luyaz_esim::NetProbe {
-    let Some(source) = cellular_source(iface) else {
+    let Some(source) = addr_show(iface).and_then(|t| pick_check_source(&t)) else {
         return luyaz_esim::NetProbe::NoSource;
     };
     let path = Arc::new(Path {
@@ -424,6 +561,41 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recheck_keeps_the_global_address_and_falls_back_to_carrier_nat() {
+        let dual = "7: rmnet_data0    inet 10.25.3.4/27 scope global rmnet_data0\n\
+                    7: rmnet_data0    inet6 240e::5/64 scope global dynamic\n\
+                    7: rmnet_data0    inet6 fe80::1/64 scope link";
+        // a global IPv6 beside the 10.x: as before, the IPv6
+        assert_eq!(pick_check_source(dual), Some("240e::5".parse().unwrap()));
+        assert_eq!(pick_cellular_source(dual), Some("240e::5".parse().unwrap()));
+        // IPv4-only APN (roaming): no global address, the carrier-NAT one
+        let v4 = "7: rmnet_data0    inet 100.72.1.9/30 scope global rmnet_data0";
+        assert_eq!(pick_cellular_source(v4), None);
+        assert_eq!(pick_check_source(v4), Some("100.72.1.9".parse().unwrap()));
+        // a public IPv4 still wins
+        let public = "7: rmnet_data0    inet 10.1.1.1/8 scope global\n7: rmnet_data0    inet 8.8.4.4/24 scope global";
+        assert_eq!(pick_check_source(public), Some("8.8.4.4".parse().unwrap()));
+        assert_eq!(pick_check_source(""), None);
+        assert_eq!(
+            pick_check_source("5: chill0    inet 198.18.0.1/30 scope global chill0"),
+            None
+        );
+    }
+
+    #[test]
+    fn bind_source_takes_a_carrier_nat_address() {
+        // both devices on 12-05: 10.x on rmnet_data0, a global IPv6 beside it on one
+        let both = "17: rmnet_data0    inet 10.232.14.59/29 scope global rmnet_data0\\       valid_lft forever\n\
+                    17: rmnet_data0    inet6 240e:46e:3400:42be:b0dd:b79e:7c60:fda9/64 scope global \\       valid_lft forever\n\
+                    17: rmnet_data0    inet6 fe80::bc99:e3ff:fedc:fbcb/64 scope link \\       valid_lft forever";
+        assert_eq!(pick_bind_source(both), Some("10.232.14.59".parse().unwrap()));
+        let v6 = "17: rmnet_data0    inet6 fe80::1/64 scope link\n17: rmnet_data0    inet6 240e::5/64 scope global";
+        assert_eq!(pick_bind_source(v6), Some("240e::5".parse().unwrap()));
+        assert_eq!(pick_bind_source("5: chill0    inet 198.18.0.1/30 scope global chill0"), None);
+        assert_eq!(pick_bind_source(""), None);
+    }
 
     #[test]
     fn only_a_204_status_line_counts() {

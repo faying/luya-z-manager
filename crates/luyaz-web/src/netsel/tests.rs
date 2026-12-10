@@ -131,3 +131,34 @@ fn net_confirms_by_tier() {
         assert!(!cjk(&c.title) && !cjk(&c.what) && !cjk(&c.action), "{a:?}");
     }
 }
+
+#[test]
+fn rejects_show_the_sim_in_now_newest_first() {
+    let v = json!({"rows": [
+        {"plmn": "46000", "radio": "4G", "cause": 15, "text": "这一区没有可用小区", "text_en": "No suitable cells here", "count": 2, "last": 100, "this_boot": true, "mine": true},
+        {"plmn": "46001", "radio": "5G", "cause": 27, "text": "不给 5G SA", "text_en": "", "count": 1, "last": 200, "this_boot": false, "mine": true},
+        {"plmn": "44020", "radio": "4G", "cause": 11, "text": "x", "count": 9, "last": 300, "this_boot": true, "mine": false},
+        {"plmn": "46\"0<3", "radio": "4G", "cause": 13, "text": "y", "count": 1, "last": 50, "this_boot": true, "mine": true}
+    ]});
+    let rs = rejects_of(&v, Lang::En);
+    let plmns: Vec<_> = rs.iter().map(|r| r.plmn.as_str()).collect();
+    assert_eq!(plmns, ["46001", "46000", "4603"]);
+    // English falls back to the Chinese words when the core has none
+    assert_eq!(rs[0].text, "不给 5G SA");
+    assert_eq!(rs[1].text, "No suitable cells here");
+    let hub = hub_with(json!({}));
+    let j = Ok(Jobs { rejects: Some(rs), ..Jobs::default() });
+    let view = hub.read(|st| net_view(st, Some(&j), Lang::Zh));
+    let r = &view.rejects.as_ref().unwrap()[0];
+    let sub = view.rej_sub(r);
+    assert!(sub.starts_with("#27 不给 5G SA · 1 次"), "{sub}");
+    assert!(sub.ends_with("上次重启前"), "{sub}");
+    let html = NetLeaves { v: &view }.render().unwrap();
+    assert!(html.contains("被拒记录") && html.contains("46001"));
+    // no ledger (an older core): no section at all
+    let none = hub.read(|st| net_view(st, Some(&Ok(Jobs::default())), Lang::Zh));
+    assert!(!NetLeaves { v: &none }.render().unwrap().contains("被拒记录"));
+    let empty = Ok(Jobs { rejects: Some(vec![]), ..Jobs::default() });
+    let e = hub.read(|st| net_view(st, Some(&empty), Lang::Zh));
+    assert!(NetLeaves { v: &e }.render().unwrap().contains("最近没有网络拒绝这张卡"));
+}

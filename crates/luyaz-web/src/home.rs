@@ -396,7 +396,14 @@ impl Poll {
         let bw_sum = cs.iter().any(|c| c.bw.is_some()).then(|| {
             cs.iter().filter_map(|c| c.bw).sum::<f64>()
         });
-        let bw = ro(sig_loading, bw_sum.map(js_num), carrier_summary(l, nr, lte));
+        let summary = match view::legacy_gen(sig) {
+            Some(g) => match l {
+                Lang::En => format!("No carriers on {g}"),
+                Lang::Zh => format!("{g} 下没有载波"),
+            },
+            None => carrier_summary(l, nr, lte),
+        };
+        let bw = ro(sig_loading, bw_sum.map(js_num), summary);
         let rsrp = Readout {
             value: if sig_loading { None } else { sv.rsrp.value.clone() },
             empty: sv.rsrp.empty,
@@ -850,7 +857,13 @@ impl Poll {
             reg: op(serving),
             reg_sub,
             reg_logo,
-            sub_logo: if op_text.is_some() { sub_logo } else { String::new() },
+            // the mark is the registered PLMN's, the text the firmware's network name; while it
+            // moves between networks the two can disagree (12-09: Telcel mark over 「Movistar」),
+            // so the mark only goes with a name it matches
+            sub_logo: match op_text {
+                Some(t) if names_agree(t, &[s(serving, "name"), s(serving, "operator_en")]) => sub_logo,
+                _ => String::new(),
+            },
             roaming: ni.and_then(|n| n["roaming"].as_bool()),
             w_stale: seen && (!block_ok("wifi") || self.wifi.stale(now)),
             wifi_on,
@@ -923,6 +936,16 @@ impl Polled for Poll {
 }
 
 // ---- words ----
+
+/// The firmware's network name and the PLMN table's name are the same operator: equal or one
+/// inside the other, ignoring case and anything but letters and digits ("TELCEL" / "Telcel",
+/// "Movistar" / "Movistar MX"). With nothing to compare against they agree.
+fn names_agree(text: &str, names: &[Option<String>]) -> bool {
+    let norm = |x: &str| x.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let t = norm(text);
+    let known: Vec<String> = names.iter().flatten().map(|n| norm(n)).filter(|n| !n.is_empty()).collect();
+    t.is_empty() || known.is_empty() || known.iter().any(|n| n.contains(&t) || t.contains(n.as_str()))
+}
 
 fn carrier_summary(l: Lang, nr: usize, lte: usize) -> String {
     match (nr, lte) {
@@ -1144,6 +1167,16 @@ fn notice(net: &Value, l: Lang) -> Option<Notice> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn operator_mark_only_with_a_matching_name() {
+        let n = |x: &str| Some(x.to_string());
+        assert!(names_agree("TELCEL", &[n("Telcel"), None]));
+        assert!(names_agree("Movistar", &[n("Movistar MX"), None]));
+        assert!(!names_agree("Movistar", &[n("Telcel"), n("Telcel")]));
+        assert!(names_agree("Movistar", &[n("墨西哥电信"), n("Movistar")]), "English name counts");
+        assert!(names_agree("Movistar", &[None, None]), "nothing to compare: keep the mark");
+    }
 
     #[test]
     fn battery_estimate_words() {

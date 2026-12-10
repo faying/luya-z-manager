@@ -16,6 +16,7 @@
 #   - ui、recover、chill 在沙盒里直接报错退出（它们会换掉设备上正在用的哨兵、屏幕、开机收尾、代理）
 #   - 改写后只要还能找到写真实位置的语句，就中止，不连设备
 set -euo pipefail   # 出错即停
+export LUYAZ_LANG=zh   # 下面的场景按中文提示判断；装机包默认跟 locale 走，没设时是英文
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HOST="${HOST:-}"
 GATEWAY="${GATEWAY:-}"
@@ -75,11 +76,15 @@ s|^    \[ -x /etc/init.d/luyaz-web \] .*|    kill "\$(cat /tmp/kitsb-lweb.pid 2>
 s|pidof luyaz-web >/dev/null \|\| netstat -ltn 2>/dev/null \| grep -q ':9090 '|kill -0 "\$(cat /tmp/kitsb-lweb.pid 2>/dev/null)" 2>/dev/null|
 s|^    rc_add "/etc/init.d/luyaz-web start" "/etc/init.d/luyaz-web start"|    rc_add "sh $SB/lweb-start.sh" "$SB/lweb-start.sh"|
 s|^    /etc/init.d/luyaz-web start\$|    sh $SB/lweb-start.sh|
-s|^    svc_running luyaz-web \&\& pidof luyaz-web >/dev/null|    kill -0 "\$(cat /tmp/kitsb-lweb.pid 2>/dev/null)" 2>/dev/null|
+s|svc_running luyaz-web \&\& pidof luyaz-web >/dev/null|kill -0 "\$(cat /tmp/kitsb-lweb.pid 2>/dev/null)" 2>/dev/null|
+s|^ADMIN_BINS="/data/luyaz/luyaz-web"\$|ADMIN_BINS="$SB/luyaz/luyaz-web"|
+s|^UI_BINS=.*|UI_BINS="$SB/luyaz/ui/luyaz-ui"|
+s|^    /etc/init.d/luyaz-web stop >/dev/null 2>\&1\$|    kill "\$(cat /tmp/kitsb-lweb.pid 2>/dev/null)" 2>/dev/null|
+s|while pidof luyaz-web >/dev/null \&\& |while kill -0 "\$(cat /tmp/kitsb-lweb.pid 2>/dev/null)" 2>/dev/null \&\& |
 s|^    kit_record lweb\$|    true|
 SED
   sed -f "$WORK/admin.sed" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
-  for marker in "LW=$SB/luyaz" "S=$SB/scripts" "sh $SB/lweb-start.sh" "kitsb-lweb.pid"; do
+  for marker in "LW=$SB/luyaz" "S=$SB/scripts" "sh $SB/lweb-start.sh" "kitsb-lweb.pid" "ADMIN_BINS=\"$SB/luyaz/luyaz-web\""; do
     grep -qF "$marker" "$f" || abort "admin 的沙盒改写没生效：$marker（device/install.sh 改过了？）"
   done
 }
@@ -89,6 +94,7 @@ SED
 rewrite_paths() {
   local f="$KIT/device/install.sh"
   local rules=(
+    -e "s#^KR=\${KIT_ROOT:-}#KR=$SB/root#"
     -e "s#^RC=\${KIT_RC:-/etc/rc.local}#RC=$SB/etc/rc.local#"
     -e "s#^STATE=\${KIT_STATE:-/data/luyaz/kit}#STATE=$SB/state#"
     -e "s#^SHIPD=\${KIT_SHIP_DIR:-/data/luyaz/ship}#SHIPD=$SB/luyaz-ship#"
@@ -117,9 +123,9 @@ rewrite_paths() {
 # 不看：注释、p "…" 输出行，以及沙盒里禁用/不会调用的函数（从「名字() {」到下一个行首「}」整段跳过）。
 guard_device_script() {
   local f="$KIT/device/install.sh"
-  local skipped='^(do_admin|do_ui|do_recover|install_scripts|place_recover|recover_put|rc_owner|owners_stop|sentinel_start|kit_record|do_chill|do_status)\(\) \{'
+  local skipped='^(do_admin|do_ui|ui_wait|ui_problem|ui_back|do_recover|install_scripts|place_recover|recover_put|rc_owner|owners_stop|sentinel_start|kit_record|do_chill|do_status)\(\) \{'
   local real='(^|[^b])/etc/rc\.local|/data/ssh|/data/luyaz|/data/plugins|/etc/init\.d/|put_tree "\$P/esim.tgz" /data/esim|set_update_mode|uci -q (set|commit)| -p 2222|127\.0\.0\.1:9090'
-  local allowed='^[0-9]+:(SENT_LINE|LW)=|^[0-9]+:[[:space:]]*\[ -x "/etc/init.d/\$s" \]|svc_running|/etc/init.d/zte_topsw'
+  local allowed='\$KR/|^[0-9]+:(SENT_LINE|LW)=|^[0-9]+:[[:space:]]*\[ -x "/etc/init.d/\$s" \]|svc_running|/etc/init.d/zte_topsw'
   if grep -n '\${KIT_[A-Z0-9_]*:-/' "$f"; then
     abort "上面这些路径变量没换成沙盒路径（device/install.sh 加了新的 KIT_ 变量？），先更新本脚本"
   fi
@@ -163,7 +169,27 @@ prepare() {
   guard_device_script
   rewrite_host_script
   refresh_manifest
+  ssh_shim
   echo "✓ 沙盒改写和防呆检查通过：$KIT"
+}
+
+# 装机包直接连 root@$GATEWAY，读不到 ~/.ssh/config 里 HOST 别名的 ProxyCommand
+# （比如电脑开着代理的 TUN 模式，要 nc -b <网卡> 绕过）。HOST 有 ProxyCommand 时，
+# 给装机包的 ssh 套一层带上它；没有就什么都不做（直连时装机包照原样跑）。
+ssh_shim() {
+  local real proxy
+  [ -n "${HOST:-}" ] || return 0
+  proxy=$(ssh -G "$HOST" 2>/dev/null | awk '$1 == "proxycommand" { $1 = ""; sub(/^ /, ""); print; exit }')
+  [ -n "$proxy" ] || return 0
+  real=$(command -v ssh)
+  mkdir -p "$WORK/bin"
+  # 走代理/绕路时每次新连都慢，dropbear 连太快还会拒：复用一条连接（60 s 后自己关）
+  { echo '#!/bin/sh'
+    printf 'exec %s -o %s -o ControlMaster=auto -o ControlPath=%s -o ControlPersist=60 "$@"\n' \
+      "$real" "$(printf '%q' "ProxyCommand=$proxy")" "$WORK/kitmux-%C"; } > "$WORK/bin/ssh"
+  chmod 755 "$WORK/bin/ssh"
+  export PATH="$WORK/bin:$PATH"
+  echo "  装机包的 ssh 沿用 $HOST 的 ProxyCommand：$proxy"
 }
 
 # ── 设备上的场景 ─────────────────────────────────────────────────────────
@@ -226,6 +252,23 @@ scenario_ssh_rerun() {
   echo "$log" | grep -q '没有重启验证' || abort "没终端时应跳过重启并提示 ./install.sh reboot"
 }
 
+# 1208-K1：后台已装过，新版坏了（起不来）→ 换回原来的、再起一次、报错；沙盒后台照常能登录
+scenario_admin_rollback() {
+  say "重装后台、新版起不来：应换回原来的版本并照常可用"
+  local log good
+  good="$WORK/luyaz-web.good"
+  cp "$KIT/payload/luyaz-web" "$good"
+  printf '#!/bin/sh\nexit 1\n' > "$KIT/payload/luyaz-web"
+  refresh_manifest
+  log=$(kit admin </dev/null 2>&1) && { cp "$good" "$KIT/payload/luyaz-web"; refresh_manifest; abort "新版起不来却报成功"; }
+  cp "$good" "$KIT/payload/luyaz-web"; refresh_manifest
+  echo "$log" | grep -E '^\[(device|!)\]' | tail -4
+  echo "$log" | grep -q '已换回装之前的版本' || abort "新版起不来时没有换回"
+  on_device "kill -0 \$(cat /tmp/kitsb-lweb.pid) && [ ! -e $SB/luyaz/luyaz-web.prev-kit ] && /usr/bin/curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19090/login" \
+    | grep -qx 200 || abort "换回之后沙盒后台没在 19090 上应答，或 .prev-kit 没清掉"
+  echo "[rollback] 换回旧版、后台 19090 照常 ✓"
+}
+
 scenario_reboot_noop() {
   say "./install.sh reboot（reboot 已换成空操作，只走等待和状态）"
   kit reboot </dev/null
@@ -257,6 +300,7 @@ run() {
   scenario_admin_needs_password
   scenario_fresh_install
   scenario_ssh_rerun
+  scenario_admin_rollback
   scenario_reboot_noop
   scenario_bad_input
   say "status"; kit status </dev/null

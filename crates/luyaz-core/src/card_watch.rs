@@ -242,6 +242,8 @@ pub fn round(rows: &[Row], dual: bool, voice_slot: u8, uptime: u64) {
             eprintln!("[cards] {FILE}: {e}");
         }
     }
+    // Lost & Found: a card not in known-cards.json is a stranger (lz_swap.rs)
+    crate::lz_run::cards_round(rows, uptime);
     if dual {
         follow_voice(rows, voice_slot);
     }

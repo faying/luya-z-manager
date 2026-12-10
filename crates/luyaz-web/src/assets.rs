@@ -197,6 +197,7 @@ fn assets() -> &'static [Asset] {
                 true,
             ),
             mk("shell.js", "text/javascript; charset=utf-8", SHELL_JS.to_vec(), true),
+            mk("location.js", "text/javascript; charset=utf-8", include_bytes!("../static/location.js").to_vec(), true),
             mk("icons.svg", "image/svg+xml", sprite().into_bytes(), true),
             // a 26 KB favicon.ico would be wasteful; this is the signal glyph, ink on transparent
             mk("favicon.svg", "image/svg+xml", format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\"><style>path{{fill:#17171c}}@media(prefers-color-scheme:dark){{path{{fill:#f3f3ef}}}}</style>{}</svg>", crate::icons::path("CellSignalFull", false)).into_bytes(), true),

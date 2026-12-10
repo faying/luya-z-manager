@@ -1037,3 +1037,161 @@ fn tailnet_next_read_counts_from_the_return() {
     assert_eq!(f.calls().iter().filter(|c| *c == "wifi true true").count(), 1);
     assert!(f.d().mono - 90.0 - returned >= 60.0);
 }
+
+// ── 纯出国 (abroad_direct): a manual scenario ───────────────────────────────
+
+/// CHILL's status as the fake serves it (state, 🚀 node, the AI gate's mode) after the writes the
+/// manual scenario makes (the fake follows the main group only).
+fn chill_status(state: &str, member: &str, gate: &str) -> Value {
+    json!({"ok": true, "data": {"state": state, "region": {"active": member}, "ai_gate_mode": gate}})
+}
+
+/// A device abroad (JP SIM) that has settled in the abroad scenario, CHILL running on `JP`.
+fn abroad_device(name: &str) -> (Arc<Fake>, Engine) {
+    let f = Fake::new(name);
+    f.write_config(&config());
+    f.d().gets.insert(sc::CHILL_STATUS.into(), chill_status("running", "JP", "strict"));
+    f.d().gets.insert("/api/services/chill/job".into(), json!({"ok": true, "data": {"status": "done"}}));
+    f.d().mcc = Some("440".into());
+    let e = Engine::new(f.clone());
+    tick_after(&f, &e, 60);
+    tick_after(&f, &e, 60);
+    assert_eq!(e.run_state().current, "abroad");
+    (f, e)
+}
+
+fn pin(e: &Engine, id: &str) -> (u16, Value) {
+    e.http_pin(json!({ "id": id }).to_string().as_bytes())
+}
+
+fn keys(f: &Fake) -> Vec<String> {
+    read_json::<Vec<PendingRestore>>(&f.file(RESTORE_FILE)).into_iter().map(|p| p.key).collect()
+}
+
+#[test]
+fn the_template_has_the_manual_scenario_and_never_detects_it() {
+    let cfg = config();
+    let s = cfg.scenario(sc::ABROAD_DIRECT_ID).expect("in the template");
+    assert!(sc::is_manual(s) && sc::is_abroad(s));
+    assert!(sc::validate(&cfg).is_ok());
+    // detection never lands on it: abroad is the abroad one, home is home
+    assert_eq!(sc::detect(&cfg, &[], Some("440")).as_deref(), Some("abroad"));
+    assert_eq!(sc::detect(&cfg, &[], Some("460")).as_deref(), Some("away"));
+    // its actions are what the owner asked for, in the order the gate needs
+    let paths: Vec<&str> = s.actions.iter().map(|a| a.action.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["/api/wifi/radio", "/api/services/chill/regions", "/api/services/chill/ai-gate", "/api/services/chill/disable"]
+    );
+}
+
+#[test]
+fn pinning_the_manual_scenario_needs_a_foreign_sim() {
+    let f = Fake::new("manual-pin-home");
+    f.write_config(&config());
+    let e = Engine::new(f.clone());
+    // no SIM read, and a home SIM: refused, no pin written
+    assert_eq!(pin(&e, sc::ABROAD_DIRECT_ID).0, 409);
+    f.d().mcc = Some("460".into());
+    let (status, body) = pin(&e, sc::ABROAD_DIRECT_ID);
+    assert_eq!(status, 409, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("abroad"), "{body}");
+    assert_eq!(e.pin(), None);
+    // other scenarios pin as before
+    assert_eq!(pin(&e, "away").0, 200);
+    // abroad: allowed
+    f.d().mcc = Some("440".into());
+    assert_eq!(pin(&e, sc::ABROAD_DIRECT_ID).0, 200);
+    assert_eq!(e.pin().as_deref(), Some(sc::ABROAD_DIRECT_ID));
+}
+
+#[test]
+fn entering_the_manual_scenario_turns_chill_off_and_the_gate_to_floor() {
+    let (f, e) = abroad_device("manual-enter");
+    f.calls();
+    assert_eq!(pin(&e, sc::ABROAD_DIRECT_ID).0, 200);
+    tick_after(&f, &e, 5);
+    assert_eq!(e.run_state().current, sc::ABROAD_DIRECT_ID);
+    let calls = f.calls();
+    let at = |p: &str| calls.iter().position(|c| c.contains(p)).unwrap_or_else(|| panic!("{p} not in {calls:?}"));
+    assert!(at("/api/services/chill/ai-gate") < at("/api/services/chill/disable"), "gate first: {calls:?}");
+    assert!(calls.iter().any(|c| c.contains(r#""mode":"floor""#)), "{calls:?}");
+    // abroad → abroad_direct does not run the abroad-only restores, nor undo the pre-trip node
+    assert!(!calls.iter().any(|c| c.contains("(restore)")), "{calls:?}");
+    let k = keys(&f);
+    assert!(k.contains(&sc::CHILL_ON_KEY.to_string()), "back on when it ends: {k:?}");
+    assert!(k.iter().any(|k| k.contains("ai-gate")), "gate saved: {k:?}");
+    assert!(k.iter().any(|k| k.contains("regions")), "pre-trip node kept: {k:?}");
+}
+
+#[test]
+fn the_pre_trip_node_survives_abroad_manual_abroad_and_home() {
+    let (f, e) = abroad_device("manual-node");
+    // abroad set DIRECT and saved "JP" (the fake follows the main group)
+    let saved = |f: &Fake| -> Vec<Value> {
+        read_json::<Vec<PendingRestore>>(&f.file(RESTORE_FILE))
+            .into_iter()
+            .filter(|p| p.action.action.path.ends_with("/regions"))
+            .map(|p| Value::from(p.action.action.body.as_ref().unwrap()))
+            .collect()
+    };
+    assert_eq!(saved(&f), vec![json!({"group": sc::CHILL_MAIN_GROUP, "member": "JP"})]);
+    // into the manual scenario and back out while still abroad
+    assert_eq!(pin(&e, sc::ABROAD_DIRECT_ID).0, 200);
+    tick_after(&f, &e, 5);
+    assert_eq!(saved(&f), vec![json!({"group": sc::CHILL_MAIN_GROUP, "member": "JP"})], "kept, not re-read as DIRECT");
+    assert_eq!(pin(&e, "").0, 400, "no such scenario");
+    e.http_pin(br#"{"id":null}"#);
+    f.calls();
+    tick_after(&f, &e, 5);
+    assert_eq!(e.run_state().current, "abroad", "still abroad: the abroad scenario");
+    let calls = f.calls();
+    // CHILL is back on and the gate is strict again; the node is left for the way home
+    assert!(calls.iter().any(|c| c.contains("/api/services/chill/enable")), "{calls:?}");
+    assert!(calls.iter().any(|c| c.contains(r#""mode":"strict""#)), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.contains(r#""member":"JP""#)), "node not restored while abroad: {calls:?}");
+    assert_eq!(saved(&f), vec![json!({"group": sc::CHILL_MAIN_GROUP, "member": "JP"})]);
+    // home: the node is put back
+    f.d().mcc = Some("460".into());
+    f.calls();
+    tick_after(&f, &e, 300);
+    tick_after(&f, &e, 300);
+    let calls = f.calls();
+    assert!(calls.iter().any(|c| c.contains(r#""member":"JP""#) && c.contains("(restore)")), "{calls:?}");
+    assert!(saved(&f).is_empty());
+}
+
+#[test]
+fn coming_home_ends_the_manual_scenario_and_puts_everything_back() {
+    let (f, e) = abroad_device("manual-home");
+    assert_eq!(pin(&e, sc::ABROAD_DIRECT_ID).0, 200);
+    tick_after(&f, &e, 5);
+    assert_eq!(e.run_state().current, sc::ABROAD_DIRECT_ID);
+    // the SIM is not read: the pin stays
+    f.d().mcc = None;
+    tick_after(&f, &e, 5);
+    assert_eq!(e.pin().as_deref(), Some(sc::ABROAD_DIRECT_ID), "an unknown MCC is not a trip home");
+    assert_eq!(e.run_state().current, sc::ABROAD_DIRECT_ID);
+    // home MCC: pin dropped, restores run at once, the engine is out of it
+    f.d().mcc = Some("460".into());
+    f.calls();
+    tick_after(&f, &e, 5);
+    assert_eq!(e.pin(), None, "pin dropped");
+    assert_ne!(e.run_state().current, sc::ABROAD_DIRECT_ID);
+    let calls = f.calls();
+    let at = |p: &str| calls.iter().position(|c| c.contains(p)).unwrap_or_else(|| panic!("{p} not in {calls:?}"));
+    assert!(at("/api/services/chill/enable") < at("/api/services/chill/ai-gate"), "{calls:?}");
+    assert!(calls.iter().any(|c| c.contains(r#""mode":"strict""#) && c.contains("(restore)")), "{calls:?}");
+    assert!(calls.iter().any(|c| c.contains(r#""member":"JP""#) && c.contains("(restore)")), "{calls:?}");
+    assert!(keys(&f).is_empty(), "nothing left to undo: {:?}", keys(&f));
+    assert!(f.log().contains("pin on \"abroad_direct\" dropped"), "{}", f.log());
+}
+
+#[test]
+fn chill_that_was_already_off_is_not_switched_on_by_leaving() {
+    let (f, e) = abroad_device("manual-was-off");
+    f.d().gets.insert(sc::CHILL_STATUS.into(), chill_status("stopped", "DIRECT", "strict"));
+    assert_eq!(pin(&e, sc::ABROAD_DIRECT_ID).0, 200);
+    tick_after(&f, &e, 5);
+    assert!(!keys(&f).contains(&sc::CHILL_ON_KEY.to_string()), "{:?}", keys(&f));
+}

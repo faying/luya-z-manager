@@ -84,7 +84,7 @@ async fn read_versions(app: &Shared, who: &Caller) {
 fn comp_name(c: &str, l: Lang) -> &'static str {
     match c {
         "core" => l.pick("Core", "核心"),
-        "lweb" => l.pick("Admin web", "管理网页"),
+        "lweb" => l.pick("Web admin", "管理网页"),
         "sentinel" => l.pick("Sentinel", "哨兵"),
         "touch" => l.pick("Touch screen", "触屏界面"),
         "scripts" => l.pick("Device scripts", "设备脚本"),
@@ -93,7 +93,7 @@ fn comp_name(c: &str, l: Lang) -> &'static str {
 }
 
 /// "3 h ago" from Unix seconds (u60d and this server share the device clock).
-fn ago(t: i64, l: Lang) -> String {
+pub(crate) fn ago(t: i64, l: Lang) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);

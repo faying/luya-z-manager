@@ -163,3 +163,14 @@ Detectors in the core's long-term thread (`crates/luyaz-core/src/longterm/regres
 - **Drills:** while the decision loop's test switch `/tmp/luyaz-test-rx-quiet` is on, the core records a drill; an incident starting within the hour after it (same boot), or early in the next boot, names it 「可能相关：演练」. A reboot after a drill is usually the stock cut-off protection (1155), not a regression.
 - **Evidence:** `long/incident-<id>.json` is written when an incident opens and again when it ends (end, recovery time, its alerts); `/v2/incidents/<id>` reads it back for 30 days, after the 8-day list let it go (`archived`).
 - The core's `/v2/incidents` and the touch screen's `regress` block are read-only; nothing here changes the device.
+
+## 13. Global safe mode (1209X-J1)
+
+`/data/luyaz/SAFE` present = the inits of luyaz-core, luyaz-web, luyaz-phone, luyaz-audio and chill start nothing
+(`start_service` returns at the top). Written by `luyaz-recover.sh` after 3 unasked boots that each lived under
+10 minutes, or when the auto-rollback has used up `WATCH_MAX` versions; or by the owner (`tools/luyaz safe on`).
+An auto-rollback that could not finish (`phase=failed`) does not write it by itself: that boot counts like any
+other, so a loop that goes on reaches SAFE through the count.
+Not touched: stock services, dropbear, Tailscale, the sentinel, `rc.local`. Removed only by the owner
+(`tools/luyaz safe off`). While it exists the core is down, so no alert SMS: `doctor` (a subcommand of the
+core binary, reads files) shows a `safe` row first. Details: touch-ui/docs/SHIP.md「全局安全模式」.

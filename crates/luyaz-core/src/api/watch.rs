@@ -696,6 +696,7 @@ pub async fn apn_watch(c: Compat) {
         let busy = c.net.apn_switching.load(Ordering::SeqCst)
             || c.net.apn_trial.load(Ordering::SeqCst)
             || c.net.roam_round.load(Ordering::SeqCst)
+            || c.net.reg_round.load(Ordering::SeqCst)
             || lock(&c.net.ops).kind != ni::OpKind::Idle
             || c.esim.busy();
         // look() reads the APN state only for a confirmed change: find out on a copy first

@@ -22,6 +22,14 @@
 //! (`net.serving_mcc`) of the last arrival, its time and the bytes used since (all cards). A new
 //! country seen [`LAND_AFTER`] rounds in a row starts a new record with the old one's country as
 //! `from`; the very first record has no `from` (installing at home is not a landing).
+//! The country check does not need traffic counters or a trusted clock (a round without them
+//! still counts; only its bytes do not); a round with no country, or with no new collection since
+//! the last one (the same old data read again, D24), breaks the run. A landing asks the passport
+//! (`longterm::passport`) whether it is a first visit and keeps the answer as `first`.
+//!
+//! Counters that did not read (`traffic_ok` false: the firmware call failed and the snapshot has
+//! zeros) are no reading at all: the baseline stays, so the next good reading is not counted from
+//! zero (D28: 100 MB, a failed read, 110 MB → 10 MB).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -50,6 +58,10 @@ pub struct Landing {
     pub at: i64,
     pub rx: u64,
     pub tx: u64,
+    /// The landing's country was never visited before (the passport's answer, 12-05; absent in
+    /// files written before it = false).
+    #[serde(default)]
+    pub first: bool,
     /// A different country seen this many rounds in a row (not saved).
     #[serde(skip)]
     pub seen: Option<(i64, u32)>,
@@ -86,6 +98,8 @@ pub fn land(l: &mut Landing, mcc: Option<i64>, t: i64, rx: u64, tx: u64) -> bool
         l.tx += tx;
     }
     let Some(m) = mcc else {
+        // no country this round (not registered, an unknown code, no new data): the run is broken
+        l.seen = None;
         return false;
     };
     if l.mcc == 0 {
@@ -116,6 +130,54 @@ pub fn land(l: &mut Landing, mcc: Option<i64>, t: i64, rx: u64, tx: u64) -> bool
         ..Landing::default()
     };
     true
+}
+
+fn country(mcc: i64) -> Option<&'static str> {
+    u16::try_from(mcc).ok().and_then(luyaz_api::netinfo::mcc_iso)
+}
+
+/// One round of the landing check: the country (only from a new collection, `fresh`), this
+/// round's bytes, and on a new record the passport's answer (`arrive(iso, landing)`: `landing`
+/// false for the very first record) kept as `first`. Returns true on a new record.
+pub fn round(
+    l: &mut Landing,
+    fields: &serde_json::Map<String, Value>,
+    fresh: bool,
+    t: i64,
+    rx: u64,
+    tx: u64,
+    arrive: &mut dyn FnMut(&str, bool) -> bool,
+) -> bool {
+    let mcc = if fresh { serving_mcc(fields) } else { None };
+    if !land(l, mcc, t, rx, tx) {
+        return false;
+    }
+    if let Some(iso) = country(l.mcc) {
+        l.first = arrive(iso, l.from.is_some()) && l.from.is_some();
+    }
+    true
+}
+
+/// The landing side of one `run()` round: the reading (none without counters or a trusted
+/// clock), its bytes since `base`, and [`round`] with `fresh` = a new collection since the last
+/// one. The country check goes on either way (D21). Returns (new record, the reading).
+pub fn tick(
+    l: &mut Landing,
+    o: &Offered,
+    last_seq: &mut u64,
+    t: i64,
+    clock: bool,
+    base: Option<&Base>,
+    arrive: &mut dyn FnMut(&str, bool) -> bool,
+) -> (bool, Option<Reading>) {
+    let r = o.reading(t, clock);
+    let (rx, tx) = match (&r, base) {
+        (Some(r), Some(b)) => delta(b, r),
+        _ => (0, 0),
+    };
+    let fresh = o.seq != *last_seq;
+    *last_seq = o.seq;
+    (round(l, &o.fields, fresh, t, rx, tx, arrive), r)
 }
 
 /// One reading taken from the snapshot's fields.
@@ -275,22 +337,61 @@ pub fn pruned(text: &str, t: i64) -> String {
 
 // ---- IO ----
 
-static LATEST: Mutex<Option<serde_json::Map<String, Value>>> = Mutex::new(None);
 static START: Once = Once::new();
 
 /// The latest collection round's `key` block (`signal`, `sim`, ...); `None` before the first round.
 /// Free: no device read, just the copy kept here.
 pub fn latest(key: &str) -> Option<Value> {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(key).cloned()
+    LATEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.fields.get(key).cloned()
 }
 
-/// Called from each collection round with the snapshot's fields; starts the thread once.
-pub fn offer(fields: &serde_json::Map<String, Value>) {
+/// One collection round as the thread sees it.
+#[derive(Clone, Debug, Default)]
+pub struct Offered {
+    /// Counts the rounds: the same number twice is the same old data (D24).
+    pub seq: u64,
+    pub fields: serde_json::Map<String, Value>,
+    /// The traffic counters read this round (false: the snapshot's zeros are not a reading).
+    pub traffic_ok: bool,
+}
+
+impl Offered {
+    /// This round's reading: none when the counters did not read (D28) or the clock is not
+    /// trusted (days are device dates).
+    pub fn reading(&self, t: i64, clock_ok: bool) -> Option<Reading> {
+        if clock_ok && self.traffic_ok {
+            reading(&self.fields, t)
+        } else {
+            None
+        }
+    }
+}
+
+static LATEST: Mutex<Option<Offered>> = Mutex::new(None);
+
+/// Called from each collection round with the snapshot's fields and whether the traffic counters
+/// read; starts the thread once.
+pub fn offer(fields: &serde_json::Map<String, Value>, traffic_ok: bool) {
     let keep: serde_json::Map<String, Value> = ["traffic", "sim", "net", "signal"]
         .iter()
         .filter_map(|k| fields.get(*k).map(|v| ((*k).to_owned(), v.clone())))
         .collect();
-    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(keep);
+    if let Some(imei) = fields
+        .get("system")
+        .and_then(|s| s["imei"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        crate::longterm::passport::set_imei(imei);
+    }
+    {
+        let mut g = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = g.as_ref().map_or(0, |o| o.seq) + 1;
+        *g = Some(Offered {
+            seq,
+            fields: keep,
+            traffic_ok,
+        });
+    }
     if cfg!(not(test)) {
         START.call_once(|| {
             let _ = std::thread::Builder::new()
@@ -354,33 +455,43 @@ fn run(dir: &Path) {
     let mut saved = 0i64;
     let mut landing = load_landing(dir);
     let mut landing_saved = 0i64;
+    let mut last_seq = 0u64;
+    // the country of the record in force counts as visited (an install before the passport,
+    // or a power cut before the first record's arrival was written); never a stamp
+    if let Some(iso) = country(landing.mcc) {
+        let t = crate::qmi_nas::now() as i64;
+        crate::longterm::passport::arrive(iso, t, crate::dsds_log::clock_ok(t), false);
+    }
     // closed days not in days.jsonl yet (a write that failed); a few at most, kept in memory
     let mut unclosed: Vec<Today> = Vec::new();
     loop {
         std::thread::sleep(EVERY);
-        let fields = LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let offered = LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let fields = offered.as_ref().map(|o| &o.fields);
         let t = crate::qmi_nas::now() as i64;
         // R18-P2-01: the stock-anomaly checks ride this tick instead of a poller of their own
-        crate::stock_anomaly::tick(fields.as_ref(), t);
-        let Some(r) = fields.as_ref().and_then(|f| reading(f, t)) else {
+        crate::stock_anomaly::tick(fields, t);
+        let Some(o) = offered.as_ref() else {
             continue;
         };
-        if !crate::dsds_log::clock_ok(t) {
-            continue;
-        }
-        let day = crate::dsds_log::date(t);
-        let (rx, tx) = today.base.as_ref().map_or((0, 0), |b| delta(b, &r));
-        let landed = land(
+        let clock = crate::dsds_log::clock_ok(t);
+        let (landed, r) = tick(
             &mut landing,
-            fields.as_ref().and_then(serving_mcc),
+            o,
+            &mut last_seq,
             t,
-            rx,
-            tx,
+            clock,
+            today.base.as_ref(),
+            &mut |iso, landing| crate::longterm::passport::arrive(iso, t, clock, landing),
         );
         if (landed || t - landing_saved >= SAVE_EVERY) && save_landing(dir, &landing).is_ok() {
             landing_saved = t;
         }
         *LANDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(landing.clone());
+        let Some(r) = r else {
+            continue;
+        };
+        let day = crate::dsds_log::date(t);
         let closed = step(&mut today, &r, &day);
         if let Some(d) = closed.clone() {
             unclosed.push(d);
@@ -421,7 +532,7 @@ fn save_landing(dir: &Path, l: &Landing) -> std::io::Result<()> {
     std::fs::rename(tmp, dir.join("landing.json"))
 }
 
-/// `GET /v2/usage/landing`: `{mcc, from, at, rx, tx}` (from memory, or `landing.json` before
+/// `GET /v2/usage/landing`: `{mcc, from, at, rx, tx, first}` (from memory, or `landing.json` before
 /// the first round), `null` before any record.
 pub fn landing(dir: &Path) -> Value {
     let l = LANDING
@@ -432,7 +543,7 @@ pub fn landing(dir: &Path) -> Value {
     if l.mcc == 0 {
         return Value::Null;
     }
-    json!({"mcc": l.mcc, "from": l.from, "at": l.at, "rx": l.rx, "tx": l.tx})
+    json!({"mcc": l.mcc, "from": l.from, "at": l.at, "rx": l.rx, "tx": l.tx, "first": l.first})
 }
 
 // ---- the read side (`GET /v2/usage/days`) ----
@@ -636,6 +747,169 @@ mod tests {
         save_landing(&dir, &l).unwrap();
         assert_eq!(load_landing(&dir).from, Some(460));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The landing contract (eng review D21, D24), one row per behaviour: the country in a round
+    /// (`None` = unknown / not registered), whether it is a new collection, and what is expected.
+    #[test]
+    fn landing_replay_table() {
+        let f = |mcc: Option<i64>| {
+            json!({"signal": {"serving_mcc": mcc}})
+                .as_object()
+                .cloned()
+                .unwrap()
+        };
+        // (name, rounds of (mcc, fresh), a landing happened?, record's mcc)
+        type Row<'a> = (&'a str, &'a [(Option<i64>, bool)], bool, i64);
+        let rows: &[Row] = &[
+            ("home first record is no landing", &[(Some(460), true)], false, 460),
+            ("310/311 one country", &[(Some(460), true), (Some(310), true), (Some(310), true), (Some(310), true), (Some(311), true), (Some(311), true), (Some(311), true)], true, 310),
+            ("3 rounds in a row", &[(Some(460), true), (Some(440), true), (Some(440), true), (Some(440), true)], true, 440),
+            ("2 rounds is not enough", &[(Some(460), true), (Some(440), true), (Some(440), true)], false, 460),
+            ("JP,?,JP,?,JP is not a landing", &[(Some(460), true), (Some(440), true), (None, true), (Some(440), true), (None, true), (Some(440), true)], false, 460),
+            ("one sample, 3 rounds without new data", &[(Some(460), true), (Some(440), true), (Some(440), false), (Some(440), false), (Some(440), false)], false, 460),
+            ("back home resets", &[(Some(460), true), (Some(440), true), (Some(460), true), (Some(440), true), (Some(440), true)], false, 460),
+        ];
+        for (name, rounds, want_landed, want_mcc) in rows {
+            let mut l = Landing::default();
+            let mut asked = Vec::new();
+            for (i, (mcc, fresh)) in rounds.iter().enumerate() {
+                round(&mut l, &f(*mcc), *fresh, i as i64 * 60, 0, 0, &mut |iso, landing| {
+                    asked.push((iso.to_owned(), landing));
+                    landing
+                });
+            }
+            assert_eq!(l.from.is_some(), *want_landed, "{name}");
+            assert_eq!(l.mcc, *want_mcc, "{name}");
+            // the first record asks the passport as no landing; a landing as one
+            assert_eq!(asked.first().map(|a| a.1), Some(false), "{name}");
+            assert_eq!(asked.len(), 1 + usize::from(*want_landed), "{name}");
+        }
+    }
+
+    #[test]
+    fn landing_first_comes_from_the_passport_and_is_kept() {
+        let f = |mcc: i64| json!({"signal": {"serving_mcc": mcc}}).as_object().cloned().unwrap();
+        let mut l = Landing::default();
+        // the first record is never `first`, whatever is answered
+        assert!(round(&mut l, &f(460), true, 0, 0, 0, &mut |_, _| true));
+        assert!(!l.first);
+        for t in 1..=3 {
+            round(&mut l, &f(440), true, t * 60, 0, 0, &mut |_, landing| landing);
+        }
+        assert!(l.first && l.from == Some(460));
+        // kept in landing.json and served; files from before have no `first` = false
+        let back: Landing = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert!(back.first);
+        let old: Landing = serde_json::from_str(r#"{"mcc":440,"from":460,"at":1,"rx":0,"tx":0}"#).unwrap();
+        assert!(!old.first);
+        // second time: the passport says no
+        for t in 4..=6 {
+            round(&mut l, &f(460), true, t * 60, 0, 0, &mut |_, _| false);
+        }
+        assert!(!l.first && l.mcc == 460);
+    }
+
+    /// D21's two rows that live in `run()`: rounds without counters, and with an untrusted clock,
+    /// still move the country check on; their bytes do not count.
+    #[test]
+    fn landing_goes_on_without_counters_or_a_trusted_clock() {
+        let offered = |seq: u64, mcc: i64, ok: bool| Offered {
+            seq,
+            fields: json!({"signal": {"serving_mcc": mcc},
+                "traffic": {"rx_bytes": 0, "tx_bytes": 0, "session_time": 0},
+                "sim": {"iccid": "8986001234567890123"}})
+            .as_object()
+            .cloned()
+            .unwrap(),
+            traffic_ok: ok,
+        };
+        let base = Base {
+            rx: 100,
+            tx: 100,
+            session: 9,
+        };
+        for (name, ok, clock) in [("no counters", false, true), ("untrusted clock", true, false)] {
+            let mut l = Landing::default();
+            let mut seq = 0;
+            let mut asked = Vec::new();
+            let mut a = |iso: &str, landing: bool| {
+                asked.push((iso.to_owned(), landing));
+                landing
+            };
+            let (_, r) = tick(&mut l, &offered(1, 460, ok), &mut seq, 0, clock, Some(&base), &mut a);
+            assert!(r.is_none(), "{name}: no reading");
+            for i in 2..=4u64 {
+                tick(&mut l, &offered(i, 440, ok), &mut seq, i as i64 * 60, clock, Some(&base), &mut a);
+            }
+            assert_eq!((l.mcc, l.from, l.first), (440, Some(460), true), "{name}");
+            assert_eq!((l.rx, l.tx), (0, 0), "{name}: zeros are not bytes");
+        }
+        // the same collection read again does not count (D24), a new one does
+        let mut l = Landing::default();
+        let mut seq = 0;
+        let mut a = |_: &str, landing: bool| landing;
+        tick(&mut l, &offered(1, 460, true), &mut seq, 0, true, None, &mut a);
+        for t in 1..=5 {
+            tick(&mut l, &offered(2, 440, true), &mut seq, t * 60, true, None, &mut a);
+        }
+        assert_eq!(l.mcc, 460);
+    }
+
+    #[test]
+    fn the_rounds_imei_reaches_the_passport() {
+        let f = json!({"system": {"imei": "861234567890123"}, "signal": {}});
+        offer(f.as_object().unwrap(), true);
+        assert_eq!(
+            crate::longterm::passport::device_mark(),
+            crate::longterm::passport::mark("861234567890123")
+        );
+        assert!(latest("signal").is_some());
+    }
+
+    #[test]
+    fn landing_bytes_only_count_with_a_reading() {
+        // a round without counters or with an untrusted clock still moves the country check on
+        // (run() passes 0 bytes then); bytes after the landing count
+        let f = |mcc: i64| json!({"signal": {"serving_mcc": mcc}}).as_object().cloned().unwrap();
+        let mut l = Landing::default();
+        round(&mut l, &f(460), true, 0, 5, 5, &mut |_, _| false);
+        round(&mut l, &f(440), true, 60, 0, 0, &mut |_, _| false);
+        round(&mut l, &f(440), true, 120, 0, 0, &mut |_, _| false);
+        assert!(round(&mut l, &f(440), true, 180, 9, 9, &mut |_, _| true));
+        assert_eq!((l.rx, l.tx, l.at), (0, 0, 180));
+        round(&mut l, &f(440), true, 240, 3, 2, &mut |_, _| true);
+        assert_eq!((l.rx, l.tx), (3, 2));
+        // a restart: `seen` is not kept
+        l.seen = Some((410, 2));
+        let back: Landing = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(back.seen, None);
+    }
+
+    #[test]
+    fn failed_counters_keep_the_baseline() {
+        // D28: 100 MB, a failed read (zeros, traffic_ok false → no reading), 110 MB → 10 MB
+        let mb = 1_000_000u64;
+        let mut d = Today::default();
+        step(&mut d, &r(0, 100 * mb, 0, 600, Some("a")), "2026-12-05");
+        // the failed round: no reading, step() is not called
+        let failed = Offered {
+            seq: 2,
+            fields: json!({"traffic": {"rx_bytes": 0, "tx_bytes": 0}}).as_object().cloned().unwrap(),
+            traffic_ok: false,
+        };
+        assert!(failed.reading(60, true).is_none());
+        let good = Offered { traffic_ok: true, ..failed.clone() };
+        assert!(good.reading(60, true).is_some());
+        assert!(good.reading(60, false).is_none());
+        step(&mut d, &r(120, 110 * mb, 0, 720, Some("a")), "2026-12-05");
+        assert_eq!(d.cards["a"].rx, 10 * mb);
+        // what used to happen with the zeros taken as a reading
+        let mut old = Today::default();
+        step(&mut old, &r(0, 100 * mb, 0, 600, Some("a")), "2026-12-05");
+        step(&mut old, &r(60, 0, 0, 0, Some("a")), "2026-12-05");
+        step(&mut old, &r(120, 110 * mb, 0, 720, Some("a")), "2026-12-05");
+        assert_eq!(old.cards["a"].rx, 110 * mb);
     }
 
     #[test]

@@ -111,8 +111,15 @@ impl Files {
         }
     }
 
+    /// Sets `auto`; the file's other fields (the registration recovery's `reg`) are kept.
     pub fn set_enabled(&self, on: bool) -> std::io::Result<()> {
-        super::ops::atomic_write(&self.config, json!({"auto": on}).to_string().as_bytes())
+        let mut v = std::fs::read(&self.config)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        v["auto"] = json!(on);
+        super::ops::atomic_write(&self.config, v.to_string().as_bytes())
     }
 
     fn read_state(&self) -> Saved {
@@ -1129,7 +1136,9 @@ impl Host for Real {
             registered: facts.as_ref().and_then(|f| f.registered),
             sim_stable: matches!(phase, Phase::Online | Phase::Reloaded | Phase::Stalled)
                 && !id.iccid.is_empty(),
-            change_pending: ap::pending(&watch::read_store(&self.c), &id),
+            // a registration-recovery try (`super::reg_recovery`) moves the network by itself
+            change_pending: ap::pending(&watch::read_store(&self.c), &id)
+                || self.c.net.reg_round.load(Ordering::SeqCst),
             esim_busy: self.c.esim.busy() || crate::ops::engine::esim_switching(),
             searching,
             apn_busy: self.c.net.apn_switching.load(Ordering::SeqCst)

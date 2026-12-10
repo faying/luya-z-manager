@@ -144,6 +144,48 @@ fn tools() -> Value {
             "inputSchema": none,
             "annotations": {"readOnlyHint": true, "openWorldHint": false},
         },
+        {
+            "name": "get_location",
+            "description": format!("Where the device is: its last location (no new lookup). `location`: address (Google's text, district only when `address_level` is area), lat/lng (the map point: GCJ-02 in mainland China, what `map_url` uses), gps_lat/gps_lng (WGS-84), accuracy_m, method (wifi or cell), asked_by (web, mcp, …), age_s (seconds since it was taken; null = unknown, treat as old), time (RFC 3339 with the device's offset; null when the device clock was not trusted), map_url (Google Maps). `last_job`: the newest lookup (running, or how it ended with `reason`); `last_job_failed: true` = that lookup failed, so the location shown is older than it. `mcp_lookups_left` this hour. To look again use locate_now. {UNTRUSTED_NOTE}"),
+            "inputSchema": none,
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
+        },
+        {
+            "name": "get_location_history",
+            "description": format!("The device's past locations, newest first (the device keeps 200; at most 50 here), each shaped as get_location's `location`, and `total`. {UNTRUSTED_NOTE}"),
+            "inputSchema": {"type": "object", "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Default 10"}},
+                "additionalProperties": false},
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
+        },
+        {
+            "name": "get_lost_found",
+            "description": format!("Read-only. The device's find-my-device state: whether the SMS commands (LZ WHERE / LZ OFF from a listed number with a PIN) are set up and locked, how many numbers are listed (never the numbers or the PIN), whether the device has learned the owner's cards, whether a card that is not the owner's was inserted (`stranger_card_warning`, `warning_age_s`), `lost_pending` (that warning was left standing over 10 minutes), `lost_mode` (the device is in lost mode: `lost_mode_age_s`, `lost_mode_started_by` web/mcp/sms/sim_swap), and `accepting_new_cards_for_s` (seconds left of an accept-next-cards window; null = none). Card identities are never returned. {UNTRUSTED_NOTE}"),
+            "inputSchema": none,
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
+        },
+        {
+            "name": "accept_my_cards",
+            "description": "Tell the device which cards are the owner's. Needs an act token; it does not need the act source list, so it works over the tailnet. `mode` current = the cards in the slots now are the owner's (clears a stranger-card warning); next_30_min = every card inserted in the next 30 minutes is the owner's (a local card bought on a trip); stop_next_30_min = end that window. It only changes the device's list of the owner's cards and a warning; it cannot be undone from here except by the owner on the admin web. Only when the owner asks, or confirms a warning was them.",
+            "inputSchema": {"type": "object", "properties": {
+                "mode": {"type": "string", "enum": ["current", "next_30_min", "stop_next_30_min"]}},
+                "required": ["mode"], "additionalProperties": false},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+        },
+        {
+            "name": "set_lost_mode",
+            "description": "Turn the device's lost mode on or off. Needs an act token; it does not need the act source list, so it works over the tailnet. On: the touch screen shows a lost notice (with the owner's own words) and cannot be used, the device locates itself every 15 minutes (hourly on roaming) and texts the listed numbers when it has moved; get_lost_found and get_location show the result. Off: all of that stops. It changes only that mode, nothing else on the device; it can be undone by the same call, the admin web, or LZ OFF by SMS. Only when the owner asks, or the device is clearly lost.",
+            "inputSchema": {"type": "object", "properties": {
+                "state": {"type": "string", "enum": ["on", "off"]}},
+                "required": ["state"], "additionalProperties": false},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+        },
+        {
+            "name": "locate_now",
+            "description": "Ask the device to locate itself now (it scans Wi-Fi and the serving cell and asks Google; nothing on the device changes). Needs an act token; it does not need the act source list, so it works over the tailnet. Answers at once: `started` or `joined` (a lookup is running: call get_location in about 30 seconds), `reused` (the last location is under a minute old), `rate_limited` (5 lookups an hour from MCP; `retry_in_s`), `no_key` (the owner has not set a Google API key). It spends the owner's Google quota: only when the owner asks where the device is now, or the last location is too old for what they asked.",
+            "inputSchema": none,
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
+        },
     ]);
     let more = json!([
         {
@@ -495,6 +537,15 @@ pub fn call_for(name: &str, args: &Value) -> Result<Call, String> {
             }
             Call::get(format!("/agent-api/act/status?op_id={id}"))
         }
+        "locate_now" => Call::post("/agent-api/locate", json!({})),
+        "set_lost_mode" => Call::post(
+            "/agent-api/lostfound/lost",
+            json!({"state": word(args, "state", &["on", "off"])?}),
+        ),
+        "accept_my_cards" => Call::post(
+            "/agent-api/lostfound/accept",
+            json!({"mode": word(args, "mode", &["current", "next_30_min", "stop_next_30_min"])?}),
+        ),
         "get_action_url" => Call::get(format!("/agent-api/action-url?for={}", word(args, "for", &["apn", "chill", "band", "cell"])?)),
         other => Call::get(route(other, args)?),
     })
@@ -508,6 +559,15 @@ fn route(name: &str, args: &Value) -> Result<String, String> {
         "get_network_health" => Ok("/agent-api/network-health".into()),
         "get_power_profile" => Ok("/agent-api/power".into()),
         "get_sim_identity" => Ok("/agent-api/sim".into()),
+        "get_location" => Ok("/agent-api/location".into()),
+        "get_lost_found" => Ok("/agent-api/lostfound".into()),
+        "get_location_history" => match &args["limit"] {
+            Value::Null => Ok("/agent-api/location/history".into()),
+            v => match v.as_u64().filter(|n| (1..=50).contains(n)) {
+                Some(n) => Ok(format!("/agent-api/location/history?limit={n}")),
+                None => Err("`limit` must be 1-50".into()),
+            },
+        },
         "get_incidents" => match &args["id"] {
             Value::Null => Ok("/agent-api/incidents".into()),
             Value::String(id)

@@ -273,6 +273,8 @@ let lastMain = "🇯🇵 日本";
 let switchedOn = true;
 /** chill.env CHILL_BYPASS_IP */
 let bypassIps: string[] = ["192.168.0.105"];
+/** chill.env CHILL_BYPASS_MAC */
+let bypassMacs: string[] = [];
 
 type StateFile = Omit<ChillStatus, "version" | "groups" | "region" | "ai_exit" | "mode" | "exit">;
 
@@ -724,26 +726,32 @@ function validIpv4(s: string): boolean {
 }
 
 function bypassGet(): Reply {
-  const data: ChillBypass = { ips: [...bypassIps], stale: [...(stateFile.bypass_stale ?? [])] };
+  const data: ChillBypass & { macs: string[] } = { ips: [...bypassIps], macs: [...bypassMacs], stale: [...(stateFile.bypass_stale ?? [])] };
   return ok(data);
 }
 
 function bypassSet(ctx: Ctx): Reply {
   if (ctx.body === undefined) return fail("invalid JSON", 400);
+  // luyaz-api chill.rs bypass_wanted: a list the body leaves out stays as it is
   const arr = bodyField(ctx.body, "ips");
-  if (!Array.isArray(arr)) return fail("missing 'ips' array", 400);
-  let ips = arr
-    .filter((v): v is string => typeof v === "string")
-    .map((s) => s.trim())
-    .filter((s) => s !== "");
+  const marr = bodyField(ctx.body, "macs");
+  if (!Array.isArray(arr) && !Array.isArray(marr)) return fail("missing 'ips' or 'macs' array", 400);
+  const clean = (a: unknown[]) => a.filter((v): v is string => typeof v === "string").map((s) => s.trim()).filter((s) => s !== "");
+  let ips = Array.isArray(arr) ? clean(arr) : [...bypassIps];
+  let macs = Array.isArray(marr) ? clean(marr).map((m) => m.toLowerCase()) : [...bypassMacs];
   if (ips.length > 32) return fail("too many IPs", 400);
+  if (macs.length > 32) return fail("too many MACs", 400);
   const bad = ips.find((ip) => !validIpv4(ip));
   if (bad) return fail(`invalid IP: ${bad}`, 400);
+  const badMac = macs.find((m) => !/^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/.test(m));
+  if (badMac) return fail(`invalid MAC: ${badMac}`, 400);
   ips = Array.from(new Set(ips)).sort();
+  macs = Array.from(new Set(macs)).sort();
   bypassIps = ips;
+  bypassMacs = macs;
   // A stale entry that was removed is no longer stale.
   stateFile.bypass_stale = (stateFile.bypass_stale ?? []).filter((ip) => ips.includes(ip));
-  return ok({ ips: [...ips] });
+  return ok({ ips: [...ips], macs: [...macs] });
 }
 
 // ── dashboard ───────────────────────────────────────────────────────────────

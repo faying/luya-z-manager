@@ -595,3 +595,18 @@ fn wifi_dfs_block_parses_the_state() {
     let d = decode_snapshot(br#"{"battery":{}}"#).unwrap();
     assert_eq!(d.ap5_dfs, -1);
 }
+
+/// The core `wifi` block: each radio's band, the radio mode, the uci channel and htmode.
+/// An older core has none of it (the fields stay empty and the page reads 2.4G / 5G).
+#[test]
+fn wifi_block_reads_radio_bands_and_mode() {
+    let d = decode_snapshot(
+        br#"{"wifi":{"radio_mode":"2g_6g","on":true,"band_2g":{"band":"2g","channel":"6","htmode":"HE40","ap_on":true},"band_5g":{"band":"6g","channel":"37","htmode":"EHT320","ap_on":true}}}"#,
+    )
+    .unwrap();
+    assert_eq!((d.wifi_mode.as_str(), d.wifi_band1.as_str(), d.wifi_band2.as_str()), ("2g_6g", "2g", "6g"));
+    assert_eq!((d.wifi_chan2.as_str(), d.wifi_ht2.as_str(), d.wifi_chan1.as_str()), ("37", "EHT320", "6"));
+    let d = decode_snapshot(br#"{"battery":{}}"#).unwrap();
+    assert!(d.wifi_mode.is_empty() && d.wifi_band1.is_empty() && d.wifi_band2.is_empty());
+    assert!(super::V2_NAMES.contains(&"wifi"));
+}

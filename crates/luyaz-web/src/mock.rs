@@ -12,7 +12,8 @@
 //! SMS: the recording's `sms` / `sms_list` blocks (real messages) are never served: the mock keeps
 //! a made-up inbox, publishes `sms` / `sms_list` from it, and answers `sms.list_after`,
 //! `sms.mark_read`, `sms.delete` (NV rows only, like the firmware: SIM rows stay), `sms.db_delete`
-//! and `sms.send_raw` (recorded, nothing sent; a sent row appears). `POST /mock/sms?count=N`
+//! and `sms.send_raw` (recorded, nothing sent; a sent row appears; `noreadback`: no row and
+//! `status: "unknown"`, u60d's 「may have gone out」). `POST /mock/sms?count=N`
 //! replaces the inbox with N made-up rows (`count=0`: the default six); `GET /mock/stats` has
 //! `sms_ops` (actions in order), `sms_sends` (the send params) and `sms_ids`.
 //!
@@ -626,7 +627,10 @@ async fn sms_write(m: &Arc<Mock>, action: &str, p: &Value, noreadback: bool) -> 
                 drop(rows);
                 m.publish_sms();
             }
-            ok(json!({"sender": "host", "status": 3}))
+            // `noreadback`: u60d could not tell whether it went out (ubus timed out, no final
+            // status in 10 s)
+            let status = if noreadback { json!("unknown") } else { json!(3) };
+            ok(json!({"sender": "host", "status": status}))
         }
         _ => (
             StatusCode::BAD_REQUEST,
@@ -731,17 +735,122 @@ async fn usage_days() -> axum::Json<Value> {
     ]}}))
 }
 
+/// Which passport the mock core answers (`/mock/passport?state=`): see [`passport_reply`].
+static PASSPORT_STATE: Mutex<String> = Mutex::new(String::new());
+
+/// The AI gate as `services.chill.ai_gate` shows it (core engines/chill_ai_gate.rs): "" off,
+/// `blocked` (strict, straight out of the cellular link, exit elsewhere), `manual` (open by the
+/// owner's allow). `POST /mock/ai-gate?state=` picks it; the allow route moves between the two.
+static AI_GATE: Mutex<String> = Mutex::new(String::new());
+
+#[derive(serde::Deserialize)]
+struct SetAiGate {
+    state: String,
+}
+
+async fn set_ai_gate(Query(q): Query<SetAiGate>) -> StatusCode {
+    *AI_GATE.lock().unwrap_or_else(|e| e.into_inner()) = q.state;
+    StatusCode::NO_CONTENT
+}
+
+fn ai_gate_view() -> Value {
+    let base = json!({"mode": "strict", "region": "TW", "way": "cellular", "seen": "HK", "checked_at": 1_760_000_000_u64});
+    match AI_GATE.lock().unwrap_or_else(|e| e.into_inner()).as_str() {
+        "blocked" => {
+            let mut v = base;
+            v["open"] = json!(false);
+            v["why"] = json!("elsewhere");
+            v["manual"] = json!(false);
+            v
+        }
+        "manual" => {
+            let mut v = base;
+            v["open"] = json!(true);
+            v["manual"] = json!(true);
+            v["manual_left"] = json!(43_200);
+            v
+        }
+        _ => Value::Null,
+    }
+}
+
+/// `POST|DELETE /v2/api/services/chill/ai-gate/allow` (core chill_jobs.rs `ai_gate_allow`).
+async fn ai_gate_allow(method: axum::http::Method) -> Response {
+    let mut g = AI_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    if method == axum::http::Method::DELETE {
+        let had = *g == "manual";
+        if had {
+            *g = "blocked".into();
+        }
+        return axum::Json(json!({"ok": true, "data": {"manual": false, "had": had}})).into_response();
+    }
+    if *g != "blocked" {
+        return (StatusCode::CONFLICT, axum::Json(json!({"ok": false, "error": "AI is not blocked"}))).into_response();
+    }
+    *g = "manual".into();
+    axum::Json(json!({"ok": true, "data": {"manual": true, "manual_left": 43_200}})).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct SetPassport {
+    state: String,
+}
+
+async fn set_passport(Query(q): Query<SetPassport>) -> StatusCode {
+    *PASSPORT_STATE.lock().unwrap_or_else(|e| e.into_inner()) = q.state;
+    StatusCode::NO_CONTENT
+}
+
+/// `/v2/passport` (core longterm/passport.rs). States: "" the full one; `empty`, `unknown`
+/// (first dates unknown), `rebuilt`, `full`, `one` (one country), `old` (404), `fail` (500),
+/// `slow` (the full one after 1.5 s).
+async fn passport_reply() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let state = PASSPORT_STATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let day = |n: i64| now - n * 86_400;
+    let op = |net: &str, name: &str, bands: &[&str], first: Option<i64>, last: i64, secs: i64, drops: u32| {
+        json!({"net": net, "name": name, "bands": bands, "first_t": first, "last_t": last, "secs": secs, "drops": drops})
+    };
+    let jp = json!({"country": "JP", "first_t": day(30), "last_t": day(1), "ops": [
+        op("440-10", "docomo", &["B1", "B3", "n78"], Some(day(30)), day(1), 41 * 3600, 2),
+        op("440-20", "SoftBank", &["B8", "n77"], Some(day(20)), day(10), 3 * 3600, 0)]});
+    let us = json!({"country": "US", "first_t": day(90), "last_t": day(60), "ops": [
+        op("310-260", "T-Mobile", &["B2", "B66", "n41"], Some(day(90)), day(60), 1800, 1)]});
+    let cn = json!({"country": "CN", "first_t": null, "last_t": now, "ops": [
+        op("460-01", "中国联通", &["B3", "n78"], None, now, 900 * 3600, 5),
+        op("460-11", "中国电信", &["B1", "n78"], None, day(2), 12 * 3600, 0),
+        op("460-00", "", &[], None, day(5), 0, 0)]});
+    let mut v = json!({"since": day(66), "history": true, "rebuilt": false, "full": false, "stored": true,
+        "stamp": {"country": "JP", "t": day(30)}, "countries": [cn, jp, us]});
+    match state.as_str() {
+        "empty" => v = json!({"since": null, "history": false, "rebuilt": false, "full": false, "stored": true, "stamp": null, "countries": []}),
+        "unknown" => {
+            v["stamp"] = Value::Null;
+            v["countries"] = json!([{"country": "ZZ", "first_t": null, "last_t": null, "ops": []}]);
+        }
+        "rebuilt" => v["rebuilt"] = json!(true),
+        "full" => v["full"] = json!(true),
+        "one" => v["countries"] = json!([jp]),
+        "old" => return (StatusCode::NOT_FOUND, axum::Json(json!({"ok": false, "error": "not_in_compat_yet"}))).into_response(),
+        "fail" => return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"ok": false, "error": "存储读取失败", "error_en": "Storage read failed"}))).into_response(),
+        "slow" => tokio::time::sleep(Duration::from_millis(1500)).await,
+        _ => {}
+    }
+    axum::Json(json!({"ok": true, "data": v})).into_response()
+}
+
 /// `/v2/usage/landing` (core usage_log.rs): landed in Japan from China 2 hours ago.
 async fn usage_landing() -> axum::Json<Value> {
     static AT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     let t = *AT.get_or_init(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64));
-    axum::Json(json!({"ok": true, "data": {"mcc": 440, "from": 460, "at": t - 7_200, "rx": 812_000_000, "tx": 64_000_000}}))
+    axum::Json(json!({"ok": true, "data": {"mcc": 440, "from": 460, "at": t - 7_200, "rx": 812_000_000, "tx": 64_000_000, "first": true}}))
 }
 
 async fn screen_status(State(m): State<Arc<Mock>>) -> axum::Json<Value> {
     let mut data = json!({
         "alerts": {"unread": m.unread.load(Ordering::SeqCst)},
-        "services": {"chill": {"state": "running", "reason": null, "on": true}},
+        "services": {"chill": {"state": "running", "reason": null, "on": true, "ai_gate": ai_gate_view()}},
     });
     home::public_extra(&mut data);
     poller::status_extra(&mut data);
@@ -1144,6 +1253,10 @@ pub fn router(raw: &str, speed: f64) -> Router {
         .route("/v2/api/public/status", get(screen_status))
         .route("/v2/usage/days", get(usage_days))
         .route("/v2/usage/landing", get(usage_landing))
+        .route("/v2/passport", get(passport_reply))
+        .route("/mock/passport", post(set_passport))
+        .route("/mock/ai-gate", post(set_ai_gate))
+        .route("/v2/api/services/chill/ai-gate/allow", post(ai_gate_allow).delete(ai_gate_allow))
         // the agent-shaped reads u60d serves since 8d-1b are not mocked here: answer like a u60d
         // without the route, so luyaz-web asks the fake agent, which keeps the e2e data (agent.rs)
         .fallback(|| async {

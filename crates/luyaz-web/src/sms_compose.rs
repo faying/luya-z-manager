@@ -9,6 +9,7 @@
 //!       ─▶ POST send?h=<hash of what the confirm named> (same signals) ─▶ same hash or not sent
 //!       ─▶ u60d sms.send_raw {number, message_hex, sms_time} (fresh op_id, never retried)
 //!       ─▶ 「设备已接受：发给 X 的短信」, the form cleared; never "成功"
+//!       ─▶ u60d `status: "unknown"` or no reply: 「结果未知：…可能已经发出…」, the form cleared too
 //! ```
 //! - **u60d sends every SMS as UCS-2** (`send_raw` passes the hex as is and fixes `encode_type:
 //!   UNICODE`), so a part holds 70 UTF-16 units, 67 when split, ASCII too. The old page counted
@@ -17,6 +18,8 @@
 //! - No readback: the outbox is not something the page can read back. send_raw itself waits for
 //!   the firmware's command status (sent / failed, up to 10 s), so the request gets 40 s, not the
 //!   shared client's 10 (a slow success would read as 「连接中断」 and invite a paid resend).
+//!   Only a definite refusal (the firmware said no, or the call never reached it) says 「没有生效」;
+//!   a timeout or no final status may still have sent it, and says so (1207-S1).
 //! - The number and text travel in the POST body (Datastar signals), never in a URL, and are not
 //!   logged.
 
@@ -393,32 +396,22 @@ pub async fn send(
                 );
             }
         };
-        let w = write::Write {
-            action: "sms.send_raw",
-            params: json!({
+        let body = json!({
+            "action": "sms.send_raw",
+            "params": {
                 "number": d.number,
                 "message_hex": ucs2_hex(&d.text),
                 "sms_time": sms_time(SystemTime::now(), zone_hours().await),
-            }),
-            readback: None,
-            applied: String::new(),
-            timeout: write::READBACK,
-            typed: None,
-            request_timeout: Some(SEND_TIMEOUT),
-        };
-        let o = match write::send(&app.http, &app.control_url, &w, l).await {
-            Ok(write::Sent::Ok) => write::Outcome::AcceptedSaid(match l {
-                Lang::En => format!("Accepted by the device: SMS to {}", d.number),
-                Lang::Zh => format!("设备已接受：发给 {} 的短信", d.number),
-            }),
-            Ok(s) => s.not_read(),
-            Err(o) => o,
-        };
-        let sent = matches!(o, write::Outcome::AcceptedSaid(_));
+            },
+            "source": "web",
+            "op_id": write::next_op_id(),
+        });
+        let sent =
+            write::send_body_reply(&app.http, &app.control_url, &body, Some(SEND_TIMEOUT), l).await;
+        let o = outcome(sent, &d.number, l);
+        let clear = clears_form(&o);
         let mut html = area(l, "/sms/compose/send", &write::Phase::Done(o));
-        if sent {
-            // the form empties, so the same text can't go out twice by accident (the old page
-            // left for the inbox)
+        if clear {
             html.push_str(&format!(
                 "\n<span id=\"smsc-reset\" hidden data-init=\"$to = ''; $body = ''; $_x = '{}'\"></span>",
                 write::next_op_id()
@@ -426,6 +419,48 @@ pub async fn send(
         }
         html
     })
+}
+
+/// What the send's reply means for the person who pressed Send. Only a definite refusal says
+/// 「没有生效」; u60d's `status: "unknown"` (ubus timed out, or no final status in 10 s) and no
+/// reply at all both mean the SMS may already be out, so the words send them to the Sent list
+/// instead of inviting a second paid send (1207-S1).
+fn outcome(
+    sent: Result<(write::Sent, serde_json::Value), write::Outcome>,
+    number: &str,
+    l: Lang,
+) -> write::Outcome {
+    let maybe = || {
+        write::Outcome::Ended(
+            match l {
+                Lang::En => format!(
+                    "Result unknown: the SMS to {number} may already have gone out. Check Sent on the SMS page before sending it again."
+                ),
+                Lang::Zh => format!(
+                    "结果未知：发给 {number} 的短信可能已经发出。先到短信页看「已发送」，再决定要不要重发。"
+                ),
+            },
+            "warn",
+        )
+    };
+    match sent {
+        Ok((write::Sent::Ok, v)) if v["result"]["status"] == "unknown" => maybe(),
+        Ok((write::Sent::Ok, _)) => write::Outcome::AcceptedSaid(match l {
+            Lang::En => format!("Accepted by the device: SMS to {number}"),
+            Lang::Zh => format!("设备已接受：发给 {number} 的短信"),
+        }),
+        Ok((write::Sent::NoReply, _)) => maybe(),
+        Err(o) => o,
+    }
+}
+
+/// Sent or maybe sent: the form empties, so the same text can't go out twice by accident (the old
+/// page left for the inbox). A definite refusal keeps it for another try.
+fn clears_form(o: &write::Outcome) -> bool {
+    !matches!(
+        o,
+        write::Outcome::Failed(_) | write::Outcome::Busy | write::Outcome::NotYet(_)
+    )
 }
 
 #[cfg(test)]
@@ -459,6 +494,41 @@ mod tests {
         );
         assert!(check("10086", &"字".repeat(1024), l).is_ok());
         assert!(check("++10086", "x", l).is_err());
+    }
+
+    #[test]
+    fn an_unknown_result_is_maybe_sent_never_not_applied() {
+        let l = Lang::Zh;
+        let n = "+886912000451";
+        let unknown = json!({"ok": true, "result": {"sender": "host", "status": "unknown"}});
+        for o in [
+            outcome(Ok((write::Sent::Ok, unknown)), n, l),
+            outcome(Ok((write::Sent::NoReply, serde_json::Value::Null)), n, l),
+        ] {
+            let t = o.text(l);
+            assert!(t.contains("可能已经发出") && !t.contains("没有生效"), "{t}");
+            assert_eq!(o.tone(), "warn");
+            assert!(
+                clears_form(&o),
+                "the form empties: no second paid send by accident"
+            );
+        }
+        let sent = json!({"ok": true, "result": {"sender": "host", "status": 3}});
+        let o = outcome(Ok((write::Sent::Ok, sent)), n, l);
+        assert_eq!(
+            o,
+            write::Outcome::AcceptedSaid(format!("设备已接受：发给 {n} 的短信"))
+        );
+        assert!(clears_form(&o));
+        let refused = write::Outcome::Failed("zwrt_wms SMS command failed".into());
+        let o = outcome(Err(refused.clone()), n, l);
+        assert_eq!(o, refused);
+        assert!(o.text(l).starts_with("没有生效："));
+        assert!(
+            !clears_form(&o),
+            "a definite refusal keeps the text for another try"
+        );
+        assert!(!clears_form(&write::Outcome::Busy));
     }
 
     #[test]

@@ -106,6 +106,7 @@ pub(super) fn context(
             cell,
             radio,
             net_tune: Some(want.exists()),
+            radio_rev: signal.as_ref().filter(|v| !v.stale).map(|v| v.revision),
         }
     }
 }

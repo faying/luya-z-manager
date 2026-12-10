@@ -231,6 +231,9 @@ fn failures_say_why_and_what_to_do() {
         "{}",
         o.text(Lang::En)
     );
+    // 1117-E4: switched elsewhere since the list was read
+    let o = job_failed("the card's enabled profile changed since this screen was read", "state_changed", Lang::Zh);
+    assert!(o.text(Lang::Zh).contains("这次没有切换"), "{}", o.text(Lang::Zh));
     let o = job_failed("operation in progress", "", Lang::Zh);
     assert!(o.text(Lang::Zh).contains("另一个 eSIM 操作还在进行"));
     let o = refusal(

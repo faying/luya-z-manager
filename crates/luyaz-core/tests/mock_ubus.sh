@@ -169,7 +169,8 @@ print(json.dumps({"messages": rows}))' "$args" "$n"
         printf '%s\n' '{"result":0}'
         ;;
     zwrt_wms:zte_libwms_send_sms)
-        printf '%s\n' '{"result":"success"}'
+        # B31 的形状：result 3（不带 result 也算收下，sms.rs send_accepted）
+        printf '%s\n' '{"result":3}'
         ;;
     zwrt_wms:zwrt_wms_get_cmd_status)
         printf '%s\n' '{"sms_cmd_status_result":3}'

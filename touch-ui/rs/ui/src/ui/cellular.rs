@@ -104,12 +104,17 @@ unsafe extern "C" fn md_sw_cb(e: *mut sys::lv_event_t) {
 
 /// A card row with a label, a state word and a switch.
 pub fn toggle_row(c: Obj, y: i32, name: &str, first: bool, state: &mut Obj, cb: Option<lv::EventCb>, user: usize) -> Obj {
+    toggle_row_k(c, y, name, first, state, cb, user).0
+}
+
+/// [`toggle_row`], and the name label too (for a name that changes).
+pub fn toggle_row_k(c: Obj, y: i32, name: &str, first: bool, state: &mut Obj, cb: Option<lv::EventCb>, user: usize) -> (Obj, Obj) {
     if !first {
         kit::sep(c, y);
     }
-    kit::label(c, uf().cj14, t().t1, PAD, y + 11, name);
+    let k = kit::label(c, uf().cj14, t().t1, PAD, y + 11, name);
     *state = kit::label_r(c, uf().cj12, t().t3, CARD_W - PAD - 52, y + 13, "");
-    kit::toggle(c, CARD_W - PAD, y + 7, cb, user)
+    (kit::toggle(c, CARD_W - PAD, y + 7, cb, user), k)
 }
 
 impl Ui {
@@ -450,9 +455,21 @@ impl Ui {
         self.set(w.enc, if open { tr("开放") } else { d.ap_auth.as_str() });
         self.set(w.state, if d.ap_on != 0 { tr("已开启") } else { tr("已关闭") });
         kit::text_color(w.state, if d.ap_on != 0 { th.ok_t } else { th.t3 });
-        // 5 GHz and the channel guard: stopped / moved off radar for now / on DFS (radar can stop it)
+        // the radios' bands name the switches and the channel row (a radio mode can put 6 or 2.4 GHz
+        // on either radio); a single-band mode leaves the second switch unused
+        let rad = super::wifi::Radios::of(d);
+        self.wifi.single = rad.single;
+        w.sw_name[1].set_text(rad.band1.switch_name());
+        w.sw_name[2].set_text(rad.band2.switch_name());
+        w.ch_key.set_text(rad.channel_band().channel_name());
+        // 5 GHz and the channel guard: stopped / moved off radar for now / on DFS (radar can stop it).
+        // The guard watches the second radio when that is on 5 GHz; any other radio shows uci's channel.
+        let guard = !rad.single && rad.band2 == super::wifi::Band::G5;
+        let uci_ch = if rad.channel_slot() == 1 { (&d.wifi_chan1, &d.wifi_ht1) } else { (&d.wifi_chan2, &d.wifi_ht2) };
         let ch = || cf!("%d · %d MHz", d.ap5_ch, d.ap5_width);
         let (txt, tone) = match d.ap5_dfs {
+            _ if !guard && !uci_ch.0.is_empty() => (super::wifi::channel_text(uci_ch.0, uci_ch.1).into_bytes(), th.t1),
+            _ if !guard => (b"\xe2\x80\x94".to_vec(), th.t3),
             2 => (tr("已停（可能遇到雷达）").as_bytes().to_vec(), th.warn_t),
             3 => ([ch(), cf!(" · %s", tr("暂避雷达"))].concat(), th.t1),
             1 => ([ch(), b" \xc2\xb7 DFS".to_vec()].concat(), th.t1),

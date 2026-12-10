@@ -68,6 +68,9 @@ pub struct NetCache {
     pub(super) apn_trial: AtomicBool,
     /// the roaming guard is in a round (`super::roam_guard`): the card watcher keeps off
     pub(super) roam_round: AtomicBool,
+    /// a registration-recovery try is running or being put back (`super::reg_recovery`): the
+    /// card watcher and the roaming guard keep off (its manual select is ours, not the owner's)
+    pub(super) reg_round: AtomicBool,
     /// the last IMSI and the home network it gave
     pub(super) home_net: Mutex<(String, String)>,
     /// the op_id of the latest `apn_use` switch (an older task ending later leaves its state alone)
@@ -249,6 +252,7 @@ fn scenes(c: &Compat) -> Value {
                 }
                 sc::Detect::Mcc { mccs } => luyaz_api::scenario::When::Mcc(mccs),
                 sc::Detect::Abroad => luyaz_api::scenario::When::Abroad,
+                sc::Detect::Manual => luyaz_api::scenario::When::Manual,
                 sc::Detect::Fallback => luyaz_api::scenario::When::Fallback,
             },
             does: s

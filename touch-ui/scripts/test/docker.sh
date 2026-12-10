@@ -3,7 +3,11 @@
 # applets as the device). Nothing touches the device.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 SCRIPTS=$(cd "$(dirname "$0")/.." && pwd)
-exec docker run --rm -v "$SCRIPTS":/scripts:ro busybox:latest sh -c '
+# the manager's CHILL init (luyaz-safe-mode checks its SAFE guard too)
+CHILL=$(cd "$SCRIPTS/../../scripts/chill" 2>/dev/null && pwd)
+set -- -v "$SCRIPTS":/scripts:ro
+[ -n "$CHILL" ] && set -- "$@" -v "$CHILL":/chill:ro -e CHILL_INIT=/chill/chill.init
+exec docker run --rm "$@" busybox:latest sh -c '
     rc=0
     for t in /scripts/test/*/run.sh; do
         echo "### $t"

@@ -141,6 +141,11 @@ fn every_known_shape_reads_in_chinese() {
             "",
         ),
         (
+            "sim-changed",
+            "[822fee2e-11] SIM identity changed (epoch 1), card identity unconfirmed",
+            "还没认出这张卡是不是你的",
+        ),
+        (
             "sim-stalled",
             "[822fee2e-12] SIM change stuck without data (epoch 1)",
             "",
@@ -179,6 +184,16 @@ fn every_known_shape_reads_in_chinese() {
             "wifi-5g-fallback",
             "5 GHz Wi-Fi stopped; moved to channel 36 at 80 MHz",
             "5 GHz Wi-Fi 停了，已换到 36 信道（80 MHz）",
+        ),
+        (
+            "wifi-mode-2g-only",
+            "2g_6g did not come up; 2.4 GHz only now",
+            "切到 2g_6g 没起来，只开回了 2.4G",
+        ),
+        (
+            "wifi-mode-down",
+            "5g_6g came up with settings the vendor changed; Wi-Fi did not come back",
+            "切到 5g_6g 后原厂改了设置，Wi-Fi 没有恢复",
         ),
         (
             "chill-direct-kept",

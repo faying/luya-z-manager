@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+{% block head %}
+<link rel="stylesheet" href="{{ crate::assets::url("pages.css") }}">
+<style>
+  /* lost-found.md Design Review: conclusion, map and actions in one card; recent places;
+     details; settings at the bottom. Colour only for state. */
+  #device-location { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; max-width: 960px; }
+  #device-location > section + section { margin-top: 28px; }
+  #loc-details-wrap { margin-top: 16px !important; }
+  #device-location [hidden] { display: none !important; }
+  .loc-card { display: grid; }
+  .loc-head { padding: 16px 16px 12px; display: grid; gap: 4px; }
+  @media (min-width: 1024px) { .loc-head { padding: 20px 20px 14px; } }
+  .loc-addr { font-size: 20px; line-height: 28px; font-weight: 500; color: var(--nd-t1); overflow-wrap: anywhere; }
+  .loc-meta { font-size: 14px; line-height: 20px; color: var(--nd-t3); font-variant-numeric: tabular-nums; }
+  .loc-note { font-size: 14px; line-height: 20px; color: var(--nd-t2); }
+  .loc-note a, .loc-maplink a { color: var(--nd-t1); text-decoration: underline; text-underline-offset: 2px; }
+  .loc-card.is-stale .loc-addr { color: var(--nd-t2); }
+  #loc-map { width: 100%; height: 360px; border-top: 1px solid var(--nd-sep); border-bottom: 1px solid var(--nd-sep); background: var(--nd-track); }
+  @media (max-width: 639px) { #loc-map { height: 240px; } }
+  .loc-maplink { padding: 10px 16px; border-top: 1px solid var(--nd-sep); font-size: 14px; color: var(--nd-t2); }
+  .loc-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 16px 16px; }
+  @media (min-width: 1024px) { .loc-actions { padding: 14px 20px 20px; } }
+  @media (max-width: 639px) { .loc-actions { flex-direction: column; } .loc-actions .nd-btn { width: 100%; } }
+  .loc-dot { width: 6px; height: 6px; border-radius: 999px; background: currentColor; }
+  .loc-row { min-height: 56px; gap: 12px; }
+  .loc-row[aria-current="true"] { background: var(--nd-accS); }
+  .loc-row__addr { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--nd-t1); font-weight: 500; }
+  .loc-row__meta { display: block; font-size: 13px; line-height: 18px; color: var(--nd-t3); font-variant-numeric: tabular-nums; }
+  .loc-row__tag { flex-shrink: 0; font-size: 13px; color: var(--nd-t3); }
+  .loc-row__now { font-size: 13px; color: var(--nd-t1); font-weight: 500; margin-inline-start: 6px; }
+  @media (max-width: 639px) { .loc-row__tag { display: none; } }
+  @media (min-width: 640px) { .loc-row__src-inline { display: none; } }
+  .loc-more { margin-top: 8px; }
+  #loc-details summary { cursor: pointer; list-style: none; }
+  #loc-details summary::-webkit-details-marker { display: none; }
+  #loc-details[open] .nd-row__chev { transform: rotate(90deg); }
+  .loc-details__body { padding: 0 16px 14px; display: grid; gap: 6px; font-size: 14px; line-height: 20px; color: var(--nd-t2); }
+  @media (min-width: 1024px) { .loc-details__body { padding: 0 20px 16px; } }
+  .loc-details__body ul { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .loc-key { display: grid; gap: 8px; width: 100%; }
+  .loc-key__line { display: flex; flex-wrap: wrap; gap: 8px; }
+  .loc-key__line .nd-field { flex: 1; min-width: 0; font-size: 16px; }
+  .loc-foot { margin-top: 24px; }
+  /* the page's bottom tabs on a phone */
+  @media (max-width: 639px) { .loc-foot { margin-bottom: 72px; } }
+</style>
+<script defer src="{{ crate::assets::url("location.js") }}"></script>
+{% endblock %}
+{% block main %}
+<h1 class="nd-title mb-2 mt-2">{{ shell.title() }}</h1>
+<div id="device-location">
+  <section class="nd-group loc-card" id="loc-card" aria-labelledby="loc-addr">
+    <div class="loc-head">
+      <p class="loc-addr" id="loc-addr">{{ shell.t("Loading…", "正在读取…") }}</p>
+      <p class="loc-meta" id="loc-meta" hidden></p>
+      <p class="loc-note" id="loc-note" hidden></p>
+      <p class="loc-note" id="loc-clock" hidden><span class="nd-mark nd-mark--warn"><span class="nd-mark__sym" aria-hidden="true">▲</span><span>{{ shell.t("The device clock is not set yet; times may be wrong.", "设备时间还没校准，时刻可能不对") }}</span></span></p>
+      <p class="sr-only" id="loc-say" role="status" aria-live="polite"></p>
+    </div>
+    <div id="loc-map" role="region" aria-label="{{ shell.t("Map of the device location", "设备位置地图") }}" hidden></div>
+    <p class="loc-maplink" id="loc-map-fail" hidden><span class="nd-mark nd-mark--warn"><span class="nd-mark__sym" aria-hidden="true">▲</span><span>{{ shell.t("The map did not load", "地图载入不了") }}</span></span> · <a id="loc-map-fail-link" target="_blank" rel="noreferrer">{{ shell.t("Open in Google Maps ›", "在 Google 地图打开 ›") }}</a></p>
+    <div class="loc-actions" id="loc-actions" hidden>
+      <button class="nd-btn nd-btn--primary" id="loc-go" type="button">{{ shell.t("Locate again", "重新定位") }}</button>
+      <a class="nd-btn nd-btn--secondary" id="loc-open" target="_blank" rel="noreferrer">{{ shell.t("Open in Google Maps", "在 Google 地图打开") }}</a>
+      <button class="nd-btn nd-btn--secondary" id="loc-latest" type="button" hidden><span>{{ shell.t("Back to latest", "回到最新") }}</span><span class="loc-dot" id="loc-latest-dot" hidden aria-hidden="true"></span></button>
+    </div>
+  </section>
+
+  <section id="loc-recent" hidden>
+    <h2 class="nd-group-title">{{ shell.t("Recent places", "最近位置") }}</h2>
+    <div class="nd-group" id="loc-list"></div>
+    <button class="nd-btn nd-btn--ghost loc-more" id="loc-more" type="button" hidden>{{ shell.t("Show 20 more", "再显示 20 笔") }}</button>
+    <p class="nd-aux loc-more" id="loc-more-note" hidden>{{ shell.t("Older ones: ask MCP get_location_history.", "更早的可用 MCP get_location_history 查") }}</p>
+  </section>
+
+  <section id="loc-details-wrap" hidden>
+    <h2 class="nd-group-title sr-only">{{ shell.t("Details", "详细") }}</h2>
+    <div class="nd-group">
+      <details id="loc-details">
+        <summary class="nd-row"><span class="nd-row__label flex-1">{{ shell.t("Details", "详细") }}</span><span class="nd-row__chev" aria-hidden="true">›</span></summary>
+        <div class="loc-details__body">
+          <p id="loc-coords"></p>
+          <p id="loc-china" hidden></p>
+          <p class="nd-row__label" id="loc-sent-title">{{ shell.t("What was sent to Google", "这次发给 Google 的资料") }}</p>
+          <ul id="loc-sent"></ul>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <section id="loc-settings">
+    <h2 class="nd-group-title">{{ shell.t("Settings", "设置") }}</h2>
+    <div class="nd-group">
+      <div class="nd-row" id="loc-key-saved" hidden>
+        <span class="nd-row__text min-w-0 flex-1"><span class="nd-row__label block">{{ shell.t("Google API key", "Google API 密钥") }}</span><span class="nd-row__sub block" id="loc-key-hint"></span></span>
+        <button class="nd-btn nd-btn--secondary" id="loc-key-forget" type="button">{{ shell.t("Remove from device", "从设备删除") }}</button>
+      </div>
+      <div class="nd-row" id="loc-key-entry" hidden>
+        <div class="loc-key">
+          <label class="grid gap-1" for="loc-key">
+            <span class="nd-row__label">{{ shell.t("Google API key", "Google API 密钥") }}</span>
+            <span class="nd-row__sub">{{ shell.t("Geolocation, Geocoding and Maps JavaScript. Kept on the device after Google accepts it.", "用于 Geolocation、Geocoding 和 Maps JavaScript。Google 接受后才存到设备上。") }}</span>
+          </label>
+          <div class="loc-key__line">
+            <input id="loc-key" class="nd-field" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <button class="nd-btn nd-btn--secondary" id="loc-key-save" type="button">{{ shell.t("Save", "保存") }}</button>
+          </div>
+          <p class="nd-error" id="loc-key-error" role="alert" hidden></p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <p class="nd-aux loc-foot">
+    <a href="https://maps.google.com/help/terms_maps/" target="_blank" rel="noreferrer">{{ shell.t("Google Maps Terms", "Google 地图条款") }}</a>
+    · <a href="https://policies.google.com/privacy" target="_blank" rel="noreferrer">{{ shell.t("Google Privacy Policy", "Google 隐私政策") }}</a>
+  </p>
+</div>
+{% endblock %}

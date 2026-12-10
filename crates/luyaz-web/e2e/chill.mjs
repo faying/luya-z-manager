@@ -50,7 +50,7 @@ const sel = (p, s) => p.locator(s).first().getAttribute("aria-checked");
 async function own(p, net) {
   // ---- values ----
   ok(/运行中/.test(await txt(p, "#ch-status .nd-status__state")), `status: ${await txt(p, "#ch-status .nd-status")}`);
-  ok(/mihomo v[\d.]+ · mode rule/.test(await txt(p, "#ch-status .nd-status__meta")), "meta: mihomo version and mode");
+  ok(/mihomo v[\d.]+ · (规则模式|rule mode)/.test(await txt(p, "#ch-status .nd-status__meta")), `meta: mihomo version and mode: ${await txt(p, "#ch-status .nd-status__meta")}`);
   ok(await p.locator("#ch-exit [role=radio]").count() === 4 && await txt(p, "#ch-exit [aria-checked=true]") === "代理", "exit: four, 代理 selected");
   ok(await p.locator("#ch-region [role=radio]").count() === 6 && await p.locator("#ch-region [aria-checked=true]").count() === 1, "region: six members, one selected");
   ok(await p.locator("#ch-ai [role=radio]").count() === 4, "AI exit: four members");
@@ -121,7 +121,9 @@ async function own(p, net) {
   ok(/已取消绕行/.test(await txt(p, "#ch-bp-op")), "bypass off applied");
   // an address that is not one is refused before it is sent
   const bad = await (await fetch(`${WEB}/services/chill/byp/set?ip=1.2.3.4%27&on=1`, { method: "POST", headers: { ...hdr, "datastar-request": "true" } })).text();
-  ok(/不是 IPv4 地址|not an IPv4/.test(bad) || /不是 IPv4/.test(bad.replaceAll("\\u", "\\u")), "bypass: a bad address is refused");
+  ok(/不是有效的设备地址|not a device address/.test(bad), "bypass: a bad address is refused");
+  const badMac = await (await fetch(`${WEB}/services/chill/byp/set?mac=aa:bb:cc:dd:ee:ff%27&on=1`, { method: "POST", headers: { ...hdr, "datastar-request": "true" } })).text();
+  ok(/不是有效的设备地址|not a device address/.test(badMac), "bypass: a bad MAC is refused");
 
   // ---- tier 2: home exit ----
   await p.locator("#ch-home [role=switch]").first().click();

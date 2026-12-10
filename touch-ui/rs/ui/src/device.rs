@@ -204,7 +204,8 @@ unsafe extern "C" fn read_cb(ind: *mut sys::lv_indev_t, data: *mut sys::lv_indev
 
 /// `touch /tmp/luyaz/dumpfb` on the device: the scanout buffer as raw RGB565 to /tmp/fb.dump.
 fn maybe_dump_fb() {
-    if std::fs::metadata("/tmp/luyaz/dumpfb").is_err() {
+    // never with the 扫码连接 password or QR on screen (D27)
+    if !capture_allowed() || std::fs::metadata("/tmp/luyaz/dumpfb").is_err() {
         return;
     }
     PANEL.with(|p| {
@@ -229,8 +230,22 @@ fn wait_fds(fds: &[i32], data_fd: i32, wake_fd: i32, ms: i32) -> bool {
 }
 
 /// Visible label texts under o (a hidden parent hides them).
-fn texts(o: Obj, out: &mut Vec<String>) {
-    if o.is_null() || o.hidden() {
+/// The fb dump may run: the 扫码连接 password and QR are not on screen (D27).
+pub fn capture_allowed() -> bool {
+    !ui::secret_shown()
+}
+
+/// Before `--texts` / `--png` leave the process: the 扫码连接 drawer closed (password, QR and
+/// label gone) and the screen redrawn without it (D27).
+pub fn before_capture() {
+    ui::with(|u| u.share_redact());
+    // SAFETY: LVGL is set up, on its thread
+    unsafe { sys::lv_refr_now(std::ptr::null_mut()) };
+}
+
+/// Every label's text under o, shown ones only; the 扫码连接 password never (D27).
+pub fn texts(o: Obj, out: &mut Vec<String>) {
+    if o.is_null() || o.hidden() || o.has_flag(ui::SECRET_FLAG) {
         return;
     }
     if o.check_type_label() {
@@ -331,6 +346,8 @@ pub fn run(args: &[String]) -> i32 {
         sys::lv_indev_set_read_cb(indev, Some(read_cb));
         // damp the fling: LVGL's default glide carries a flick several pages past the aim
         sys::lv_indev_set_scroll_throw(indev, 40);
+        // one long press for the whole screen (DESIGN.md §4): 500 ms, not LVGL's 400
+        crate::kit::long_press_time(indev);
         if taplog {
             sys::lv_indev_add_event_cb(indev, Some(taplog_cb), sys::lv_event_code_t::LV_EVENT_PRESSED, std::ptr::null_mut());
             sys::lv_indev_add_event_cb(indev, Some(taplog_cb), sys::lv_event_code_t::LV_EVENT_CLICKED, std::ptr::null_mut());
@@ -501,6 +518,9 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("ui-perf: passes={passes} pump_max_us={pump_us} timer_max_us={timer_us} timer_over_20ms={over_20ms} frames={}", frames());
     }
     ui::with(|u| u.src.data_release_pace()); // core back to its idle pace behind a stopped UI
+    if arg(args, "--texts=").is_some() || arg(args, "--png=").is_some() {
+        before_capture();
+    }
     if let Some(f) = arg(args, "--texts=") {
         let mut t = Vec::new();
         ui::with(|u| texts(u.tiles[ui::TAB_HOME], &mut t));

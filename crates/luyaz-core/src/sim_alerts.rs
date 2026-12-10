@@ -57,14 +57,47 @@ fn raise_id(id: &str, kind: &str, text: &str) {
 /// The last phase seen, so the queue is only looked at when it moves.
 static LAST: Mutex<&str> = Mutex::new("online");
 
+/// Raise `sim-changed` for `epoch` (after `lz_swap` has judged the card). `unconfirmed`: the
+/// card's identity was not known in time, so it is not known whether it is the owner's.
+pub fn raise_changed(epoch: u64, unconfirmed: bool) {
+    let mut text = changed_text(epoch);
+    if unconfirmed {
+        text.push_str(UNCONFIRMED);
+    }
+    raise(epoch, 1, CHANGED, &text);
+}
+
+/// A changed card's alert waits for the card's identity only when Lost & Found is set up;
+/// without it the alert goes out at once, as it always did.
+pub fn holds_changed(phase: &str, configured: bool) -> bool {
+    phase == "changed" && configured
+}
+
+/// The body after the standard one when the card's identity was not known in time.
+pub const UNCONFIRMED: &str = ", card identity unconfirmed";
+
+fn changed_text(epoch: u64) -> String {
+    format!("SIM identity changed (epoch {epoch})")
+}
+
 /// Each snapshot round: the epoch and phase `sim_identity` is in now.
 pub fn phase(epoch: u64, phase: &'static str) {
+    // a held `sim-changed` is due by its deadline even when no card table round comes
+    let due = crate::lz_swap::global().tick(&crate::locate::Stamp::now(0));
+    crate::lz_run::dispatch(due);
     {
         let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if *l == phase {
             return;
         }
         *l = phase;
+    }
+    if holds_changed(phase, crate::lz::global().configured()) {
+        // the card's identity decides (lz_swap.rs): the owner's card → this alert as before,
+        // a stranger → the stranger alert instead, unknown after HOLD_S → this one, marked
+        let acts = crate::lz_swap::global().hold(epoch, &crate::locate::Stamp::now(0));
+        crate::lz_run::dispatch(acts);
+        return;
     }
     if let Some((code, kind, text)) = phase_alert(epoch, phase) {
         raise(epoch, code, kind, &text);
@@ -74,7 +107,7 @@ pub fn phase(epoch: u64, phase: &'static str) {
 /// The alert a phase raises: (event code, kind, text); `None` for the quiet phases.
 fn phase_alert(epoch: u64, phase: &str) -> Option<(u64, &'static str, String)> {
     match phase {
-        "changed" => Some((1, CHANGED, format!("SIM identity changed (epoch {epoch})"))),
+        "changed" => Some((1, CHANGED, changed_text(epoch))),
         "stalled" => Some((
             2,
             STALLED,
@@ -167,5 +200,19 @@ mod tests {
             ))
         );
         assert_eq!(phase_alert(1, "online"), None);
+    }
+
+    /// Lost & Found not set up: the changed-card alert is not held back.
+    #[test]
+    fn without_lost_and_found_sim_changed_goes_out_at_once() {
+        assert!(!holds_changed("changed", false));
+        assert!(holds_changed("changed", true));
+        assert!(!holds_changed("stalled", true));
+        assert!(!holds_changed("online", true));
+        // and it is the same alert as before
+        assert_eq!(
+            phase_alert(3, "changed"),
+            Some((1, "sim-changed", "SIM identity changed (epoch 3)".to_string()))
+        );
     }
 }

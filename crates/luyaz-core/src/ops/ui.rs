@@ -6,7 +6,7 @@
 
 use super::spec::{
     APN, BAND_ALL, BAND_LTE, BAND_NR, CELL_LTE, CELL_NR, NETWORK_MODE, WIFI_GUEST, WIFI_MAIN,
-    is_wifi,
+    WIFI_RADIO, is_wifi,
 };
 use super::txn::{Phase, Reason, Source, Txn, Who};
 use crate::project::screen::{ScreenOp, ScreenOpKind};
@@ -61,6 +61,7 @@ fn item_words(item: &str) -> (&'static str, &'static str, &'static str) {
         APN => ("正在换 APN", "APN", "APN"),
         WIFI_MAIN => ("正在改 Wi-Fi", "Wi-Fi", "Wi-Fi"),
         WIFI_GUEST => ("正在改访客 Wi-Fi", "访客 Wi-Fi", "Guest Wi-Fi"),
+        WIFI_RADIO => ("正在换射频模式", "射频模式", "Radio mode"),
         super::chill::PROFILE => ("正在换 CHILL 档位", "CHILL 档位", "CHILL profile"),
         super::chill::EXIT => ("正在换 CHILL 出口", "CHILL 出口", "CHILL exit"),
         "netselect.session" => ("正在搜网", "搜网", "Network search"),
@@ -81,6 +82,7 @@ pub fn value_words(item: &str, v: &Value) -> Words {
         (super::spec::DUAL_SIM, v) => dual_sim_words(v),
         // Wi-Fi：总开关、名称，其余只说几项；密码和指纹都不显示
         (WIFI_MAIN | WIFI_GUEST, v) => super::wifi::words(v),
+        (WIFI_RADIO, v) => super::wifi_dev::radio::words(v),
         (super::chill::PROFILE, Value::String(s)) => chill_profile_words(s),
         (super::chill::EXIT, Value::String(s)) => chill_exit_words(s),
         (BAND_NR | BAND_ALL, Value::Object(m)) if m.contains_key("reset") => {
@@ -241,6 +243,11 @@ pub fn final_line(
     use Reason::*;
     let wifi = is_wifi(item);
     let (mark, zh, en) = match (phase, reason) {
+        (NotApplied, _) if item == WIFI_RADIO => (
+            "bad",
+            format!("没切成 · {}", cat("还是", &old.0)),
+            format!("Mode not changed · still {}", old.1),
+        ),
         (Unverified, _) if wifi => (
             "bad",
             format!("Wi-Fi 没起来 · {}", cat("还是", &y.0)),

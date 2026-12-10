@@ -74,6 +74,12 @@ pub async fn status(State(c): State<Compat>) -> Response {
         "why": why.as_ref().map(|w| w.0.clone()),
         "why_en": why.map(|w| w.1),
     });
+    // the AI gate: the mode is there whether the gate is on or not (a scenario saves it and puts it back)
+    data["ai_gate"] = crate::engines::chill_ai_gate::view();
+    data["ai_gate_mode"] = json!(
+        crate::engines::chill_ai_gate::mode_at(&c.path(crate::engines::chill_ai_gate::MODE_FILE))
+            .as_str()
+    );
     reply(200, json!({"ok": true, "data": data}))
 }
 
@@ -145,12 +151,28 @@ pub async fn regions(State(c): State<Compat>, body: Bytes) -> Response {
     }
 }
 
-/// GET /api/services/chill/bypass
+/// GET /api/services/chill/bypass: both lists, and the bypassed IPs nothing on the LAN answers
+/// for any more (`stale`, so the page can say their traffic is back in CHILL).
 pub async fn bypass_get(State(c): State<Compat>) -> Response {
-    let env = std::fs::read_to_string(c.path(ch::CHILL_ENV)).unwrap_or_default();
+    let read = |p: &str| std::fs::read_to_string(c.path(p)).unwrap_or_default();
+    let env = read(ch::CHILL_ENV);
+    let ips: Vec<String> = ch::env_var(&env, "CHILL_BYPASS_IP")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let stale = if ips.is_empty() {
+        Vec::new()
+    } else {
+        ch::bypass_stale(
+            &ips,
+            &read("/proc/net/route"),
+            &read("/tmp/dhcp.leases"),
+            &read("/proc/net/arp"),
+        )
+    };
     reply(
         200,
-        json!({"ok": true, "data": ch::bypass_data(&env, read_state(&c).as_ref())}),
+        json!({"ok": true, "data": ch::bypass_data(&env, &stale)}),
     )
 }
 
@@ -169,15 +191,19 @@ fn sh(cmd: &str) -> (bool, String) {
     )
 }
 
-/// PUT /api/services/chill/bypass `{ips: [...]}` (the full list): only `ip rule` entries at
-/// chill.sh's priority — no reload, no config touched — then the list into chill.env, so the
-/// next core start (chill.sh's `apply_bypass`) makes the same rules.
+/// PUT /api/services/chill/bypass `{ips?: [...], macs?: [...]}` (each the full list; one left
+/// out stays as it is): the `ip rule` entries at chill.sh's priority and the elements of its
+/// `inet chillbyp` set — no reload, no config touched — then both lists into chill.env, so the
+/// next core start (chill.sh's `apply_bypass`) makes the same. CHILL not running (no table):
+/// only chill.env.
 pub async fn bypass_set(State(c): State<Compat>, body: Bytes) -> Response {
-    let ips = match ch::bypass_wanted(&body) {
-        Ok(ips) => ips,
+    let env_now = std::fs::read_to_string(c.path(ch::CHILL_ENV)).unwrap_or_default();
+    let (ips, macs) = match ch::bypass_wanted(&body, &env_now) {
+        Ok(v) => v,
         Err((s, b)) => return reply(s, b),
     };
     let rules = ips.clone();
+    let set_macs = macs.clone();
     let added = crate::state::blocking(move || -> Result<(), String> {
         // one at a time: this `ip rule del pref N` removes one entry per call
         for _ in 0..ch::MAX_BYPASS_IPS + 8 {
@@ -203,6 +229,23 @@ pub async fn bypass_set(State(c): State<Compat>, body: Bytes) -> Response {
                 ));
             }
         }
+        // MACs are validated (hex and colons only), so they are safe inside the script
+        let (live, _) = sh(&format!(
+            "nft list table {} >/dev/null 2>&1",
+            ch::BYPASS_NFT_TABLE
+        ));
+        if live {
+            let (ok, out) = sh(&format!(
+                "printf '%s' '{}' | nft -f -",
+                ch::bypass_nft_set(&set_macs)
+            ));
+            if !ok {
+                return Err(format!(
+                    "failed to set the device list: {}",
+                    ch::tail(&out, 3)
+                ));
+            }
+        }
         Ok(())
     })
     .await;
@@ -212,7 +255,10 @@ pub async fn bypass_set(State(c): State<Compat>, body: Bytes) -> Response {
     let p = c.path(ch::CHILL_ENV);
     let out = match ch::env_with(
         &std::fs::read_to_string(&p).unwrap_or_default(),
-        &[("CHILL_BYPASS_IP", &ips.join(" "))],
+        &[
+            ("CHILL_BYPASS_IP", &ips.join(" ")),
+            ("CHILL_BYPASS_MAC", &macs.join(" ")),
+        ],
     ) {
         Ok(o) => o,
         Err(e) => return reply(500, json!({"ok": false, "error": e})),
@@ -228,7 +274,7 @@ pub async fn bypass_set(State(c): State<Compat>, body: Bytes) -> Response {
     if let Some(m) = mode {
         let _ = std::fs::set_permissions(&p, m);
     }
-    reply(200, json!({"ok": true, "data": {"ips": ips}}))
+    reply(200, json!({"ok": true, "data": {"ips": ips, "macs": macs}}))
 }
 
 // ---- the page's other reads, and the subscription refresh (8d-1b, batch 5b) ----

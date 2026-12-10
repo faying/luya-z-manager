@@ -466,7 +466,8 @@ function parseDestination(v: unknown): Parsed<ForwardDestination> {
     }
     case "sms": {
       const n = str(o, "forward_number");
-      return "err" in n ? n : { v: { type: "sms", forward_number: n.v } };
+      if ("err" in n) return n;
+      return { v: o.allow_abroad === true ? { type: "sms", forward_number: n.v, allow_abroad: true } : { type: "sms", forward_number: n.v } };
     }
     case "ntfy": {
       const url = str(o, "url");

@@ -395,27 +395,76 @@ pub fn client_name(clients: &Value, ip: &str) -> String {
     ip.to_owned()
 }
 
-/// Every lease IP, then the bypassed ones with no lease.
-pub fn bypass_rows(clients: Option<&Value>, ips: &[String]) -> Vec<String> {
-    let mut rows: Vec<String> = clients
+/// `aa:bb:cc:dd:ee:ff`, lowercase (what the leases and the agent's `macs` hold).
+pub fn mac_ok(s: &str) -> bool {
+    let p: Vec<&str> = s.split(':').collect();
+    p.len() == 6 && p.iter().all(|x| x.len() == 2 && x.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// One row of the bypass card: a lease (IP and MAC), a listed IP with no lease (MAC empty), or a
+/// listed MAC not on the LAN now (IP empty).
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct BypRow {
+    pub ip: String,
+    pub mac: String,
+}
+
+/// Every lease, then the listed IPs with no lease, then the listed MACs with no lease.
+pub fn bypass_rows(clients: Option<&Value>, ips: &[String], macs: &[String]) -> Vec<BypRow> {
+    let mut rows: Vec<BypRow> = clients
         .and_then(|c| c["dhcp_leases"].as_array())
-        .map(|a| a.iter().map(|x| s(x, "ipaddr")).filter(|i| !i.is_empty()).map(str::to_owned).collect())
+        .map(|a| {
+            a.iter()
+                .filter(|x| !s(x, "ipaddr").is_empty())
+                .map(|x| {
+                    let mac = s(x, "macaddr").to_lowercase();
+                    BypRow { ip: s(x, "ipaddr").to_owned(), mac: if mac_ok(&mac) { mac } else { String::new() } }
+                })
+                .collect()
+        })
         .unwrap_or_default();
     for ip in ips {
-        if !rows.contains(ip) {
-            rows.push(ip.clone());
+        if !rows.iter().any(|r| &r.ip == ip) {
+            rows.push(BypRow { ip: ip.clone(), mac: String::new() });
+        }
+    }
+    for mac in macs {
+        if !rows.iter().any(|r| &r.mac == mac) {
+            rows.push(BypRow { ip: String::new(), mac: mac.clone() });
         }
     }
     rows
 }
 
-/// The bypass list after switching `ip` on or off (no duplicates, order kept).
-pub fn bypass_next(ips: &[String], ip: &str, on: bool) -> Vec<String> {
-    let mut v: Vec<String> = ips.iter().filter(|x| x.as_str() != ip).cloned().collect();
-    if on {
-        v.push(ip.to_owned());
+/// A row's name: its lease's, or for a MAC alone the hosts hint for it, else the MAC.
+pub fn row_name(clients: Option<&Value>, r: &BypRow) -> String {
+    if !r.ip.is_empty() {
+        return clients.map_or_else(|| r.ip.clone(), |c| client_name(c, &r.ip));
     }
-    v
+    let Some(c) = clients else { return r.mac.clone() };
+    for k in [r.mac.clone(), r.mac.to_uppercase()] {
+        let n = s(&c["hosts"][k.as_str()], "name");
+        if !n.is_empty() {
+            return n.to_owned();
+        }
+    }
+    r.mac.clone()
+}
+
+/// The lists after switching a row on or off (no duplicates, order kept). A row with a MAC goes
+/// by MAC, and either way its IP leaves the IP list (an old by-IP entry moves over); a row with
+/// only an IP stays by IP.
+pub fn bypass_next(ips: &[String], macs: &[String], ip: &str, mac: &str, on: bool) -> (Vec<String>, Vec<String>) {
+    let mut i: Vec<String> = ips.iter().filter(|x| ip.is_empty() || x.as_str() != ip).cloned().collect();
+    let mut m: Vec<String> = macs.iter().filter(|x| mac.is_empty() || x.as_str() != mac).cloned().collect();
+    if on {
+        if mac.is_empty() {
+            i.push(ip.to_owned());
+        } else {
+            m.push(mac.to_owned());
+        }
+    }
+    (i, m)
 }
 
 pub fn same_set(a: &[String], b: &[String]) -> bool {
@@ -489,10 +538,36 @@ mod tests {
         assert_eq!(client_name(&c, "192.168.0.10"), "hint");
         assert_eq!(client_name(&c, "192.168.0.11"), "phone");
         assert_eq!(client_name(&c, "192.168.0.99"), "192.168.0.99");
-        let ips = vec!["192.168.0.11".to_owned(), "192.168.0.99".to_owned()];
-        assert_eq!(bypass_rows(Some(&c), &ips), ["192.168.0.10", "192.168.0.11", "192.168.0.99"]);
-        assert_eq!(bypass_next(&ips, "192.168.0.10", true), ["192.168.0.11", "192.168.0.99", "192.168.0.10"]);
-        assert_eq!(bypass_next(&ips, "192.168.0.11", false), ["192.168.0.99"]);
+        let v = |a: &[&str]| a.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        let ips = v(&["192.168.0.11", "192.168.0.99"]);
+        let macs = v(&["02:00:00:00:00:01", "02:00:00:00:00:09"]);
+        let row = |ip: &str, mac: &str| BypRow { ip: ip.into(), mac: mac.into() };
+        assert_eq!(
+            bypass_rows(Some(&c), &ips, &macs),
+            [
+                row("192.168.0.10", "02:00:00:00:00:01"),
+                row("192.168.0.11", "02:00:00:00:00:02"),
+                row("192.168.0.99", ""),
+                row("", "02:00:00:00:00:09")
+            ]
+        );
+        assert_eq!(row_name(Some(&c), &row("", "02:00:00:00:00:01")), "hint");
+        assert_eq!(row_name(Some(&c), &row("", "02:00:00:00:00:09")), "02:00:00:00:00:09");
+        // a lease switched on goes by MAC, and its old by-IP entry moves over
+        assert_eq!(
+            bypass_next(&ips, &[], "192.168.0.11", "02:00:00:00:00:02", true),
+            (v(&["192.168.0.99"]), v(&["02:00:00:00:00:02"]))
+        );
+        // off: out of both lists
+        assert_eq!(
+            bypass_next(&ips, &macs, "192.168.0.10", "02:00:00:00:00:01", false),
+            (ips.clone(), v(&["02:00:00:00:00:09"]))
+        );
+        // an IP with no lease stays by IP; a MAC alone by MAC
+        assert_eq!(bypass_next(&ips, &macs, "192.168.0.99", "", false), (v(&["192.168.0.11"]), macs.clone()));
+        assert_eq!(bypass_next(&[], &[], "192.168.0.50", "", true), (v(&["192.168.0.50"]), vec![]));
+        assert_eq!(bypass_next(&[], &macs, "", "02:00:00:00:00:09", false), (vec![], v(&["02:00:00:00:00:01"])));
         assert!(same_set(&ips, &["192.168.0.99".to_owned(), "192.168.0.11".to_owned()]));
+        assert!(mac_ok("02:00:00:00:00:0f") && !mac_ok("02:00:00:00:00:0F") && !mac_ok("aa:bb:cc:00:00") && !mac_ok("aa"));
     }
 }

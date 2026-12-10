@@ -152,6 +152,26 @@ fn pin_place(code: &str) -> String {
     }
 }
 
+/// 纯出国: CHILL is stopped, everything goes direct, and AI is let through unless the exit is
+/// where AI is not served (the gate in floor mode). The second line is the gate's word: why it is
+/// shut, or that it is open, in the user's own terms.
+fn pure_lines(m: &Model, dg: &str, dms: i32) -> (Vec<ExLine>, String) {
+    let th = t();
+    let sc = &m.scenario;
+    let place = |dflt: &str| if sc.ai_place.is_empty() { dflt.to_owned() } else { sc.ai_place.clone() };
+    let (ai, desc) = if sc.ai_gate == 2 {
+        (line("AI", th.fill_vio, tr("直连"), place(dg), dms), tr("全部直连，AI 只挡不支援的地区").to_owned())
+    } else {
+        let text = match sc.ai_why.as_str() {
+            "unsupported" => String::from_utf8_lossy(&cf!(tr("落地在%s，AI 已拦截"), &place("?"))).into_owned(),
+            "conflict" => tr("几个查询对落地的说法不一致，AI 暂停").to_owned(),
+            _ => tr("正在确认落地在哪，AI 暂停").to_owned(),
+        };
+        (line("AI", th.fill_vio, tr("直连"), place(tr("确认中…")), LAT_PAUSED), text)
+    };
+    (vec![line(tr("全部"), th.fill_grey, tr("直连"), dg.to_owned(), dms), ai], desc)
+}
+
 /// What CHILL does with each class of traffic now (DESIGN.md §4, CHILL column), plus the
 /// sentence under one or two lines. `dead`: no network at all.
 pub fn ex_lines(m: &Model, now: i64) -> (Vec<ExLine>, String) {
@@ -184,6 +204,9 @@ pub fn ex_lines(m: &Model, now: i64) -> (Vec<ExLine>, String) {
     let node = m.chill_node.as_deref().unwrap_or("");
     let by_hand = m.chill_nodes.iter().find(|x| x.selected != 0 && x.name == node).map(|x| x.delay);
     let node_ms = node_latency(m.chill_main_ms, by_hand);
+    if sc.pin == super::exit::PURE_ID {
+        return pure_lines(m, &dg, dms);
+    }
     if !ch_on {
         let desc = if m.chill_online != 0 {
             tr("CHILL 开着，出口还在查")
@@ -507,6 +530,18 @@ fn disc(p: Obj, x: i32, y: i32, d: i32, fill: u32, sym: &str, font: lv::Font) ->
     (o, l)
 }
 
+/// Home's Wi-Fi cell, tapped: the Wi-Fi tab, as before the long press came.
+fn wifi_cell_tap(_user: usize) {
+    super::with(|u| u.tab_go(TAB_WIFI));
+}
+
+impl Ui {
+    /// Home's Wi-Fi cell (the render harness presses it).
+    pub fn wifi_cell(&self) -> Obj {
+        self.home.sn.cells[0].bx
+    }
+}
+
 impl Ui {
     pub(super) fn build_home_scene(&mut self, sc: Obj) {
         let th = t();
@@ -589,7 +624,7 @@ impl Ui {
         let cw = (CARD_W - 2 * CELL_GAP) / 3;
         let mut x = MARGIN;
         let targets: [(Option<lv::EventCb>, usize); 3] =
-            [(Some(super::tab_go_cb), TAB_WIFI), (Some(super::tile_click_cb), Sub::Usage as usize), (Some(super::tile_click_cb), Sub::Battery as usize)];
+            [(None, TAB_WIFI), (Some(super::tile_click_cb), Sub::Usage as usize), (Some(super::tile_click_cb), Sub::Battery as usize)];
         for (i, (cb, user)) in targets.into_iter().enumerate() {
             let w = if i == 1 { CARD_W - 2 * CELL_GAP - 2 * cw } else { cw };
             let bx = kit::card(sc, x, ROW_Y, w, CELL_H);
@@ -601,7 +636,12 @@ impl Ui {
                 v: kit::label_w(bx, f.n17, th.t1, 14, 19, w - 22, false, ""),
                 s: kit::label_w(bx, f.cj11, th.t2, 14, 38, w - 22, false, ""),
             };
-            kit::tappable(bx, cb, user);
+            if i == 0 {
+                // Wi-Fi: a tap goes to the Wi-Fi tab, held 0.5 s 扫码连接 rises (DR1-1, D17)
+                kit::long_press(bx, wifi_cell_tap, super::share::share_long, 0);
+            } else {
+                kit::tappable(bx, cb, user);
+            }
             s.cells[i] = cell;
             x += w + CELL_GAP;
         }

@@ -37,6 +37,20 @@ pub(crate) fn decode_ucs2_hex(hex: &str) -> String {
         .collect()
 }
 
+/// A sender number as people read it. The firmware hands a number out either as UCS-2 hex or as
+/// plain digits, and a long digit number (`106930588888`, 12 digits) is also valid hex: decoded
+/// it would be garbage. So the decoded text is taken only when it is all printable ASCII (a
+/// number or an alphanumeric sender id), otherwise the field is returned as it came.
+pub(crate) fn decode_sender(raw: &str) -> String {
+    if is_ucs2_hex(raw) {
+        let decoded = decode_ucs2_hex(raw);
+        if !decoded.is_empty() && decoded.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+            return decoded;
+        }
+    }
+    raw.to_string()
+}
+
 /// Text as UTF-16BE hex, upper case (what the send call wants with `encode_type` UNICODE).
 pub(crate) fn encode_ucs2_hex(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 4);

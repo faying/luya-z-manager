@@ -52,6 +52,37 @@ put_tree() { # <tgz> <目标目录>
     { rm -rf "$2" && mv "$_nd" "$2"; } || die "$(tx "替换 $2 失败" "could not replace $2")"
 }  # put_tree
 
+# ── 已装设备重装时留旧版（docs/research/ext-1208-sadykov-manager-132.md 1208-K1）────
+# 换程序之前把现有的拷成 <目标>.prev-kit；新版验证不过就换回去、再起一次，然后报错；成功就删掉。
+# 上次中途被打断留下的 .prev-kit 不覆盖：它才是装这个包之前的那一版。
+# 只管程序本身：字体、logo、插件目录这类数据不退。第一次装（原来没有）不留，失败照旧只报错。
+ADMIN_BINS="/data/luyaz/luyaz-web"
+UI_BINS="/data/luyaz/ui/luyaz-ui /data/luyaz/luyaz-sentinel /data/luyaz/luyaz-core"
+
+prev_keep() { # <目标>…：任何一个留不下就停，这时还什么都没换
+    for _t in "$@"; do
+        [ -f "$_t" ] || continue
+        [ -f "$_t.prev-kit" ] && continue
+        { cp -p "$_t" "$_t.prev-kit.tmp" && mv -f "$_t.prev-kit.tmp" "$_t.prev-kit"; } || {
+            rm -f "$_t.prev-kit.tmp"
+            die "$(tx "留不下旧版 $_t（空间不够？），这个组件什么都没换" "could not keep the previous $_t (out of space?); nothing in this component was replaced")"
+        }
+    done
+}
+
+prev_have() { for _t in "$@"; do [ -f "$_t.prev-kit" ] && return 0; done; return 1; }
+
+prev_restore() { # <目标>…：有 .prev-kit 的拷回去（拷，不挪：中途断了可以再来一次）；有一个没换回就返回 1
+    _pr=0
+    for _t in "$@"; do
+        [ -f "$_t.prev-kit" ] || continue
+        { cp -p "$_t.prev-kit" "$_t.kit-back" && mv -f "$_t.kit-back" "$_t"; } || { rm -f "$_t.kit-back"; _pr=1; }
+    done
+    return $_pr
+}
+
+prev_drop() { for _t in "$@"; do rm -f "$_t.prev-kit"; done; }
+
 # 原厂 rc.local 只留一次：之后再改都不覆盖这份
 backup_rc() {   # 原厂备份只做一次
     if [ -f "$STATE/rc.local.orig" ]; then return 0; fi
@@ -374,6 +405,33 @@ web_verify() {
     return $_f
 }
 
+admin_problem() { # 后台有问题就打印一句原因（web_verify 自己的提示走 stderr），没问题什么都不打印
+    if ! { svc_running luyaz-web && pidof luyaz-web >/dev/null; }; then
+        tx 'luyaz-web 没起来，看 /tmp/luyaz-web.log 和 logread' 'luyaz-web did not start; see /tmp/luyaz-web.log and logread'
+    elif [ "$(web_code http://127.0.0.1:9090/login)" != 200 ]; then
+        tx '管理网页打不开（http://127.0.0.1:9090/login），看 /tmp/luyaz-web.log' 'the admin web does not open (http://127.0.0.1:9090/login); see /tmp/luyaz-web.log'
+    elif ! web_verify >&2; then
+        tx '后台鉴权检查没过（见上）——不要让设备带着开放的后台运行' 'the admin web login check failed (see above) -- do not leave the device running with an open admin web'
+    fi
+}
+
+admin_back() { # <原因>：有旧版就换回去再起一次，然后报错（1208-K1）；第一次装没有旧版，直接报错
+    prev_have $ADMIN_BINS || die "$1"
+    warn "$1"
+    log "$(tx '新版后台没通过检查，换回装之前的版本' 'the new admin web failed its checks; going back to the version from before this install')"
+    /etc/init.d/luyaz-web stop >/dev/null 2>&1
+    i=0
+    while pidof luyaz-web >/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+    prev_restore $ADMIN_BINS || die "$1$(tx "；换回旧版也失败（$LW/luyaz-web.prev-kit 还在，再跑一次装机包会再试）" "; going back also failed ($LW/luyaz-web.prev-kit is still there; running the kit again retries)")"
+    /etc/init.d/luyaz-web start
+    i=0
+    while [ "$(web_code http://127.0.0.1:9090/login)" != 200 ] && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+    _ab=$(admin_problem)
+    [ -z "$_ab" ] || die "$1$(tx "；换回旧版之后后台也不正常：$_ab" "; after going back, the admin web is not right either: $_ab")"
+    prev_drop $ADMIN_BINS
+    die "$1$(tx '；已换回装之前的版本，后台照常可用' '; went back to the version from before this install, and the admin web works again')"
+}
+
 do_admin() {   # 管理网页 luyaz-web
     install_scripts   # 也装 /etc/init.d/luyaz-web
     [ -x /etc/init.d/luyaz-web ] && /etc/init.d/luyaz-web stop >/dev/null 2>&1
@@ -382,6 +440,7 @@ do_admin() {   # 管理网页 luyaz-web
         sleep 1; i=$((i + 1))
     done
     mkdir -p "$LW"
+    prev_keep $ADMIN_BINS
     put "$P/luyaz-web" "$LW/luyaz-web" 755
     # 运营商 logo：包里有才装（开源版没有，首页就不显示 logo）
     if [ -d "$P/operator-logos" ]; then
@@ -406,15 +465,49 @@ do_admin() {   # 管理网页 luyaz-web
     while [ "$(web_code http://127.0.0.1:9090/login)" != 200 ] && [ $i -lt 20 ]; do
         sleep 1; i=$((i + 1))
     done
-    svc_running luyaz-web && pidof luyaz-web >/dev/null || die "$(tx 'luyaz-web 没起来，看 /tmp/luyaz-web.log 和 logread' 'luyaz-web did not start; see /tmp/luyaz-web.log and logread')"
-    [ "$(web_code http://127.0.0.1:9090/login)" = 200 ] || die "$(tx '管理网页打不开（http://127.0.0.1:9090/login），看 /tmp/luyaz-web.log' 'the admin web does not open (http://127.0.0.1:9090/login); see /tmp/luyaz-web.log')"
-    web_verify || die "$(tx '后台鉴权检查没过（见上）——不要让设备带着开放的后台运行' 'the admin web login check failed (see above) -- do not leave the device running with an open admin web')"
+    _why=$(admin_problem)
+    [ -z "$_why" ] || admin_back "$_why"
+    prev_drop $ADMIN_BINS
     log "$(tx '高级后台: luyaz-web 已启动（:9090，procd 监督，鉴权三项已验证）' 'admin web: luyaz-web started (:9090, under procd, 3 login checks passed)')"
     # Wi-Fi 兜底看门狗和告警归哨兵，随 ui 装
     kit_record lweb
 }  # do_admin
 
 # ── ui 触屏界面 + 核心 luyaz-core + 哨兵 ──────────────────────────────
+ui_wait() { # 最多等 10 秒，界面和核心都起来就停
+    i=0
+    while [ $i -lt 10 ]; do
+        pidof luyaz-ui >/dev/null && pidof luyaz-core >/dev/null && break
+        sleep 1; i=$((i + 1))
+    done
+}
+
+ui_problem() { # 有问题就打印一句原因。核心没起来：重装（有旧版）时算问题；第一次装照旧只提醒（do_ui 后面）
+    if ! pidof luyaz-ui >/dev/null; then
+        tx 'ui 没起来，看 /tmp/luyaz-ui.log 和 /tmp/luyaz-sentinel.log' 'ui did not start; see /tmp/luyaz-ui.log and /tmp/luyaz-sentinel.log'
+    elif ! pidof luyaz-core >/dev/null && prev_have $UI_BINS; then
+        tx '核心 luyaz-core 没起来，看 /tmp/luyaz-core.log 和 logread' 'the core luyaz-core did not start; see /tmp/luyaz-core.log and logread'
+    fi
+}
+
+ui_back() { # <原因>：有旧版就把界面、哨兵、核心一起换回去再起一次，然后报错（1208-K1）
+    prev_have $UI_BINS || die "$1"
+    warn "$1"
+    log "$(tx '新版界面/核心没起来，界面、哨兵、核心一起换回装之前的版本' 'the new UI/core did not come up; putting the UI, sentinel and core from before this install back')"
+    owners_stop
+    /etc/init.d/luyaz-core stop >/dev/null 2>&1
+    killall -9 luyaz-ui luyaz-core 2>/dev/null
+    sleep 1
+    prev_restore $UI_BINS || die "$1$(tx '；换回旧版也失败（.prev-kit 还在，再跑一次装机包会再试）' '; going back also failed (the .prev-kit files are still there; running the kit again retries)')"
+    /etc/init.d/luyaz-core start
+    sentinel_start "$UI/luyaz-ui"
+    ui_wait
+    _ub=$(ui_problem)
+    [ -z "$_ub" ] || die "$1$(tx "；换回旧版之后也不正常：$_ub" "; after going back, it is not right either: $_ub")"
+    prev_drop $UI_BINS
+    die "$1$(tx '；已换回装之前的版本，屏幕和核心照常运行' '; went back to the version from before this install; the screen and the core run again')"
+}
+
 do_ui() {
     # the program, its fonts, ui.conf, the logos, the boot trace and the vendor UI's backup
     UI=/data/luyaz/ui
@@ -428,6 +521,7 @@ do_ui() {
     [ -x /etc/init.d/luyaz-core ] && /etc/init.d/luyaz-core stop >/dev/null 2>&1
     killall -9 luyaz-ui luyaz-core 2>/dev/null
     sleep 1   # 等被杀的进程真正退出
+    prev_keep $UI_BINS
     put "$P/ui/luyaz-ui" "$UI/luyaz-ui" 755
     mkdir -p /data/luyaz
     put "$P/luyaz-sentinel" /data/luyaz/luyaz-sentinel 755
@@ -468,13 +562,10 @@ do_ui() {
     rc_owner
     /etc/init.d/luyaz-core start
     sentinel_start "$UI/luyaz-ui"
-
-    i=0   # 最多等 10 秒
-    while [ $i -lt 10 ]; do   # 界面和核心都起来就停
-        pidof luyaz-ui >/dev/null && pidof luyaz-core >/dev/null && break
-        sleep 1; i=$((i + 1))   # 下一秒再看
-    done  # do_ui
-    pidof luyaz-ui >/dev/null || die "$(tx 'ui 没起来，看 /tmp/luyaz-ui.log 和 /tmp/luyaz-sentinel.log' 'ui did not start; see /tmp/luyaz-ui.log and /tmp/luyaz-sentinel.log')"
+    ui_wait
+    _why=$(ui_problem)
+    [ -z "$_why" ] || ui_back "$_why"
+    prev_drop $UI_BINS
     [ "$(pidof luyaz-ui | wc -w)" -le 1 ] || warn "$(tx '有不止一个触屏界面在跑' 'more than one touch UI is running')"
     svc_running luyaz-sentinel || warn "$(tx '哨兵没在 procd 下运行，看 /tmp/luyaz-sentinel.log 和 logread' 'the sentinel is not running under procd; see /tmp/luyaz-sentinel.log and logread')"
     pidof luyaz-core >/dev/null || warn "$(tx '核心 luyaz-core 没起来，屏幕会没有数据，看 /tmp/luyaz-core.log 和 logread' 'the core luyaz-core did not start, so the screen will have no data; see /tmp/luyaz-core.log and logread')"
@@ -735,16 +826,22 @@ kit_is_fresh() { [ "${KIT_FRESH:-0}" = 1 ] || [ ! -f "$PROG" ]; }
 # 要不要拍：新装，并且没有一份完整、没退回过的快照（第一次那份原样最有用，不拿后来的覆盖）
 snap_wanted() { kit_is_fresh || return 1; case "$(snap_state)" in pending) return 1 ;; esac; return 0; }
 
-space_check() { # 写任何东西之前：/data ≥ 载荷 + 2×快照 + 16 MB，/etc ≥ 2 MB
+space_check() { # 写任何东西之前：/data ≥ 载荷 + 旧版程序（.prev-kit）+ 2×快照 + 16 MB，/etc ≥ 2 MB
     _snapkb=0
     if snap_wanted; then _snapkb=$(kb_of $(snap_targets)); fi
     _pay=$(kb_of "$P")
+    _prevkb=0
+    _pb=""   # 只算这次点名的组件会留的旧版
+    case " ${COMPONENTS:-} " in *" admin "*) _pb="$_pb $ADMIN_BINS" ;; esac
+    case " ${COMPONENTS:-} " in *" ui "*) _pb="$_pb $UI_BINS" ;; esac
+    for _b in $_pb; do _prevkb=$((_prevkb + $(kb_of "$KR$_b"))); done
+    _pay=$((_pay + _prevkb))
     _need=$((_pay + 2 * _snapkb + 16384))
     _fd=${KIT_DF_DATA:-$(free_kb "$STATE")}
     _fe=${KIT_DF_ETC:-$(free_kb "$(dirname "$RC")")}
     case "$_fd" in '' | *[!0-9]*) die "$(tx "读不出 /data 剩余空间，这次什么都没装" "could not read the free space on /data; nothing was installed")" ;; esac
     case "$_fe" in '' | *[!0-9]*) die "$(tx "读不出 /etc 剩余空间，这次什么都没装" "could not read the free space on /etc; nothing was installed")" ;; esac
-    [ "$_fd" -ge "$_need" ] || die "$(tx "/data 剩 ${_fd} KB，要 ${_need} KB（载荷 ${_pay} + 2×快照 ${_snapkb} + 16 MB），这次什么都没装" "/data has ${_fd} KB free, needs ${_need} KB (payload ${_pay} + 2x snapshot ${_snapkb} + 16 MB); nothing was installed")"
+    [ "$_fd" -ge "$_need" ] || die "$(tx "/data 剩 ${_fd} KB，要 ${_need} KB（载荷和旧版程序 ${_pay} + 2×快照 ${_snapkb} + 16 MB），这次什么都没装" "/data has ${_fd} KB free, needs ${_need} KB (payload and previous programs ${_pay} + 2x snapshot ${_snapkb} + 16 MB); nothing was installed")"
     [ "$_fe" -ge 2048 ] || die "$(tx "/etc 剩 ${_fe} KB，要 2048 KB，这次什么都没装" "/etc has ${_fe} KB free, needs 2048 KB; nothing was installed")"
 }
 

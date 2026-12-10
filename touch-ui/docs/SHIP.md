@@ -540,3 +540,13 @@ v=4 的所有规则不变，另外只有 v=5 的日志可以写 `/etc/init.d/luy
 - `scripts/test/tree-fp/run.sh`：三个脚本对夹具得 `tree.expected`，空目录、链接、带 `|` 或换行的名字、fifo 结果一致。
 - `scripts/test/cross-repo/run.sh`（在主机上跑，容器里只有 /scripts 时跳过）：`SCRIPTS_FILES` ⊂ manager `onboard/build-kit.sh` 的脚本清单，
   清单里其余的只能是 luyaz-ship.sh、core-trial.sh、luyaz-recover.sh 或 `SCRIPTS_INITS` 的 init；touch 试跑的启动方式 = 起界面的方式；各组件的 state-files ⊂ `C_STATE_ALLOW`。
+
+## 全局安全模式（1209X-J1）
+
+`转正后自动退回` 只管转正观察期内的版本。观察期外 core / lweb / phone / audio / CHILL 把设备拖进开机循环时，由 `luyaz-recover.sh` 的 `safe_check` 兜底（在 `boot_watch` 之后跑）：
+
+- 每次开机往 `/data/luyaz/safe/boots` 记一行 `<boot_id> p`，并在后台起一个 `sleep 600`，到点把那行改成 `ok`（这次开机活过 10 分钟）。不改哨兵、不在 flash 上写周期心跳。
+- 下一次开机先给上一行定性：还是 `p` = 短命。这次开机是计划重启标记、原因码 1150/1152/1112/1155/1185 → `x`（不计）；这次 `boot_watch` 刚退回了版本 → `w`（不计）；其余 `s`（计数）。尾部连续 `s` ≥ 3（`ok` 清零，`x`/`w` 跳过）→ 写 `/data/luyaz/SAFE`（一行：时间 + 原因）并清空 boots。`boot_watch` 退满 `WATCH_MAX` 要人处理时直接写。`boot_watch` 退回不完整（`phase=failed`，有程序没换回）不直接写 SAFE（12-09 定）：那次开机照常记 `s`，循环还在就由连续计数进入。
+- SAFE 在时：`luyaz-core`、`luyaz-web`、`luyaz-phone`、`luyaz-audio`、`chill` 的 `start_service` 开头直接返回；`rc.local` 不改，dropbear、Tailscale、哨兵照常。屏幕归哨兵既有的跨开机计数。
+- 退出：删 `/data/luyaz/SAFE`（`tools/luyaz safe off`），下次开机恢复；要当场起，问过用户再 `/etc/init.d/<名字> start`。`tools/luyaz safe on` 手动进入。`doctor` 在 SAFE 开着时多一行 `safe`，`tools/luyaz safe status` 看 boots。
+- 坏的 boots 文件：不合格式的行忽略，写不进就不计数，不会卡开机。测试：`scripts/test/luyaz-safe-mode/run.sh`、`luyaz-recover.sh selftest`。

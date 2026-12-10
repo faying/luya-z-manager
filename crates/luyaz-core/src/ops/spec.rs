@@ -78,10 +78,12 @@ pub const DUAL_SIM: &str = "sim.dual";
 /// 值是 `wifi` 块展开成一层的键，密码只有指纹。
 pub const WIFI_MAIN: &str = "wifi.main";
 pub const WIFI_GUEST: &str = "wifi.guest";
+/// 射频工作模式（见 `ops::wifi_dev::radio`）：值 `{mode}`，`luyaz_wifi::modes` 的编号。
+pub const WIFI_RADIO: &str = "wifi.radio";
 
 /// Wi-Fi 的项（不影响上网：D40 的「别的写」、安全类写都不取消它）。
 pub fn is_wifi(item: &str) -> bool {
-    matches!(item, WIFI_MAIN | WIFI_GUEST)
+    matches!(item, WIFI_MAIN | WIFI_GUEST | WIFI_RADIO)
 }
 
 pub static SPECS: &[Spec] = &[
@@ -252,6 +254,18 @@ pub static SPECS: &[Spec] = &[
         params: apn_restore,
         deadline_ms: 90_000,
         deadline_env: "LUYAZ_DEADLINE_WIFI_MS",
+        confirm: Confirm::Wifi,
+        rollback_capability: RollbackCapability::Unsupported,
+        completion_evidence: CompletionEvidence::ApReadbackOnly,
+    },
+    Spec {
+        action: "wifi.radio_mode",
+        item: WIFI_RADIO,
+        normalize: super::wifi_dev::radio::check,
+        params: apn_restore,
+        // 比 `luyaz_wifi::switch::MAX_RUN` 长：切换自己失败自己退回，引擎只等结果
+        deadline_ms: 1_200_000,
+        deadline_env: "LUYAZ_DEADLINE_WIFI_RADIO_MS",
         confirm: Confirm::Wifi,
         rollback_capability: RollbackCapability::Unsupported,
         completion_evidence: CompletionEvidence::ApReadbackOnly,

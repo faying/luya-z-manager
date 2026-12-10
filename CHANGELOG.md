@@ -21,8 +21,317 @@ A Chinese copy is in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
 ## Unreleased
 
+- policy: `charge_hold` (not wired to any write yet): the judgement and transitions for a future charge hold (`qcom-battery restrict_*`, battery current near zero with the input on) next to the existing stop (vendor direct supply, input cut): level from the battery current, never from the nodes; engage before release; a failed hold falls back to the cut, never to charging; heat always uses the cut.
+- kit: re-installing admin or ui on a device that already has them keeps the previous `luyaz-web` / `luyaz-ui` / `luyaz-sentinel` / `luyaz-core` as `<file>.prev-kit`; when the new ones fail their checks (admin web does not start, open or pass the login check; UI does not start; on a re-install, core does not start) the kit puts the previous ones back, starts them again and then stops with an error that says so. A first install behaves as before. The space check counts the kept programs. Offline test `onboard/test/kit-prev.sh`.
+- kit: firmware from the FLY product line is looked up as region `FLY-CN` (FLY numbers its builds on its own: FLY B11 / B13 / B14 = internal B27 / B28 / B29), so a FLY build never borrows a ZTE CN entry.
+- kit: `build-kit.sh` refuses to pack scripts with Windows line endings; `.gitattributes` pins scripts to LF.
+- kit: offline test for the eSIM read step of `install.sh` (`onboard/test/kit-esim.sh`); no behaviour change.
+- esim bundle: `build-esim-bundle.sh` swaps the bundle and reads the card only under the card lock the core uses (`flock -n`, no wait: a busy card is said and the install stops); without flock on the device the card is not read.
+- mcp: `get_lost_found` (read-only: flags and counts, never the numbers, PIN or card identities) and `accept_my_cards` (act token; `current`, `next_30_min`, `stop_next_30_min`).
+- mcp: `get_location`, `get_location_history` (read-only) and `locate_now` (act token, changes nothing on the device).
 - sentinel: before the vendor UI or the explanation frame gets the screen, a backlight level the touch UI held dark and never lit again (`/tmp/luyaz/ui-bl-hold`) is written back (held to `max_brightness`; a marker without a level is only removed; a failed write keeps the marker). Skipped while a luyaz-ui still runs, so it never races that UI's own writes; with no marker nothing changes.
 - esim bundle: `qmi_uim_probe` gains `close <chan> [slot]`, `iccid [slot]` (card session 6/7; read-only check on u60g 11-16: session 7 is slot 2) and per-slot USIM for `apps`/`provision`; its usage line names `close <chan> [slot]`, and core closes by slot only when it sees that (an older probe would close on slot 1, so it does not). The kit reads the EID in both slots, and no longer uses `flock -w` (the device's busybox has no `-w`, so that read always came back empty).
+
+## lweb 1.77.6 — 2026-12-10
+
+- client details show the width this client got next to each link rate, e.g. 「↓ 1201 Mbps（80 MHz）」; the band row still shows the hotspot's width. Requires: core 1.135.0 (older core: the rates show without a width).
+
+## core 1.135.0 — 2026-12-10
+
+- a radio mode switch where neither the new mode nor the previous one comes back now tries 2.4 GHz alone last (the vendor switch path, never a hostapd of our own) and raises `wifi-mode-2g-only` (texted); when even that fails, `wifi-mode-down` (texted). Before, nothing was tried and nothing was raised. When 2.4 GHz is already on air after the failed roll back it is left as it is. The saved files are set aside as before. `wifi.radio_mode` may take up to 20 min (was 13).
+- a radio mode that came up logs the channel and width each AP serves on (a narrower width than the mode's is not a failure).
+- the 5 GHz channel guard takes hostapd's radar check (`state=DFS`, CAC) as starting, not down, for up to 150 s (a CAC on 52–64 takes 60 s; not yet seen on a device); an outage already counting keeps counting. `wifi_dfs` gains `cac`.
+- Wi-Fi clients gain `link_down_mhz` / `link_up_mhz` (the width of the tx / rx bitrate line), present only when read; `link_mhz` stays the wider one.
+
+## lweb 1.77.5 — 2026-12-10
+
+- on plain LTE the carriers list (home, band lock, cell lock) no longer shows the NR cell left over from 5G (the firmware keeps `nr_rsrp` after leaving 5G); the LTE serving cell is listed instead. NSA and SA unchanged.
+
+## core 1.134.0 — 2026-12-10
+
+- the data slot's signal (`sim.slots[].signal`) is the LTE reading on plain LTE, not the NR one left over from 5G.
+- Wi-Fi clients (`/api/netinfo` clients, `/api/network/clients` `wifi`) gain `link_mhz`, the width the client negotiated (from its own tx/rx bitrate lines; `width_mhz` stays the AP's width); present only when read.
+- the speed test reads the carrier count once more during the multi-connection download (first signal reading newer than the one at 2 s into the download) and the verdict's radio row counts the larger number: idle secondary carriers come up about a second into a download. New progress field `ca_loaded`; `radio` stays the reading at the start.
+- "share" (charge + internet) chosen automatically from a remembered choice is not switched when, with this U60 as USB host, a hub, a USB storage device or a network adapter (a `net/` interface; B31 has r8152, ax88179, aqc111, cdc_ether and cdc_ncm built in) is attached; a choice made by hand is not blocked.
+- doctor row `ipa-txq` "Cellular data path": how many times this boot the cellular data netdev's tx queue stalled (`NETDEV WATCHDOG: rmnet_ipa0 … timed out`, counted by the kernel in `tx_timeout`); shown only when it happened. Informational.
+
+## core 1.133.2 — 2026-12-09
+
+- registration recovery follow-ups: network codes compare by number everywhere (key.log and nwinfo give Telcel as `33420`, the operator search and the modem as `334020`; they used to count as two networks), and `AT+COPS=1` uses the spelling of the last operator search when it has the network (12-07: `334020` registered), else the ledger's code as it is (no guessed padding: nwinfo reads Movistar as MNC 3 while the search has `334030`). The next boot's write-back waits for a readable selection instead of giving up for the boot, and waits up to 30 s for the read-back (was 3 s). The pinned "still not back on automatic" notice comes down once it is back. `COPS=0` goes to the same AT port and lock as the manual command. Tests: lost during the stay, the eSIM/APN/search gates, a #11 tried again after the identity changes.
+
+## core 1.133.1 — 2026-12-09
+
+- a round of the registration recovery that carried AcT 7 (refused with #27) but that the modem never took (the `COPS=1` failed, was refused or not answered, so the selection stayed automatic) now still puts the mode preference back: the `COPS=0` the round always sends widens an automatic selection to `TCHGWL_5G` (u60g 12-09), and only `Only_LTE` used to count as the round's doing for AcT 7. `TCHGWL_5G` now counts for every round. See `docs/designs/reg-recovery.md` §3b.
+
+## core 1.133.0 — 2026-12-09
+
+- a manual network that has no service (or only restricted service) for 10 minutes in a row is given up: back to automatic selection, the mode preference put back and read back (12-05 Mexico: the manual pick left `Only_LTE`, 15 hours without service). The original preference is saved in `/data/luyaz/core/manual-pref.json` before a manual register (only from automatic; a second pick keeps the first) and written back after every way to automatic: a failed guard, "back to automatic", a restart, the watch; nwinfo is waited for (≤ 60 s), a preference that does not read back after two writes is pinned as a notice. A call, an eSIM job, an APN trial, a roaming round or a search restarts the 10 minutes. See `docs/designs/reg-recovery.md` §3d.
+
+## lweb 1.77.4 — 2026-12-09
+
+- Home and signal page on 3G/2G: the last LTE readings the firmware keeps are no longer shown as a live LTE carrier (it said "1 LTE carrier" and RSRP −125 under "Signal good" while on WCDMA). RSRP, RSRQ and SINR say "Not reported on 3G", the carrier tile "No carriers on 3G"; band and cell lock pages see no carrier either.
+- Home header: the operator mark goes with the network name next to it only when both name the same operator. While moving between networks the firmware's registered network and network name can differ for a while (Telcel mark over "Movistar"); then only the name shows.
+
+## touch 1.42.5 — 2026-12-09
+
+- Radio mode: the two MLO modes say "Not verified yet" instead of "Not on this device", still greyed out; a tap says MLO is not verified on this device yet. Why: only 2.4+5 GHz was tried, once (the second link did not come up), 2.4+6 GHz never was, and the chip and the vendor software both have an MLO start path.
+
+## lweb 1.77.3 — 2026-12-09
+
+- Radio mode: the two MLO modes are marked "not verified yet", and the note and the refusal say the same; they still can't be picked, and the core still refuses them.
+
+## touch 1.42.4 — 2026-12-09
+
+- 管理网页 in English is "Web admin" (glossary).
+
+## lweb 1.77.2 — 2026-12-09
+
+- the version list names luyaz-web "Web admin" (glossary: web admin, capitalised when it stands alone).
+
+## core 1.132.1 — 2026-12-09
+
+- doctor shows the safe-mode row for any `/data/luyaz/SAFE` the inits would obey (`[ -e ]`), including a directory or an unreadable file; before, only a readable file gave the row. The 管理网页 alert word is "Web admin crash" (glossary).
+
+## core 1.132.0 — 2026-12-09
+
+- doctor shows `safe-mode` first while `/data/luyaz/SAFE` exists (J1 global safe mode: when it was entered and why).
+
+## scripts 1.15.0 — 2026-12-09
+
+- global safe mode (1209X-J1). `luyaz-recover.sh` counts unasked short boots (a boot that did not live 10 minutes; planned reboots and reason codes 1150/1152/1112/1155/1185 are not counted, and neither is the boot where the auto-rollback acted); 3 in a row, or the auto-rollback giving up after `WATCH_MAX` versions, write `/data/luyaz/SAFE`. While it exists the inits of `luyaz-core`, `luyaz-web`, `luyaz-phone`, `luyaz-audio` and `chill` start nothing; stock services, SSH, Tailscale and the sentinel run as usual, `rc.local` is untouched. The owner leaves it by deleting the file (`tools/luyaz safe on|off|status`). `luyaz-recover.sh` replacement and the init files need the usual step of their own (ask first). `doctor` shows a `safe` row while it is on.
+
+## scripts 1.14.0 — 2026-12-09
+
+- `rpc-acl.sh` checks the same 11 methods.
+- cross-repo test reads the core from `crates/luyaz-core` (data-service is gone) and the headline table from `DESIGN.zh-CN.md`; on a manager checkout a missing file is a FAIL, not a silent skip.
+
+## core 1.131.0 — 2026-12-09
+
+- doctor `phonehome` is a warning when TR-069 is on with an ACS set, or MQTT reporting is on and its client runs; the stock idle state stays ok.
+- doctor `rpc-acl` asks rpcd about 11 `zwrt_mc.device.manager` methods instead of 6 (adds `adb_switch_no_login`, `device_reset`, `set_device_info`, `device_restore_proc`, `device_resest_backuprestore_proc`: not anonymous in the B31 ACL, but a firmware that opens them now shows).
+- new doctor row `lan-ipv6`: with CHILL installed and IPv6 on br-lan, a warning (no `lan-ipv6-off` flag: a client with its own DNS goes around CHILL and the AI gate over IPv6, and how to turn it off; flag set but still on: the core is not turning it off). The default is not changed.
+
+## core 1.130.0 — 2026-12-09
+
+- Doctor: while Wi-Fi broadcasts, its row names each AP's band and actual width (e.g. "Broadcasting · 2.4G 40 MHz · 6G 320 MHz"); an AP running narrower than set says both ("5G set 160, running 80 MHz": what 5 GHz's automatic channel does when it does not get 160). The band comes from the core's wifi block, so it is right after a radio mode change; the actual width from `iw dev <if> info` (`DOC_IW` overrides). Informational only: it never makes the row a warning, and with no answer from the core or `iw` the row says "Broadcasting" as before.
+
+## core 1.129.2 — 2026-12-09
+
+- Radio modes: after the new mode comes up the settings are read again; when they are not the mode, it is planned again from what is there and switched once more. Why: band steering going from on to off (2.4+5 one name -> any 6 GHz mode) makes the vendor daemon rename the second network `<name>_5G`, so "one name" came up as two names (u60g, from the touchscreen, 3 of 3); on the second round band steering is already off and nothing is renamed.
+
+## lweb 1.77.1 — 2026-12-09
+
+- The "6 GHz only" dialog no longer says the touchscreen can't change the radio mode: since touch 1.42 the Wi-Fi page has "Radio mode".
+
+## touch 1.42.3 — 2026-12-09
+
+- Radio mode: a switch that ends while the screen is asleep (a revert takes minutes) still shows its result on the row when the screen wakes; the result's few seconds count from then. The switch is also judged after the transaction list is read, so a target read back while the core is still verifying is not called done early. Requires: core 1.129.0.
+
+## touch 1.42.2 — 2026-12-09
+
+- Radio mode: when the core's transaction ends on a mode that is neither the one asked for nor the one it was in (something else changed Wi-Fi meanwhile), the row says "Not changed: the mode was changed elsewhere" instead of "put back". Requires: core 1.129.0.
+
+## touch 1.42.1 — 2026-12-09
+
+- Radio mode list: the transaction row under the status bar ("Confirming · 1:23", "Changed elsewhere") no longer sits on top of the list's title and first mode while the list is open. Requires: core 1.129.0.
+
+## touch 1.42.0 — 2026-12-09
+
+- Wi-Fi page: a "Radio mode" row in the Hotspot card shows the current mode (the ten modes of core 1.129.0; "Custom" when the core reports `custom`). Tapping it opens a list with the current mode marked; the two Wi-Fi 7 MLO modes are greyed, say "Not on this device" and send nothing. Picking another mode asks first: Wi-Fi restarts and connected devices drop for about 20–60 seconds, the device puts the old mode back by itself if the new one does not start; a 6 GHz mode adds "6 GHz uses WPA3 only; devices without 6 GHz don't see it", a single-band mode adds "devices that only support other bands can't connect". Confirming sends `wifi.radio_mode`; the row says "Switching…" until the core reads the target back ("Changed"), and "Not changed, put back" when the core reverted it (or "did not accept it"); no answer in 5 minutes says so and points to the change log. Tapping the current mode says it is already in it; another Wi-Fi change running says to wait; Wi-Fi off says to turn it on first (the core's own refusal). Requires: core 1.129.0 (an older core reports no mode and the list says it cannot read it).
+
+## touch 1.41.0 — 2026-12-09
+
+- Wi-Fi page: the band switches and the channel row are named by the band each radio is really on (2.4G / 5G / 6G band; 2.4G / 5G / 6G channel), read from the core `wifi` block, so a 2.4+6 GHz unit says "2.4G band / 6G band" and "6G channel" (a 6 GHz or 2.4 GHz channel shows the uci channel and width; 5 GHz in the second radio keeps the DFS guard reading). In a single-band mode (2.4, 5 or 6 GHz alone) the second switch is greyed, says "Not used in this mode", cannot be tapped, the master and first switch write only the first radio, and the channel row shows the first radio's. Requires: core 1.129.0 (an older core has no band fields and the page reads 2.4G / 5G as before).
+
+## core 1.129.1 — 2026-12-09
+
+- Radio modes: leaving "5+6 GHz together" gives 6 GHz its 320 MHz back (the 160 was that mode's, not a choice; on u60g a switch back to 2.4+6 stayed at 160). A width picked on 2.4+6 stays.
+- The vendor Wi-Fi switch (`zwrt_wlan set`, `wifi_set_notify`) answers with nothing when it takes the call; no longer logged as a failure.
+
+## lweb 1.77.0 — 2026-12-09
+
+- The Wi-Fi page gains "Radio mode": the ten modes as listed, the two MLO ones marked not supported on this device and not pickable. A switch goes through a dialog (devices drop for about 20–60 s, the device goes back by itself when the new mode does not start, 6 GHz is WPA3 only, guests go off) and is followed as a transaction. The two networks are titled by the band their radio is on (2.4 / 5 / 6 GHz); on 6 GHz the channels are the PSC ones, widths go to 320 MHz (160 beside 5 GHz) and security is WPA3 only. Requires: core 1.129.0 (an older core does not report the mode and the section is not shown).
+
+## core 1.129.0 — 2026-12-09
+
+- New transaction `wifi.radio_mode` (item `wifi.radio`, value `{mode}`): 2.4+5 one name / two names, 2.4+6 one name / two names, 5+6 together, 5, 6 or 2.4 GHz only. With the vendor Wi-Fi off (driver unloaded) it writes `wireless` and both driver ini copies (`/etc/misc/wifi/`, `/data/vendor/wifi/`; each original kept once as `wifi-ini.*.orig`), switches on and waits for the expected APs to be ENABLED; two tries, then the `wireless` and ini saved before the switch go back. The save is `/data/luyaz/core/radio-switch/`: a core stopped mid-switch, or a reboot, rolls back on start; when neither side comes up it is renamed `radio-failed/` and left. `wlan0` is on in every mode (2.4 GHz off alone stops all Wi-Fi). 6 GHz modes always run `lbd=0` (vendor band steering copies 2.4 GHz's security over and 6 GHz does not start); the 5 GHz DFS ini values follow the channel. The two MLO modes are refused (measured on u60g 12-09: the vendor scripts do not start them, and a failed try leaves Wi-Fi stuck).
+- The Wi-Fi block's two radios carry `band` (`2g`/`5g`/`6g`) and the block reports `radio_mode`; the Wi-Fi share list takes `band` from the radio (a 6 GHz network is no longer called 5G). `wifi.settings` takes only WPA3, PSC channels and widths up to 320 on 6 GHz, and no 320 elsewhere.
+- The 5 GHz channel guard only runs while the second radio is on 5 GHz, and forgets a remembered fallback when the mode moves it (it took 6 GHz ch37 at 320 MHz for DFS and after 90 s wrote ch36/EHT80).
+- The layout guard reasons by radio: the first radio off with the second on is still refused; guests only run on the stock 2.4+5 layout.
+
+## lweb 1.76.0 — 2026-12-09
+
+- CHILL page, Device bypass, goes by device: switching on a device with a MAC bypasses it by MAC and moves its old by-IP entry over; a row bypassed only by IP says "by IP"; the stale warning now says the device can't be found and suggests switching it on again; the note says a device using this router's DNS still reaches sites by name through CHILL. Requires: core 1.128.0 (an older core ignores `macs`, and the readback reports it as not applied).
+
+## core 1.128.0 — 2026-12-09
+
+- on start, first sends SIGTERM to any `ubus listen` a previous core left behind (parent is init, last argument `luyaz_listen_probe`) and logs one line. Why: exec of `ubus` changes SELinux domain (`sys.subj` → `ubus.subj`), which clears `PR_SET_PDEATHSIG`, so after a SIGKILL or abort of the core it stayed around.
+- `/api/services/chill/bypass` gains `macs`; a PUT may carry `ips`, `macs` or both, and a list it leaves out stays as it is (older pages and scenarios send only `ips`); MACs are checked and lowercased, and while CHILL runs the elements of `inet chillbyp` are replaced in one go. `stale` is now worked out by core (bypassed IPs on br-lan's subnet with no lease and no neighbour entry); it used to come from chill.state's `bypass_stale`, which was always `[]`, so the warning never showed. Requires: chill 1.5.0 (an older chill.sh has no such table; the MAC list takes effect once the new script runs).
+
+## chill 1.5.0 — 2026-12-09
+
+- the template turns on mihomo's own time sync (`ntp`, `ntp.aliyun.com`, every 30 minutes, `write-to-system: false`, so the system clock is left alone): the device epoch runs 8 hours ahead of real UTC, so by their protocols' time windows, nodes that put a timestamp in the handshake (SS2022, VMess, REALITY) are expected to fail as a whole (no such node has actually been run); mihomo keeps running when the time server can't be reached; today's anytls / ss-aead nodes are not affected.
+- per-device (MAC) bypass: the `CHILL_BYPASS_MAC` list goes into the set of nft table `inet chillbyp`, which sets bit `0x2000000`; rule 8996 sends it to the main table, so a device that takes a new IP address stays bypassed. Changing the list only swaps the set's elements: no reload, no dropped connections. The per-IP `CHILL_BYPASS_IP` stays (for sources behind another router or on the tailnet). New rule 8995: LAN packets to the fake-ip range (198.18.0.0/16) always enter the TUN, so a bypassed device that asks this router for DNS and gets a fake address still connects (its connections by name still go through CHILL).
+
+## core 1.127.0 — 2026-12-07
+
+- `sms.send_raw` tells a definite refusal (the firmware said no, command status 2, or the call never reached `zwrt_wms`) from an unknown result (ubus timed out or broke off, or no final status in 10 s): the unknown one now answers `ok` with `status: "unknown"` instead of a failure, and the send call is still made once. Which ubus errors count as "never reached" is a fixed list (not found, invalid argument/command, method not found, permission denied, skipped, and the CLI's same exit codes). The change log lists such a send as 「结果未知」 (amber), not 「已改」.
+
+## lweb 1.75.0 — 2026-12-07
+
+- sending an SMS from /sms/compose: when the core can't tell whether it went out (`status: "unknown"`, or no reply in 40 s) the page says 「结果未知：…可能已经发出。先到短信页看「已发送」…」 (amber) and empties the form, instead of 「没有生效」 with the text left in place, which invited a second paid send. With an older core it behaves as before (that core reports these as failures).
+
+## core 1.126.2 — 2026-12-07
+
+- the touch logo and operator name tables also know Movistar Mexico as 334-003.
+
+## lweb 1.74.1 — 2026-12-07
+
+- Movistar Mexico gets its logo: the network broadcasts the 2-digit MNC "03" (reported as 334-003), not the 030 the table had, so the home page showed the letter badge.
+
+## lweb 1.74.0, touch 1.40.0 — 2026-12-06
+
+- touch, 运营商选择 page: the same 「被拒记录」 card under 手动选网 (up to 6 rows of the SIM in now), read every 20 s only while the page is on screen; hidden with an older core.
+- Mobile network page: a 「Refused by networks」 section lists the networks that turned down the SIM in now (from core 1.121.0's registration rejects ledger): network, radio, the cause in words, how many times, when, and whether it was before the last restart. Read only; with an older core the section is not shown.
+
+## core 1.126.1 — 2026-12-07
+
+- registration recovery waits 25 s (was 8 s) for the answer to `AT+COPS=1,…`: on 12-07 Telcel answered OK after 23.8 s when chosen by hand over Movistar. At 8 s the try read as unanswered and the AT port was left marked stuck, so the `COPS=0` after it had to wait for the late answer.
+
+## core 1.126.0 — 2026-12-07
+
+- registration recovery on **restricted or no service goes round every network, like a phone** (12-06 owner: after one network refuses, the U60 stopped trying the others; `docs/designs/reg-recovery.md` §3c): instead of only the network that last served the card, one network per round, a round every 15 minutes (48 a day at most): first the networks this identity had service on, then the ones seen that did not refuse it (the last operator search, temporary refusals, other identities' refusals), then the ones that refused it, the one it sits on included (#14/#11 too; each such network at most once an hour; #27 only in the LTE form when the mode preference can be put back). Networks never tried go first, then the one tried longest ago. Each try and its way back are as before (`AT+COPS=1,2,"<plmn>"`, then automatic and the owner's preference). Weak service keeps its own rule (three a day).
+
+## core 1.125.0 — 2026-12-07
+
+- AI gate: the geo database is one source asked in turn — ipinfo.io, then ipwho.is, then api.country.is — until one gives a country for the address the AI edges saw. On 12-06 ipinfo answered 429 (rate limited) from CMI roaming in Mexico; with the edges alone counting once, every lookup was "unknown" and AI stayed blocked. Still two independent sources must agree.
+
+## core 1.124.0 — 2026-12-06
+
+- AI gate keeps **the last answer for a day**: a redial (new address), a reboot or a strict ↔ floor switch used to drop the gate's verdict, so AI stayed blocked until the lookups came back clean — minutes on a weak link. The last definite answer is now kept in `/data/chill/ai-last.json` (a salted hash of the IMSI, the serving MCC, the countries the answers gave), carried over to the new route at once and asked again in the background (after a new route and every 3 hours, never faster than the retry back-off). An inconclusive answer changes nothing; a definite elsewhere still blocks. Another SIM identity or another serving country is asked first, as before. Across a reboot it is only used once the sentinel says the clock has settled. chill.sh is unchanged (the core writes the verdict line for the new route).
+
+## core 1.123.0 — 2026-12-06
+
+- registration recovery also on **restricted or no service** (`docs/designs/reg-recovery.md` §3c): the rejects ledger now also notes which networks gave each SIM identity service (`served`, weak counts; 50 kept, rewritten at most hourly). After 10 minutes of restricted or no service — only when the outage is known not to be expected (SIM present, not airplane, data on, roaming allowed while roaming) and the identity is fully read — the core tries the network this identity last had service on (not the one it sits on, within 14 days, not refused for good since) with `AT+COPS=1,2,"<plmn>"`, then goes back to automatic and the owner's mode preference exactly as on a weak network (same marker, budget and switch). Without such a network it falls back to the refusals as before. Why: on 12-05/06 the main unit sat about 12 hours on Telcel (334-20) with restricted service after Telcel had refused the card's data (#14), while Movistar (334-03) served the same card; the stock data state stayed "connected" and nothing moved it until a manual restart.
+
+## core 1.122.0 — 2026-12-06
+
+- registration recovery (`docs/designs/reg-recovery.md` §3): on a **weak** network (service, but 3G/2G, or LTE/NR RSRP ≤ −115 dBm / SINR ≤ −5 dB, for 10 minutes) the core tries one network the rejects ledger says is worth it with `AT+COPS=1,2,"<plmn>"` (AcT 7 only after a #27), waits up to 90 s for the registration, stays 2 minutes, then `AT+COPS=0` and writes the owner's mode preference (`net_select`) back and reads it back. Every way out does the same (registered, refused, timeout, AT trouble, a call, a person); the marker `/data/luyaz/core/reg-trial.json` is on disk before the modem is touched, so a restart or a stuck port is put back by the next look (30 s), and no new try starts meanwhile. Never with no service or restricted service, in a call, during an eSIM job, an APN trial or a search, in the owner's manual selection, or within 10 minutes of a person's write. Budget: one per network per 30 minutes, three a day (in `reg-rejects.json`); switch `{"reg": false}` in `roam-guard.json` (no field = on, an unreadable file = off). A preference that can't be written back (the stock selection dropped the write) is told in a pinned notice, no further try this boot that needs it, and the next boot sets it once more. `GET /api/netinfo/reg-rejects` adds `last_try`. While a try runs the card watcher and the roaming guard keep off.
+- the roaming guard's switch keeps the other fields of `roam-guard.json` (it rewrote the file with `auto` only, which would have dropped `reg`).
+
+## core 1.121.0 — 2026-12-06
+
+- registration rejects ledger (read only): once a minute the core reads the modem's new `reject info` lines in `/data/logfs/key.log` (and `.0`) and keeps them per SIM identity × network × radio in `/data/luyaz/core/reg-rejects.json` (200 rows). `GET /api/netinfo/reg-rejects` lists them with the cause in words; only the ICCID's last four digits go out. Lines already in the log at the first scan are not filed (their age is unknown). Nothing is written to the modem.
+
+## core 1.120.1 — 2026-12-06
+
+- the eSIM switch's internet check after data is back uses the same source as the recheck (a global address, else the carrier-NAT IPv4). On an IPv4-only APN it said `skipped` before; now it probes. Read-only either way: it only fills `net_check`.
+- the doctor's 「推送密钥档」 row says when a key file is a link or not a plain file, instead of reporting its 777 and owner.
+
+## core 1.120.0, phone 1.34.0 — 2026-12-06
+
+- core: doctor has a 「推送密钥档」 row: luyaz-phone's pairing, identity and APNs key files must be 0600 and owned by the phone user (group/other bits or another owner is a warning, naming the files). No row without the phone state dir.
+- core: the recheck after an approved change and roam guard's bound check fall back to the carrier-NAT IPv4 (10.x, 100.64/10) when the cellular interface has no global address, as device location already does. On an IPv4-only APN (common when roaming) they used to get no answer; with a global IPv6 present nothing changes.
+- phone: SMS pushes no longer say in clear whether the message holds a code or which U60 sent it: `aps.category` is always `SMS` and there is no `thread-id`; the App's notification extension already sets `SMS_CODE` and the grouping after decrypting. Voicemail, call outcome and phone-line pushes drop the clear `thread-id` too (App 12-06 groups them by the sealed `u60id`).
+
+## core 1.119.2 — 2026-12-06
+
+- the card lock wait is now bounded (60 s). If another process (kit, manual lpac) holds the lock longer, the call answers "card busy" like any other held card instead of waiting forever; one log line says it gave up.
+
+## core 1.119.1, lweb 1.73.1, touch 1.39.1 — 2026-12-06
+
+- core: Lost & Found follow-ups: the forwarder's direct ubus read now masks `LZ <word> <pin>` texts like `sms.list_after` does; sent copies and drafts (tags 2-4) with `LZ ` are masked only (no PIN check, no count, no queue); only a known verb (WHERE/OFF/LOST/FLASH) is echoed in the mask; "this is my card" with no baseline and no recognised card no longer makes an empty baseline; a stranger-card warning waiting for data is dropped if the owner accepted the card meanwhile; lost mode switched off while a fix was running no longer texts that fix.
+- lweb: tests for the Lost & Found agent routes (read token 403, act token passes), the lost-mode confirm on the settings page and the escaped contact words.
+- touch: the lost screen stays on top of sheets and menus opened later, and shows all 120 characters of the owner's words (cuts fall on character boundaries).
+
+## core 1.119.0, lweb 1.73.0, touch 1.39.0 — 2026-12-06
+
+- core: Lost & Found phase 3, lost mode (`lost.rs`, `lost_run.rs`): state `off`/`lost` in `/data/luyaz/core/lost.json` (kept over reboots); on from the admin web, the agent, `LZ LOST <pin>` or a stranger's-card warning left standing 10 minutes (only when Lost & Found is set up); off from the web, the agent or `LZ OFF <pin>`, never from the touch screen; `LZ FLASH <pin>` flashes the touch screen for 10 s. While lost: a fix every 15 minutes (60 on roaming, not counted against the web/MCP allowance), the listed numbers are texted only when the place moved beyond the error circle (at most 4 an hour, none while roaming), history entries carry the lost-mode segment `seg`; the owner's words for the lost screen are set with `POST /api/lostfound/contact`; `GET /api/lostfound/screen` is what the touch screen reads. Nothing runs or wakes while not lost.
+- lweb: settings page 「找回与防盗」 gets lost mode (turn on with an inline confirm, turn off, the owner's words for the lost screen, 120 characters / 3 lines); the location page draws a track of the running lost-mode segment only; agent API `POST /agent-api/lostfound/lost`, MCP `set_lost_mode` (act token) and `get_lost_found` shows `lost_mode`.
+- touch: the lost screen 「此设备已遗失」 with the owner's words covers everything while the core says the device is lost, with no way out from the screen; a tap (or `LZ FLASH`) flashes the screen for 10 s. The screen only reads the state (`GET /v2/api/lostfound/screen`).
+
+## core 1.118.0, lweb 1.72.0, phone 1.33.0 — 2026-12-05
+
+- core: Lost & Found phase 2. SMS passphrase: `LZ WHERE <pin>` texts the location back, `LZ OFF <pin>` accepts the cards in the slots and clears the warning (case and width loose; only listed numbers; 5 wrong PINs lock it for an hour, unlisted numbers are not counted; a command runs once, not when over 10 minutes old; 4 replies an hour; no reply SMS while roaming, an `lost-cmd` alert instead). The PIN is never stored (salted hash) and never shows: a message starting `LZ ` is screened where SMS text leaves `sms.list_after`, so the journal, sms-forward, plugins and the web list only see `LZ WHERE [PIN 正确]` (the `sms_list` block masks it too). Stranger's card: a card whose identity (`eid:` for the owner's eUICC, `plain:<ICCID>`) is not in `known-cards.json` (made from the cards in the slots once every one is identified) is located once (`sim_swap`), texted to the listed numbers with the position (not while the card roams) and raised as `lost-sim-swap`; `sim-changed` now waits up to 5 minutes for the card's identity (a stranger replaces it; unknown after that sends it as before, marked unconfirmed). 「These are my cards」 and 「accept cards inserted in the next 30 minutes」 (`/api/lostfound/*`). An alert left 10 minutes is only recorded as `lost_pending` (lost mode is phase 3).
+- lweb: Settings has a Lost & Found section: numbers, PIN (never shown again), 「These are my cards」, 「For 30 minutes」. Requires: core with `/api/lostfound`.
+- phone: a key pressed in a call now gets an answer. The `welcome` carries `dtmf_ack`=1; an App that says `dtmf_ack` in its hello `caps` gets a `dtmf_result` frame per `dtmf` (`cid`, its `n`, `ok`, and on failure `why`: `no_bridge` / `not_active` / `failed` / `invalid`). Connections that did not ask get nothing, as before. The call log counts the keys that went through (`keys`, a number only, never which keys); `calls` pages carry it when above 0.
+
+## core 1.117.0, lweb 1.71.0, touch 1.38.0 — 2026-12-05
+
+- core: an eSIM switch may carry `expect_enabled` (the ICCID the asking screen saw enabled, `""` for none). luyaz-esim reads the card's profile list before doing anything; when it no longer matches, the job ends with error reason `state_changed` and nothing is sent to the card. Without the key nothing changes. The shared job word stays silent for it, as for `cancelled` (1117-E4).
+- lweb: an eSIM switch sends the profile its confirm showed as enabled; a switch refused because the card changed elsewhere says so and asks to look at the list again.
+- touch: an eSIM switch sends the profile the screen showed as enabled; when the card changed elsewhere first, the screen says nothing was switched. The `en.tsv` table gains the 31 rows that were only in `en.inc`.
+
+## core 1.116.0, lweb 1.70.0 (chill 1.4.0) — 2026-12-05
+
+- core: the AI gate's manual allow: `POST /api/services/chill/ai-gate/allow` writes a `manual` line to `/tmp/chill.ai-ok` (this boot, this cellular link, at most 12 h; a redial, another SIM, a reboot or a gate mode change ends it) and the gate opens within its 5 s tick without asking or overwriting it; `DELETE` takes it back. Refused (409) while the gate is off, AI is not going straight out of the cellular link (through 🤖 AI or GLOBAL), the gate is already open (a stale confirm never swaps a checked verdict for an unchecked one), there is no cellular route, or in floor mode every lookup agreed the exit is where AI is not served. `services.chill.ai_gate` gains `manual` and `manual_left`. Not a scenario action. Requires: chill 1.4.0 (an older chill.sh closes the gate again at its minute tick in direct mode).
+- lweb: the home CHILL card's AI gate line offers 「这条连线手动放行」 while AI is blocked going straight out of the cellular link (inline confirm saying what it costs), then says 「这条连线已手动放行（还剩 N 小时）」 with 「取消放行」.
+- lweb: Device Location: with no result yet, 「Open in Google Maps」 is hidden (it had no link) and a first lookup Google refused still offers 「Change the key ›」; a failed lookup shows the serving cell it saw (radio, MCC, MNC, cell ID) under the reason; when the core never finishes a job the page stops following it after 75 s (「Location timed out」, the button works again; pressing joins the job if it still runs). e2e covers a reused result, 「Show 20 more」 up to 50, the new-result dot and the timeout; the agent-api test covers `/agent-api/location/history`.
+- chill: `ai_ok_direct` takes the core's `manual` line in both gate modes (same boot, link and deadline checks).
+
+## core 1.115.0, lweb 1.69.0, touch 1.37.0, scripts 1.13.0 — 2026-12-05
+
+- core: cellular passport: `/data/luyaz/core/passport.json` (only `longterm/passport.rs` writes it, Durable) keeps every country the device landed in and every operator it served on, with main serving bands (SA = NR band, otherwise the LTE/WCDMA band, written `B3` / `n78`) and first/last dates; `GET /v2/passport` reads it with hours and drops from `places.json`. The file carries a device mark (first 12 hex of sha256 of the IMEI) and is not written before the IMEI is read; a restored copy arrives as `passport.json.incoming` and is taken only on the device it came from; a corrupt file is moved aside and rebuilt, a file from a newer core is never overwritten; caps 300 countries, 500 operators, 32 bands each (full = nothing new, nothing dropped); with the clock untrusted no date is written. Started from `places.json` (no stamp for countries already there).
+- core: landing (`/v2/usage/landing`) fixed: the country is judged every round, also without a traffic reading or a trusted clock; a round without a country or with stale data (same sequence number) breaks the three-round count; a failed traffic read keeps the baseline (100 MB, failed, 110 MB = 10 MB, not 110). New `first`: the first time in this country since the passport began; a replay after a restart gives the same answer.
+- core: `GET /v2/api/wifi/share` (loopback only, anything else 403): the four APs without passwords, each with whether it can be shared and why not (`wifi_off`, `radio_off`, `off`, `unsupported_encryption`, `no_password`, `applying` = settings written in the last 60 s, `not_running`), a settings fingerprint `rev` and a `qr` id shared by APs that make the same QR. `?ap=<id>` rechecks and returns the `WIFI:` string (built in the core, escaped) and the password; an open network never returns one. The log names the AP, never the password.
+- lweb: 护照 / Passport page (`/passport`, under Charts after Usage): how many countries and operators, the latest stamp, since when; countries newest first, each opening to its operators with bands, hours and drops; flags as emoji. The landing card says 「第一次来日本 · 护照 ›」 the first time in a country.
+- touch: one long press for the whole screen: 0.5 s, its release is not a tap, moving more than 10 px cancels (SMS rows moved to it: 0.4 → 0.5 s). Holding Home's Wi-Fi cell opens 扫码连接: one row per QR, a two-step confirm, then a QR on white with the name and the password for 30 s (「再 30 秒」); it closes on the countdown, a tap outside, the screen going dark or the network's settings changing, and forgets the password and QR. The fb dump, `--texts` and `--png` leave them out. The landing line says 「第一次来」.
+- scripts: config-backup.sh backs up the passport and restores it as `passport.json.incoming` (the core takes it only on the device it came from).
+
+## core 1.114.0, lweb 1.68.2 (chill 1.3.0) — 2026-12-05
+
+- core: device location in the mainland (serving cell MCC 460) goes only through CHILL. When CHILL is not running (idle pause, paused or switched off; not when it gave up) the job wakes it with a 90 s lease (`/tmp/chill.wake.v2`) while Wi-Fi is scanned, waits up to 20 s for its mixed port, and puts it back afterwards (switched off again unless switched on meanwhile). The idle pause counts a running wake lease as somebody. Two new reasons: `chill_off` (CHILL would not start) and `chill_nodes` (it ran, nothing came back through it). Abroad nothing changes and CHILL is never woken. The cellular fallback path now binds a carrier-NAT address (10.x): it used to accept only public ones, so it never ran on either device; `|` in its request line is encoded.
+- chill: honours the core's wake lease (`/tmp/chill.wake.v2`): while it runs, mihomo is started even when switched off, paused or idle-paused (not after giving up); when it lapses CHILL goes back to how it was. Switched off is logged once instead of every 5 s.
+- lweb: Device Location names the two new reasons.
+
+## lweb 1.68.1 — 2026-12-05
+
+- Device Location: a long address in recent places no longer widens the page on a phone (it is cut with …), and the sections have their spacing back.
+
+## core 1.113.1 — 2026-12-05
+
+- device location says why a request to Google got no answer in its log (the key cut out), and `<core> locate-probe` asks Google once over each route (CHILL proxy, cellular-bound, direct) with the kept key and prints what each answered.
+
+## lweb 1.68.0 — 2026-12-05
+
+- Device Location redone (Design Review 12-05): the address, the map and the buttons in one card, shown at once from the last result and located again only when it is over 5 minutes old; progress on the button; a failure keeps the old result greyed with the reason and its time; recent places (5, then 20 more, up to 50; a row switches the whole card, "Back to latest"); details; the key at the bottom (Google checks it before it is kept). The map is grey in both themes (no map-type or fullscreen buttons). The browser no longer calls Google Geolocation or Geocoding; it only draws the map. `/agent-api/location`, `/agent-api/location/history` (read) and `POST /agent-api/locate` (act token, no act source list; answers started/joined/reused/rate_limited/no_key) with field lists that never pass BSSIDs or the cell. Requires: core 1.113.0.
+
+## core 1.113.0 — 2026-12-05
+
+- device location on the device (lost-found.md phase 1). `POST /api/locate` starts a lookup or joins the running one and answers at once; `GET /api/locate/last` is that job (running, or how it ended) apart from the newest result; `/api/locate/history` keeps 200 results in `/data/luyaz/core/locate-history.jsonl` (counts and the serving cell, no BSSIDs); `/api/locate/key` keeps the Google key in `/data/luyaz/core/location.key` (0600, only after Google accepts it; luyaz-web 1.67's key file is taken over and left for a rollback). The core scans Wi-Fi and the serving cell, asks Google Geolocation (Wi-Fi first, the cell when Wi-Fi is not found; never `considerIp`) and the address, all within 55 s; while CHILL runs through its mixed port, then bound to the cellular interface with the operator DNS. A result under a minute old is reused; web and MCP have 5 new lookups an hour each. Quota, rejected key, unreachable Google, an unset clock and a timeout are each named. Ages come from the boot clock; times carry the UTC offset and whether the clock was trusted. Mainland China (MCC 460) results carry GCJ-02 map coordinates. Accuracy over 1 km: the address only to the district. `POST /api/location/scan` stays for luyaz-web 1.67.
+
+## core 1.112.2 — 2026-12-05
+
+- the touch screen's operator logo also knows Mexico and Canada: Telcel (334-020), AT&T México (334-050/090, the AT&T mark), Movistar (334-030), Rogers (302-720), Bell (302-610/640), Telus (302-220/221), and TIM in Italy (222-01). Their names come from the shared table (luyaz-api), which gains Telcel, AT&T México, Movistar, TIM, Vodafone IT, WINDTRE and iliad, so a SIM from 222-01 no longer shows as "?".
+
+## lweb 1.67.1 — 2026-12-05
+
+- operator logos for Telcel, AT&T México, Movistar, Rogers, Bell, Telus and TIM (the same PLMNs as core 1.112.2); before, those showed the first letter of the name. The SVGs are in `assets/operator-logos/` and go to `/data/luyaz/operator-logos/`.
+
+## core 1.112.1 — 2026-12-05
+
+- the AI gate asks where AI itself lands: the AI services' own edges (`chatgpt.com`, `api.openai.com`, `api.anthropic.com` `/cdn-cgi/trace`) give the address and country they see, and ipinfo.io is asked about those same addresses as the second source; ip-api.com and the gate's own ipinfo.io / cloudflare.com lookups are gone. Roaming carriers can send different destinations out of different exits (12-05, CMI: the AI hosts left through Singapore, ip-api.com through Hong Kong), which closed the gate with AI actually landing in Singapore. Agreeing edges with no database answer are one source (unknown, still closed); any AI host or the database in an unsupported place still closes.
+
+## lweb 1.67.0 — 2026-12-04
+
+- lweb: Device location is one button 「定位」: it scans, asks Google (Wi-Fi first, the serving cell by itself when Wi-Fi finds nothing) and shows an embedded Google map (Maps JavaScript API: roads, satellite, the accuracy circle) with the address (Geocoding API) when the key allows them; what was sent is listed under the result. The Google API key can be kept on the device (`/data/luyaz/web-location.key`, 0600, saved only after Google accepted it; 「从设备删除」 removes it), so the next visit needs no typing; it is device data and never in the source. In mainland China (serving cell MCC 460) the road map, the address and the Google Maps link use GCJ-02 coordinates converted in the page (satellite stays GPS; Hong Kong, Macau and Taiwan are not converted). The separate Maps Static key and image are gone.
+
+## core 1.112.0, lweb 1.66.0 (chill 1.2.1) — 2026-12-04
+
+- core: SMS forwarding (1204-S1–S4): an HTTP 4xx from a webhook is final (no retry); a forward to a phone number is sent once and confirmed with `zwrt_wms_get_cmd_status` (sent / failed / no answer = "handed to the firmware, result unknown, not resent") and never sent a second time; while roaming or abroad (`Alerts::away_from_home()`) it is not forwarded to a phone unless the destination's new `allow_abroad` is on; a sender sent as UCS-2 hex is shown decoded when that gives plain ASCII.
+- core: when CHILL will not start at boot (`disabled`, or chill.sh/mihomo missing) but dnsmasq still points only at 127.0.0.1 with `noresolv=1`, core gives dnsmasq its upstream back once at start (`chill.sh restore-dns-if-orphan`, 1204-N1); without `dhcp.backup` it only logs `dns_orphan_no_backup`. doctor has a `chill-dns` warning row for it.
+- core: `POST /api/location/scan`: a one-shot Wi-Fi scan (BSSID, signal, channel) and the serving cell, for the admin web's location page; one scan at a time (409), `Cache-Control: no-store`, nothing kept.
+- chill: `restore-dns-if-orphan` subcommand (see the core entry on the CHILL DNS upstream).
+- lweb: SMS forwarding to a phone gains a switch 「出国也转发到手机号」 (off by default).
+- lweb: **Device location** page (Tools → 设备定位, `/tools/location`): scans through core, shows exactly what would be sent and asks first, then the browser itself sends it to Google's Geolocation API with a key typed in that tab (never stored, never sent to the device); optional Maps Static preview with its own key, or a Google Maps link. Requires: core 1.112.0.
+
+## core 1.111.0, lweb 1.65.0, touch 1.36.0, scripts 1.12.0 (chill 1.2.0) — 2026-12-04
+
+- scenario: **纯出国 (`abroad_direct`, "Abroad · all direct")**, a scenario only a pin enters (`detect.type = "manual"`, never matched by detection; counts as abroad for the restores, the SMS abroad flag and the CHILL hooks). Entering: Wi-Fi on, CHILL switched off altogether (mihomo stopped), the AI gate to floor mode; when CHILL was on it comes back on leaving. Pinning it is refused (HTTP 409) unless the SIM's MCC is known and not `home_mcc`. When the MCC is the home one again the pin is dropped by the engine on its next tick and everything is put back at once (CHILL on, the gate to strict, the main group's pre-trip node kept for the way home); an unknown MCC keeps it. Leaving by hand while still abroad (Auto) does the same and returns to the abroad scenario. In `template()` (admin web's starting point) and the pickers. Add it to a device's saved configuration with `tools/scenario-add-abroad-direct.sh` after core, lweb and touch are shipped (an older program cannot read `manual`; remove it from the configuration before any rollback). Requires: core 1.111.0.
+- core: **AI gate floor mode** (`PUT /api/services/chill/ai-gate {"mode":"strict"|"floor"}`, kept in `/data/chill/ai-gate-mode`, `services.chill.ai_gate_mode` always present, `services.chill.ai_gate.mode`). Floor keeps the same three lookups (at least two answers) but lets AI through when the exit is anywhere AI is served instead of only 🤖 AI's region: it closes on a fixed list of places none of OpenAI, Anthropic or Google serve (CN, HK, MO, RU, BY, IR, KP, CU, SY; read from their pages 12-04, never fetched), on answers that disagree, and on too few answers. It also applies when CHILL runs with the exit on 全部直连. Strict is unchanged. A verdict belongs to its mode (floor's line says `floor` where strict's says `direct`, so strict and an older chill.sh never take it); changing the mode drops the old verdict at once and strict closes first; the retry hold is per mode. `ai_gate` says why it is closed (`why`: `unsupported` with `seen` and `seen_name`, `conflict`, `unknown`, strict's `elsewhere`). Lookup answers `XX`/`ZZ` no longer count as a country.
+- chill 1.2.0: `ai_ok_direct` knows the mode file (`/data/chill/ai-gate-mode`): strict takes only `direct` verdicts, floor takes `floor` and `direct`. Ship with core 1.111.0.
+- lweb: the scenario page lists 纯出国 with the others and greys it out while the SIM is not a foreign one (what pinning it does is said before confirming); the home CHILL card says in floor mode where the exit was found and why AI is blocked ("Exit in Hong Kong…").
+- touch: the abroad exit sheet gains 纯出国 (two taps in, one out; the current one marked) and says so on the foot; on the Home scenario card AI shows "直连 · 香港 · 已暂停" with "落地在香港，AI 已拦截" when the gate is shut; the network page's scenario list greys the manual scenario out while not abroad. Requires: core 1.111.0 (`manual`, gate fields).
 
 ## core 1.110.1 — 2026-12-01
 

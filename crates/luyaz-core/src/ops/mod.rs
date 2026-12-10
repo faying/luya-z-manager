@@ -82,6 +82,11 @@ impl UbusDevice {
             wifi: wifi_dev::WifiDev::new(ops_dir()),
         }
     }
+
+    /// A radio mode switch the last core did not finish is rolled back.
+    pub async fn radio_recover(&self) {
+        self.wifi.radio_recover(&self.exec).await
+    }
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -566,6 +571,9 @@ fn write_steps(
 
 impl engine::Device for UbusDevice {
     async fn read(&self, spec: &'static Spec) -> Result<Reading, String> {
+        if spec.item == spec::WIFI_RADIO {
+            return self.wifi.radio_read().await;
+        }
         if let Some(kind) = wifi::Kind::of(spec.item) {
             return self.wifi.read(kind).await;
         }
@@ -631,6 +639,9 @@ impl engine::Device for UbusDevice {
         target: Value,
         params: &Value,
     ) -> Result<Option<Value>, String> {
+        if spec.item == spec::WIFI_RADIO {
+            return self.wifi.radio_resolve(target, params).await;
+        }
         if let Some(kind) = wifi::Kind::of(spec.item) {
             return self.wifi.resolve(kind, target, params).await;
         }
@@ -666,6 +677,9 @@ impl engine::Device for UbusDevice {
         _strict: bool,
     ) -> Result<Value, WriteError> {
         // Wi-Fi、CHILL 各走自己的锁；下面的 ubus 写一律拿不到写锁就不写（D7，闭环、人手动一样）
+        if spec.item == spec::WIFI_RADIO {
+            return self.wifi.radio_write(&self.exec, value, params).await;
+        }
         if let Some(kind) = wifi::Kind::of(spec.item) {
             return self.wifi.write(&self.exec, kind, value, params).await;
         }

@@ -145,6 +145,11 @@ fn chill(c: &Compat) -> Value {
     );
     // the AI gate (engines/chill_ai_gate.rs): null when off
     v["ai_gate"] = crate::engines::chill_ai_gate::view();
+    // always there (the gate view is null while the gate is off): what a scenario saves and puts back
+    v["ai_gate_mode"] = json!(
+        crate::engines::chill_ai_gate::mode_at(&c.path(crate::engines::chill_ai_gate::MODE_FILE))
+            .as_str()
+    );
     v
 }
 

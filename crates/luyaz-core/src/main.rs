@@ -40,6 +40,15 @@ mod diag;
 mod doctor;
 mod dsds_log;
 mod lanid;
+mod locate;
+mod lz;
+mod lost;
+mod lost_run;
+mod lz_run;
+mod lz_swap;
+#[cfg(test)]
+#[path = "locate_tests.rs"]
+mod locate_tests;
 mod lanid_capture;
 mod usage_log;
 mod device_profile;
@@ -373,6 +382,10 @@ fn main() {
     // `<core> o2-check <iface> <source-ip>`: one read-only bound HTTPS run (O2)
     if raw.get(1).map(String::as_str) == Some("o2-check") {
         std::process::exit(o2::main(&raw[2..]));
+    }
+    // `<core> locate-probe`: one Geolocation call per route with the kept key, what each answered
+    if raw.get(1).map(String::as_str) == Some("locate-probe") {
+        std::process::exit(locate::probe());
     }
     // `<core> lanid-selftest real|hostile <plugins-dir>`: the component checks on the device build
     if raw.get(1).map(String::as_str) == Some("lanid-selftest") {

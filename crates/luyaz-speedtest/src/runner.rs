@@ -496,6 +496,19 @@ fn upload_rates(acks: &[(f64, f64, u64)], ramp: f64) -> (Option<f64>, Option<f64
     let steady = (inside > 0.0).then(|| round2(inside * 8.0 / (end - ramp) / 1e6));
     (whole, steady, end - ramp)
 }
+/// The loaded carrier count is read no earlier than this far into the multi download.
+const LOADED_CA_AFTER_SECS: f64 = 2.0;
+
+/// A reading during the download counts when it is newer than the one at its start. No
+/// revisions at all (a host that does not give them): the first read counts.
+pub(super) fn loaded_is_new(at_start: Option<u64>, now: Option<u64>) -> bool {
+    match (at_start, now) {
+        (Some(a), Some(b)) => b > a,
+        (None, _) => true,
+        (Some(_), None) => false,
+    }
+}
+
 fn stage(env: &Env, server: &TestServer, s: &Spec) -> StageOut {
     let lim = env.lim;
     let start = Instant::now();
@@ -583,6 +596,14 @@ fn stage(env: &Env, server: &TestServer, s: &Spec) -> StageOut {
         };
         let mut cpu_last = if s.cpu { sys::cores() } else { None };
         let mut cpu_at = Instant::now();
+        // the multi download (the one stage with `cpu`): read the carriers again once the
+        // transfer is past the ramp. Idle secondary carriers are deactivated and come up about a
+        // second into a download, so the count at admission can be low.
+        let mut ca_read = !s.cpu;
+        // the signal revision seen at the 2 s gate (not at the stage start: a reading published
+        // in the first moments of the download can still be from before the carriers came up)
+        let mut rev0: Option<Option<u64>> = None;
+        let mut ca_tried = 0.0f64;
         loop {
             thread::sleep(TICK.min(deadline.saturating_duration_since(Instant::now())));
             let now = start.elapsed().as_secs_f64();
@@ -617,6 +638,29 @@ fn stage(env: &Env, server: &TestServer, s: &Spec) -> StageOut {
                         cpu_last = Some(cur);
                         cpu_at = Instant::now();
                     }
+                }
+            }
+            if !ca_read
+                && now >= lim.ramp.as_secs_f64().max(LOADED_CA_AFTER_SECS)
+                && now - ca_tried >= 1.0
+                && b > 0
+            {
+                // the core's signal block refreshes every 1 s when watched and 5 s when not:
+                // take the first reading newer than the one at the start of the download
+                ca_tried = now;
+                let ctx = (env.chill.context)();
+                let take = match rev0 {
+                    // the gate: remember the revision; a host without revisions takes this read
+                    None => {
+                        rev0 = Some(ctx.radio_rev);
+                        ctx.radio_rev.is_none()
+                    }
+                    Some(base) => loaded_is_new(base, ctx.radio_rev),
+                };
+                if take {
+                    ca_read = true;
+                    let loaded = ctx.radio.and_then(|r| r.ca);
+                    env.progress.lock().unwrap().note_loaded_ca(loaded);
                 }
             }
             let done = conns.iter().all(|h| h.is_finished());

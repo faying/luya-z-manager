@@ -249,7 +249,9 @@ pub async fn normalize_lists(replies: &[Value]) -> Vec<crate::contract::SmsItem>
             Some(hex) => utf16be_hex(&hex),
             None => raw_number.to_string(),
         };
-        let text = luyaz_sms_forward::readable_sms(utf16be_hex(opened_text.as_deref().unwrap_or(raw_text)));
+        let text = crate::lz::mask_plain(luyaz_sms_forward::readable_sms(utf16be_hex(
+            opened_text.as_deref().unwrap_or(raw_text),
+        )));
         let unread = row.get("tag").and_then(loose_i64) == Some(1);
         result.push(crate::contract::SmsItem {
             id,
@@ -405,10 +407,17 @@ pub async fn list_after(params: &Value) -> Result<Value, (bool, String)> {
     .await
     .map_err(|error| (false, error))?;
     let key = *SESSION_KEY.lock().await;
-    let plain: Vec<Value> = items
+    let mut plain: Vec<Value> = items
         .into_iter()
         .map(|item| plain_item(key.as_ref(), item))
         .collect();
+    // the one place SMS text leaves here: an `LZ …` command is screened and its PIN masked
+    // (lz.rs), so the journal, the forwarder, the web list and the plugins never see it
+    crate::lz::screen_items(
+        crate::lz::global(),
+        &mut plain,
+        &crate::locate::Stamp::now(0),
+    );
     Ok(json!({"items":plain,"has_more":has_more}))
 }
 
@@ -565,9 +574,76 @@ async fn select_slot(slot: i64) -> Result<(), String> {
 const CMD_DONE: i64 = 3;
 const CMD_FAILED: i64 = 2;
 
+/// 发出后没拿到「确定没发」的答复：ubus 逾时或连线出错、收下后 10 s 没最终状态。短信可能已经
+/// 发出，照「交出去了」回给调用方（`status: "unknown"`），网页据此说「可能已发出，先看寄件匣」，
+/// 不再说「没有生效」诱导用户重发付费短信（1207-S1）。
+pub const STATUS_UNKNOWN: &str = "unknown";
+
+/// `send_host` 没成功时：确定没发（固件明说拒收，或请求根本没交到固件），还是结果未知。
+#[derive(Debug, PartialEq)]
+enum HostFail {
+    Refused(String),
+    Unknown(String),
+}
+
+/// 发送调用本身出错时，只有这些算「确定没交到固件手上」（白名单）。外部 0.2.16 反过来用错误
+/// 字符串黑名单（不含 timeout 就算没发），`Unknown error` 之类会被当成没发而多发一条付费短信。
+/// CLI 后端（设备上的默认）把 `ubus call` 的退出码只带成文字，所以也认它自己的固定格式。
+fn refused_before_sending(e: &crate::ubus::client::UbusError) -> bool {
+    use crate::ubus::blob::status;
+    use crate::ubus::client::UbusError as E;
+    let definite = |code: i32| {
+        matches!(
+            code,
+            status::INVALID_COMMAND
+                | status::INVALID_ARGUMENT
+                | status::METHOD_NOT_FOUND
+                | status::NOT_FOUND
+                | status::PERMISSION_DENIED
+        )
+    };
+    match e {
+        E::CapabilityDenied(_) | E::InvalidArgument(_) | E::Skipped { .. } | E::NotFound { .. } => {
+            true
+        }
+        E::Status { code, .. } => definite(*code),
+        // `ubus call` 的退出码就是 ubus 状态码（command.rs：「… exited with exit status: N」）
+        E::Io(m) => m
+            .rsplit_once(" exited with exit status: ")
+            .and_then(|(_, n)| n.trim().parse().ok())
+            .is_some_and(definite),
+        E::Timeout { .. } | E::NoData { .. } | E::Protocol(_) => false,
+    }
+}
+
 /// Send through this device's own `zwrt_wms`, then poll the command status
 /// (up to 20 × 500 ms).
 async fn send_host(number: &str, message: &str, sms_time: &str) -> Result<Value, String> {
+    let call = |method: &'static str, args: Value| async move {
+        crate::executor::call("zwrt_wms", method, &args).await
+    };
+    match send_host_via(call, number, message, sms_time).await {
+        Ok(v) => Ok(v),
+        Err(HostFail::Refused(e)) => Err(e),
+        Err(HostFail::Unknown(why)) => {
+            eprintln!("[sms] send result unknown: {why}");
+            Ok(json!({"sender":"host","status":STATUS_UNKNOWN,"detail":why}))
+        }
+    }
+}
+
+/// [`send_host`] over any `zwrt_wms` caller (tests give a scripted one). The send call is made
+/// once, never repeated.
+async fn send_host_via<C, F>(
+    mut call: C,
+    number: &str,
+    message: &str,
+    sms_time: &str,
+) -> Result<Value, HostFail>
+where
+    C: FnMut(&'static str, Value) -> F,
+    F: std::future::Future<Output = Result<Value, crate::ubus::client::UbusError>>,
+{
     // 明文参数，和告警短信、插件 sms.send 同一条路：加密的送法（会话金钥封号码和内容）
     // B31 固件一秒内就拒、寄件匣里没有
     let request = json!({
@@ -577,23 +653,36 @@ async fn send_host(number: &str, message: &str, sms_time: &str) -> Result<Value,
         "encode_type": "UNICODE",
         "id": "-1",
     });
-    let reply = state::ubus("zwrt_wms", "zte_libwms_send_sms", request).await?;
+    let reply = match call("zte_libwms_send_sms", request).await {
+        Ok(reply) => reply,
+        // 状态 OK、没带回覆：同「没有 result」，算收下
+        Err(crate::ubus::client::UbusError::NoData { .. }) => json!({}),
+        Err(e) if refused_before_sending(&e) => return Err(HostFail::Refused(e.to_string())),
+        Err(e) => return Err(HostFail::Unknown(format!("zwrt_wms send: {e}"))),
+    };
     if !send_accepted(reply.get("result")) {
-        return Err(format!("zwrt_wms refused the SMS (result={})", reply["result"]));
+        return Err(HostFail::Refused(format!(
+            "zwrt_wms refused the SMS (result={})",
+            reply["result"]
+        )));
     }
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let status = state::ubus("zwrt_wms", "zwrt_wms_get_cmd_status", json!({"sms_cmd":4}))
+        let status = call("zwrt_wms_get_cmd_status", json!({"sms_cmd":4}))
             .await
             .ok()
             .and_then(|reply| reply.get("sms_cmd_status_result").and_then(Value::as_i64));
         match status {
             Some(CMD_DONE) => return Ok(json!({"sender":"host","status":3})),
-            Some(CMD_FAILED) => return Err("zwrt_wms SMS command failed".into()),
+            Some(CMD_FAILED) => {
+                return Err(HostFail::Refused("zwrt_wms SMS command failed".into()));
+            }
             _ => {}
         }
     }
-    Err("zwrt_wms SMS command timed out".into())
+    Err(HostFail::Unknown(
+        "zwrt_wms took the SMS but gave no final status in 10 s".into(),
+    ))
 }
 
 /// `zte_libwms_send_sms` 的回覆：没有或 3 算收下（同 `luyaz-alerts::sms::send_result_ok`）。
@@ -661,6 +750,140 @@ mod tests {
         assert_eq!(slot_of(&json!({"current_sim_slot":1})), 1);
         assert_eq!(slot_of(&json!({"current_sim_slot":""})), 0);
         assert_eq!(slot_of(&json!({})), 0);
+    }
+
+    use crate::ubus::client::UbusError;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    /// A scripted `zwrt_wms`: the send call answers `send`, each status poll the next of
+    /// `polls` (then "still 1" for ever). Returns the outcome, the number of send calls and the
+    /// (paused-clock) time it took.
+    async fn host_send(
+        send: Result<Value, UbusError>,
+        polls: Vec<Result<Value, UbusError>>,
+    ) -> (Result<Value, HostFail>, usize, Duration) {
+        let send = RefCell::new(Some(send));
+        let polls = RefCell::new(VecDeque::from(polls));
+        let sends = RefCell::new(0usize);
+        let call = |method: &'static str, _args: Value| {
+            let r = match method {
+                "zte_libwms_send_sms" => {
+                    *sends.borrow_mut() += 1;
+                    send.borrow_mut()
+                        .take()
+                        .expect("the send call is made once")
+                }
+                "zwrt_wms_get_cmd_status" => polls
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or_else(|| Ok(json!({"sms_cmd_status_result": 1}))),
+                other => panic!("unexpected call {other}"),
+            };
+            async move { r }
+        };
+        let t0 = tokio::time::Instant::now();
+        let out = send_host_via(call, "10086", "6D4B8BD5", "26;08;27;04;00;00;+;0").await;
+        let n = *sends.borrow();
+        (out, n, t0.elapsed())
+    }
+
+    fn status(code: i64) -> Result<Value, UbusError> {
+        Ok(json!({"sms_cmd_status_result": code}))
+    }
+
+    fn timeout() -> UbusError {
+        UbusError::Timeout {
+            object: "zwrt_wms".into(),
+            detail: "ubus timed out".into(),
+        }
+    }
+
+    fn ubus_status(code: i32) -> UbusError {
+        UbusError::Status {
+            object: "zwrt_wms".into(),
+            method: "zte_libwms_send_sms".into(),
+            code,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_timeout_is_unknown_not_refused_and_never_resent() {
+        let (out, sends, took) = host_send(Err(timeout()), vec![]).await;
+        assert!(matches!(out, Err(HostFail::Unknown(_))), "{out:?}");
+        assert_eq!(sends, 1);
+        assert!(took <= Duration::from_millis(10_500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accepted_without_a_final_status_is_unknown() {
+        let (out, sends, took) = host_send(Ok(json!({"result": 3})), vec![]).await;
+        assert!(matches!(out, Err(HostFail::Unknown(_))), "{out:?}");
+        assert_eq!(sends, 1);
+        assert!(took <= Duration::from_millis(10_500), "{took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_2_and_result_2_are_refusals() {
+        let (out, sends, _) = host_send(Ok(json!({"result": 3})), vec![status(1), status(2)]).await;
+        assert!(matches!(out, Err(HostFail::Refused(_))), "{out:?}");
+        assert_eq!(sends, 1);
+        let (out, _, _) = host_send(Ok(json!({"result": 2})), vec![]).await;
+        assert!(matches!(out, Err(HostFail::Refused(_))), "{out:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_3_is_sent() {
+        // result 3, no result, or status OK with no data at all: all count as taken (send_accepted)
+        for send in [
+            Ok(json!({"result": 3})),
+            Ok(json!({})),
+            Err(UbusError::NoData {
+                object: "zwrt_wms".into(),
+                detail: "invalid ubus JSON".into(),
+            }),
+        ] {
+            let (out, sends, _) = host_send(send, vec![status(1), status(3)]).await;
+            assert_eq!(out, Ok(json!({"sender":"host","status":3})));
+            assert_eq!(sends, 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_listed_ubus_errors_count_as_not_sent() {
+        use crate::ubus::blob::status as st;
+        let not_sent = [
+            UbusError::NotFound {
+                object: "zwrt_wms".into(),
+            },
+            ubus_status(st::INVALID_ARGUMENT),
+            ubus_status(st::METHOD_NOT_FOUND),
+            UbusError::Io("ubus exited with exit status: 2".into()),
+            UbusError::Io("/bin/ubus exited with exit status: 4".into()),
+            UbusError::Skipped {
+                object: "zwrt_wms".into(),
+            },
+        ];
+        for e in not_sent {
+            let shown = e.to_string();
+            let (out, _, _) = host_send(Err(e), vec![]).await;
+            assert!(matches!(out, Err(HostFail::Refused(_))), "{shown}: {out:?}");
+        }
+        let maybe_sent = [
+            timeout(),
+            ubus_status(st::UNKNOWN_ERROR),
+            ubus_status(st::TIMEOUT),
+            UbusError::Io("ubus exited with exit status: 9".into()),
+            UbusError::Io("ubus exited with signal: 9".into()),
+            UbusError::Io("invalid ubus JSON: expected value".into()),
+            UbusError::Protocol("short frame".into()),
+        ];
+        for e in maybe_sent {
+            let shown = e.to_string();
+            let (out, sends, _) = host_send(Err(e), vec![]).await;
+            assert!(matches!(out, Err(HostFail::Unknown(_))), "{shown}: {out:?}");
+            assert_eq!(sends, 1);
+        }
     }
 
     #[test]

@@ -426,6 +426,9 @@ pub struct Engine {
     busy: AtomicBool,
     /// Last restore retry while pinned (unix secs).
     pin_retry_at: AtomicI64,
+    /// Leaving a manual scenario: the abroad-only restores are due even though the next
+    /// scenario is an abroad one (they undo what the manual one did).
+    leaving_manual: AtomicBool,
     /// Which Wi-Fi guard takeover marker this process is honouring, and since when (monotonic).
     takeover: Mutex<Option<(String, f64)>>,
     tick_ring: Mutex<TickRing>,
@@ -525,6 +528,7 @@ impl Engine {
             state: Mutex::new(state),
             busy: AtomicBool::new(false),
             pin_retry_at: AtomicI64::new(0),
+            leaving_manual: AtomicBool::new(false),
             takeover: Mutex::new(None),
             tick_ring: Mutex::new(TickRing::default()),
             beat: Mutex::new(None),
@@ -977,7 +981,7 @@ impl Engine {
     /// `quiet` skips logging failures, for the periodic retry.
     fn run_restores(&self, next: Option<&Scenario>, quiet: bool) {
         let pending = self.pending();
-        let due = sc::due_restores(&pending, next);
+        let due = sc::due_restores_ex(&pending, next, self.leaving_manual.load(Ordering::Relaxed));
         if due.is_empty() {
             return;
         }
@@ -1070,8 +1074,21 @@ impl Engine {
             self.arm_wakealarm(cfg.params.scan_interval_home_secs as i64 + 30);
         }
 
+        // A manual scenario turns CHILL off itself: if it was on, it comes back on leaving
+        // (also when detection has not reached "abroad" yet, which the toggle hook needs).
+        let chill_was_on = sc::is_manual(scen)
+            && self
+                .io
+                .get(sc::CHILL_STATUS)
+                .1
+                .pointer("/data/state")
+                .and_then(Value::as_str)
+                .is_some_and(|st| !matches!(st, "stopped" | "unknown"));
         let result = self.apply(scen);
         let applied_ok = result.is_ok();
+        if applied_ok && chill_was_on && self.add_restore(sc::chill_on_restore(self.io.now())) {
+            self.log("CHILL switched off by this scenario; will switch it back on when it ends");
+        }
 
         let mut st = lk(&self.state);
         let from = st.current.clone();
@@ -1117,6 +1134,50 @@ impl Engine {
         }
     }
 
+    /// The manual scenario's two ends, before the decisions. A pin on one while the SIM is home is
+    /// dropped (the MCC read is the only sign; unknown keeps it). And once the engine is in a manual
+    /// scenario with no pin on it, the engine leaves: the restores that undo it (CHILL back on if
+    /// it was on, the AI gate to what it was) run and the engine enters what detection says, or the
+    /// pin's scenario. Whether the state changed.
+    fn manual_tick(&self, cfg: &Config, st: &RunState, pin: &mut Option<String>) -> bool {
+        if let Some(p) = pin.clone().filter(|p| cfg.scenario(p).is_some_and(sc::is_manual)) {
+            let mcc = self.io.sim_mcc();
+            if !sc::manual_pin_ends(cfg, &p, mcc.as_deref()) {
+                return false;
+            }
+            let _ = fs::remove_file(self.p(PIN_FILE));
+            self.log(&format!("SIM is home ({}) again; pin on {p:?} dropped", cfg.home_mcc));
+            *pin = None;
+        }
+        let in_manual = cfg.scenario(&st.current).is_some_and(sc::is_manual);
+        if !in_manual || pin.as_deref() == Some(st.current.as_str()) {
+            return false;
+        }
+        let mcc = self.io.sim_mcc();
+        let target = pin
+            .as_deref()
+            .filter(|p| cfg.scenario(p).is_some())
+            .map(str::to_owned)
+            .or_else(|| {
+                sc::detect_match(cfg, &[], mcc.as_deref())
+                    .map(|d| d.id)
+                    .filter(|id| cfg.scenario(id).is_some_and(|s| !sc::is_manual(s)))
+            })
+            .unwrap_or_else(|| AWAY_ID.to_string());
+        self.log(&format!("leaving {:?} for {target:?}", st.current));
+        if cfg.scenario(&target).is_none() {
+            // nothing to enter: nothing applied, detection starts over
+            let mut fresh = lk(&self.state);
+            fresh.current.clear();
+            self.write_state(&fresh);
+            return true;
+        }
+        self.leaving_manual.store(true, Ordering::Relaxed);
+        self.switch_to(cfg, &target, None);
+        self.leaving_manual.store(false, Ordering::Relaxed);
+        true
+    }
+
     /// One tick: the decisions are [`Io::step`]'s (u60-policy `scenario::step`), called before the
     /// scan, with it, and with the recheck when it asks; this runs what they say, in the agent's
     /// order, and writes the agent's tick records.
@@ -1135,9 +1196,12 @@ impl Engine {
         if !takeover && self.tailnet_tick(&cfg) {
             return;
         }
-        let st = self.run_state();
+        let mut st = self.run_state();
         let enabled = self.enabled();
-        let pin = self.pin();
+        let mut pin = self.pin();
+        if enabled && !takeover && self.manual_tick(&cfg, &st, &mut pin) {
+            st = self.run_state();
+        }
         let charging = self.io.charging();
         let pin_retry_at = self.pin_retry_at.load(Ordering::Relaxed);
         let mut input = TickInput {
@@ -1694,6 +1758,11 @@ impl Engine {
         if !self.in_abroad_scenario() {
             return false;
         }
+        self.add_restore(entry)
+    }
+
+    /// Record `entry` unless one is already kept under its key.
+    fn add_restore(&self, entry: PendingRestore) -> bool {
         let _g = lk(&RESTORE_LOCK);
         let mut pending = self.pending();
         if pending.iter().any(|p| p.key == entry.key) {

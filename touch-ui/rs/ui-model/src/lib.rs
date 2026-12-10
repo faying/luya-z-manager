@@ -162,6 +162,9 @@ pub struct Model {
     /// today's timeline (core GET /v2/timeline/today): None = not read, or the core has none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub today: Option<today_t>,
+    /// lost mode (core GET /v2/api/lostfound/screen): None = not read yet / an older core
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<lost_t>,
 
     pub bl_panel_lit: i32,
     pub bl_is_on: i32,

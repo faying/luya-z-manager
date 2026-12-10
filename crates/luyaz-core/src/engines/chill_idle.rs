@@ -21,6 +21,13 @@ use std::sync::Arc;
 
 pub const ENV: &str = "LUYAZ_CHILL_IDLE";
 pub const LEASE: &str = crate::longterm::power::CHILL_IDLE;
+/// Device location's wake lease (lost-found.md, owner 12-05: in the mainland Google is only
+/// reachable through CHILL, so a location job brings it up): while it runs chill.sh runs mihomo
+/// whether idle-paused, paused or switched off, and this engine counts it as somebody.
+pub const WAKE: &str = "/tmp/chill.wake.v2";
+/// A wake lease runs this far past its writing: a job ends well within it, and a core that dies
+/// mid-job leaves CHILL how the owner had it soon after.
+pub const WAKE_S: u64 = 90;
 const BACKLIGHT: &str = "/sys/class/leds/led:lcd/brightness";
 const TS_SOCK: &str = "/tmp/tailscaled.sock";
 const CHILL_DIR: &str = "/data/chill";
@@ -44,11 +51,13 @@ pub struct Obs {
     pub exit_node: Option<bool>,
     /// CHILL meant on: its directory there, not switched off, not paused by hand
     pub chill_on: bool,
+    /// A location job holds CHILL up ([`WAKE`])
+    pub woken: bool,
 }
 
 /// Nobody can use mihomo now.
 pub fn nobody(o: &Obs) -> bool {
-    o.chill_on && o.screen_on == Some(false) && o.clients == Some(0) && o.exit_node == Some(false)
+    !o.woken && o.chill_on && o.screen_on == Some(false) && o.clients == Some(0) && o.exit_node == Some(false)
 }
 
 #[derive(Debug, Default)]
@@ -120,7 +129,32 @@ fn look(
             .and_then(|v| v.data["total"].as_i64()),
         exit_node,
         chill_on: p.chill_dir.is_dir() && !p.chill_dir.join("disabled").exists() && !paused,
+        woken: woken(now),
     }
+}
+
+/// A location job's wake lease is running.
+pub fn woken(now: Option<&BootTime>) -> bool {
+    std::fs::read_to_string(crate::state::host_path(WAKE)).is_ok_and(|t| deadline::active(&t, now))
+}
+
+/// Write the wake lease ([`WAKE_S`]) and lift the idle pause at once (this engine keeps off it
+/// while the lease runs). false = the clock or the write failed.
+pub fn write_wake() -> bool {
+    let Some(d) = BootTime::read().and_then(|now| Deadline::new(now, WAKE_S)) else {
+        return false;
+    };
+    let path = PathBuf::from(crate::state::host_path(WAKE));
+    if let Err(e) = crate::api::ops::atomic_write(&path, d.encode().as_bytes()) {
+        eprintln!("[chill-idle] wake lease: {e}");
+        return false;
+    }
+    let _ = std::fs::remove_file(crate::state::host_path(LEASE));
+    true
+}
+
+pub fn remove_wake() {
+    let _ = std::fs::remove_file(crate::state::host_path(WAKE));
 }
 
 /// CHILL meant on now (the look's rule), for `/api/diagnose`'s `long_idle`.
@@ -200,6 +234,7 @@ mod tests {
             clients: Some(0),
             exit_node: Some(false),
             chill_on: true,
+            woken: false,
         }
     }
 
@@ -233,6 +268,10 @@ mod tests {
             },
             Obs {
                 chill_on: false,
+                ..quiet()
+            },
+            Obs {
+                woken: true,
                 ..quiet()
             },
         ] {

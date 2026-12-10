@@ -39,15 +39,23 @@ fn slug_of(plmn: &str) -> Option<&'static str> {
         "310-260" => "t-mobile-us",
         "310-410" => "att",
         "311-480" => "verizon",
+        "334-050" | "334-090" => "att",
+        "334-020" => "telcel",
+        // Movistar MX broadcasts the 2-digit MNC "03" (seen 334-003), not ITU's 030.
+        "334-003" | "334-030" => "movistar",
+        "302-720" => "rogers",
+        "302-610" | "302-640" => "bell",
+        "302-220" | "302-221" => "telus",
+        "222-001" => "tim",
         _ => return None,
     })
 }
 
 /// Every slug the table can give (the only names `/oplogo/<slug>` answers for).
-const SLUGS: [&str; 26] = [
-    "att", "au", "china-broadnet", "china-mobile", "china-telecom", "china-unicom", "chunghwa", "cmhk", "cmlink", "csl",
-    "ctm", "docomo", "fetnet", "kt", "lguplus", "m1", "rakuten", "singtel", "skt", "smartone", "softbank",
-    "starhub", "t-mobile-us", "taiwan-mobile", "three-hk", "verizon",
+const SLUGS: [&str; 32] = [
+    "att", "au", "bell", "china-broadnet", "china-mobile", "china-telecom", "china-unicom", "chunghwa", "cmhk", "cmlink",
+    "csl", "ctm", "docomo", "fetnet", "kt", "lguplus", "m1", "movistar", "rakuten", "rogers", "singtel", "skt",
+    "smartone", "softbank", "starhub", "t-mobile-us", "taiwan-mobile", "telcel", "telus", "three-hk", "tim", "verizon",
 ];
 
 /// "460","1" / "460","01" → "460-001"; None if not digits.
@@ -138,13 +146,19 @@ mod tests {
         assert_eq!(slug("460", "1"), Some("china-unicom"));
         assert_eq!(slug("460", "0"), Some("china-mobile"));
         assert_eq!(slug("466", "92"), Some("chunghwa"));
+        assert_eq!(slug("334", "020"), Some("telcel"));
+        assert_eq!(slug("334", "50"), Some("att"));
+        assert_eq!(slug("334", "003"), Some("movistar"));
+        assert_eq!(slug("334", "03"), Some("movistar"));
+        assert_eq!(slug("222", "01"), Some("tim"));
+        assert_eq!(slug("302", "720"), Some("rogers"));
         assert_eq!(slug("999", "99"), None);
     }
 
     #[test]
     fn every_slug_of_the_table_is_served_by_name() {
         for m in 0..1000 {
-            for c in ["460", "454", "455", "466", "440", "450", "525", "310", "311"] {
+            for c in ["460", "454", "455", "466", "440", "450", "525", "310", "311", "334", "302", "222"] {
                 if let Some(s) = slug(c, &m.to_string()) {
                     assert!(SLUGS.contains(&s), "{s}");
                 }

@@ -202,10 +202,27 @@ impl Io for Fake {
         if d.exec_fails.iter().any(|p| p == path) {
             return Err("mihomo unreachable".into());
         }
-        // the CHILL main group follows what was set
-        if path == "/api/services/chill/regions" {
-            let v: Value = serde_json::from_slice(body).unwrap_or_default();
-            d.gets.insert(sc::CHILL_STATUS.into(), json!({"ok": true, "data": {"region": {"active": v["member"]}}}));
+        // CHILL's status follows what was set (the fields a test put there stay)
+        let v: Value = serde_json::from_slice(body).unwrap_or_default();
+        let set = |d: &mut Dev, pointer: &str, val: Value| {
+            let st = d
+                .gets
+                .entry(sc::CHILL_STATUS.into())
+                .or_insert_with(|| json!({"ok": true, "data": {}}));
+            if st.pointer("/data").is_none() {
+                st["data"] = json!({});
+            }
+            match pointer {
+                "region" => st["data"]["region"] = json!({"active": val}),
+                k => st["data"][k] = val,
+            }
+        };
+        match path {
+            "/api/services/chill/regions" => set(&mut d, "region", v["member"].clone()),
+            "/api/services/chill/ai-gate" => set(&mut d, "ai_gate_mode", v["mode"].clone()),
+            "/api/services/chill/disable" => set(&mut d, "state", json!("stopped")),
+            "/api/services/chill/enable" => set(&mut d, "state", json!("running")),
+            _ => {}
         }
         Ok(())
     }

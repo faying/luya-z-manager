@@ -105,12 +105,18 @@ if [ -n "$out_file" ]; then
   exit 0
 fi
 
+# Both steps take the card lock the core uses (luyaz-esim CARD_FLOCK), so the bundle is never
+# swapped or the card read while the core has lpac running. The device's busybox flock has no -w:
+# -n gives up at once when the core holds it, and the step says so instead of waiting.
+card_lock='/var/run/luyaz-esim.lock'
 echo "==> Installing to $gateway:/data/esim ($(du -sh "$bundle" | cut -f1))"
 COPYFILE_DISABLE=1 tar czf - -C "$bundle" . \
-  | to_device 'rm -rf /data/esim && mkdir -p /data/esim && tar xzf - -C /data/esim'
+  | to_device "if command -v flock >/dev/null 2>&1; then exec 9>$card_lock && flock -n 9 || { echo 'card busy (the core is using it); try again in a minute' >&2; exit 75; }; fi
+rm -rf /data/esim && mkdir -p /data/esim && tar xzf - -C /data/esim" \
+  || { echo "==> Not installed: the device refused or the card was busy" >&2; exit 1; }
 
 echo "==> Checking the card (lpac chip info)"
-to_device '/data/esim/lpac.sh chip info' | head -c 400
+to_device "if command -v flock >/dev/null 2>&1; then flock -n $card_lock /data/esim/lpac.sh chip info || echo 'card busy or lpac failed; the eSIM page reads it later'; else echo 'no flock on the device: card not read (it would race the core)'; fi" | head -c 400
 printf '\n'
 
 echo "==> Done: the eSIM page in the admin web (Mobile network -> eSIM) can use the card now."

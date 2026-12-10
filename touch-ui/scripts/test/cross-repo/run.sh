@@ -26,16 +26,21 @@
 export LC_ALL=C   # macOS awk/sort in a UTF-8 locale compare Chinese wrongly (all equal)
 SCRIPTS=${SCRIPTS:-$(cd "$(dirname "$0")/../.." && pwd)}
 REPO=$(cd "$SCRIPTS/.." && pwd)
-# touch-ui is manager's touch-ui/ since Phase 10 10f; data-service sits next to manager
+# touch-ui is manager's touch-ui/ since Phase 10 10f; the core (u60d) is crates/luyaz-core
 MANAGER=${MANAGER:-$(cd "$REPO/.." && pwd)}
 KIT=${BUILD_KIT:-$MANAGER/onboard/build-kit.sh}
-DATAD=${DATAD:-$MANAGER/../data-service}
+CORE=${CORE:-$MANAGER/crates/luyaz-core}
+# on a manager checkout a missing file is a FAIL (a moved file must not turn a
+# check into a silent skip); only a container without the crates may skip
+if [ -d "$MANAGER/crates" ]; then miss_is_fail=1; else miss_is_fail=; fi
 PASS=0
 FAIL=0
 SKIP=0
 ok() { PASS=$((PASS + 1)); echo "  ok   $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "  FAIL $1"; }
 skip() { SKIP=$((SKIP + 1)); echo "  skip $1"; }
+# gone <what>: a file the check needs is missing — FAIL on a manager checkout
+gone() { if [ -n "$miss_is_fail" ]; then bad "$1"; else skip "$1"; fi; }
 # same <what> <want> <have>: two line lists, order ignored
 same() {
     if [ "$(printf '%s\n' "$2" | sort -u)" = "$(printf '%s\n' "$3" | sort -u)" ]; then
@@ -98,13 +103,14 @@ for comp in core:core lweb:manager touch:touch-ui; do
 done
 
 # ---- English words (4–7) ----------------------------------------------------
-DESIGN=$MANAGER/docs/DESIGN.md
+# the Chinese original carries the 首页结论表 (DESIGN.md is the English copy, 1a985c6e)
+DESIGN=$MANAGER/docs/DESIGN.zh-CN.md
 GLOSS=$MANAGER/docs/ui-glossary.md
 TSV=$REPO/rs/ui/lang/en.tsv
 INC=$REPO/rs/ui/lang/en.inc
-SCREEN_RS=$DATAD/rust/src/project/screen.rs
-SCREEN_T=$DATAD/rust/src/project/screen/tests.rs
-OPS_UI=$DATAD/rust/src/ops/ui.rs
+SCREEN_RS=$CORE/src/project/screen.rs
+SCREEN_T=$CORE/src/project/screen/tests.rs
+OPS_UI=$CORE/src/ops/ui.rs
 # the English tables and _en replies: the shared u60-api crate and u60d, which
 # serves them
 API=$MANAGER/crates/luyaz-api/src
@@ -166,7 +172,7 @@ if [ -f "$DESIGN" ] && [ -f "$SCREEN_T" ] && [ -f "$TSV" ]; then
         [ "$(tsv_en "$z")" = "$e" ] || [ "$(tsv_en "$z…")" = "$e…" ] || echo "$z → $e (en.tsv: $(tsv_en "$z")$(tsv_en "$z…"))"; done)
     [ -z "$miss" ] && ok "the screen's own headlines (读取中, 读不到数据) = en.tsv" || bad "screen's own headlines: $miss"
 else
-    skip "home headline table: $DESIGN or $SCREEN_T not here"
+    gone "home headline table: $DESIGN or $SCREEN_T not here"
 fi
 
 # 5. page names
@@ -181,6 +187,8 @@ if [ -f "$GLOSS" ] && [ -f "$TSV" ]; then
         fi
         have=$(tsv_en "$z")
         if [ -n "$have" ]; then
+            # a lower-case name (web admin) stands alone as a label with a capital (Web admin)
+            case $e in [a-z]*) e=$(printf '%s' "$e" | perl -pe 's/^(.)/\u$1/') ;; esac
             [ "$have" = "$e" ] || echo "$z: glossary $e, en.tsv $have"
             grep -qF "{ \"$z\", \"$e\", NULL }," "$INC" || echo "$z: not \"$e\" in rs/ui/lang/en.inc (scripts/lang-gen.sh)"
         else
@@ -196,10 +204,10 @@ if [ -f "$GLOSS" ] && [ -f "$TSV" ]; then
             while read -r w; do printf '%s\n' "$NAV" | grep -qxF "$w" || echo "$w"; done)
         [ -z "$bad_web" ] && ok "page names: glossary web column ⊂ luyaz-web routes.rs" || bad "glossary web menu names not in luyaz-web routes.rs: $(echo $bad_web)"
     else
-        skip "web page names: $WEB_EN not here"
+        gone "web page names: $WEB_EN not here"
     fi
 else
-    skip "page names: $GLOSS not here"
+    gone "page names: $GLOSS not here"
 fi
 
 # 6. operator English
@@ -215,13 +223,13 @@ if [ -f "$GLOSS" ] && [ -f "$API/netinfo.rs" ]; then
         miss=$(printf '%s\n' "$DO" | awk NF | while read -r l; do printf '%s\n' "$AO" | grep -qxF "$l" || echo "$l"; done)
         [ -z "$miss" ] && ok "the core's 4 carriers = u60-api's, word for word" || bad "core carriers not in u60-api operator_en(): $(echo $miss)"
     else
-        skip "core carriers: $SCREEN_RS not here"
+        gone "core carriers: $SCREEN_RS not here"
     fi
     miss=$(printf '%s\n' "$GO" | awk NF | while IFS='	' read -r z e; do
         have=$(tsv_en "$z"); [ -z "$have" ] || [ "$have" = "$e" ] || echo "$z: $have"; done)
     [ -z "$miss" ] && ok "operator rows in en.tsv = glossary §8" || bad "operator rows in en.tsv differ: $miss"
 else
-    skip "operator English: $GLOSS or $API/netinfo.rs not here"
+    gone "operator English: $GLOSS or $API/netinfo.rs not here"
 fi
 
 

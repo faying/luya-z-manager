@@ -15,11 +15,15 @@ mod home;
 mod home_scene;
 mod home_today;
 mod lock;
+mod lost;
 mod network;
 mod op;
 mod place;
+mod radio;
 mod power;
 mod refresh;
+mod share;
+pub use share::{secret_shown, Stage as ShareStage, SECRET_FLAG};
 mod sms;
 mod ladder;
 mod speed;
@@ -228,7 +232,12 @@ pub struct Ui {
     pub op: op::Op,
     pub pw: power::Power,
     pub um: usbmode::Usb,
+    pub rm: radio::Radio,
     pub sms: sms::Sms,
+    /// 遗失模式的画面（lost-found.md §6）
+    pub lo: lost::LostUi,
+    /// 扫码连接 (Home's Wi-Fi cell held)
+    pub sh: share::Drawer,
     pub es: esim::Esim,
     pub ds: dualsim::DualSim,
     pub st: speed::Speed,
@@ -285,6 +294,19 @@ thread_local! {
     static UI: RefCell<Option<Box<Ui>>> = const { RefCell::new(None) };
 }
 
+/// `text` cut to at most `max` bytes, never inside a UTF-8 character.
+pub(crate) fn clip_utf8(text: &[u8], max: usize) -> &[u8] {
+    if text.len() <= max {
+        return text;
+    }
+    let mut n = max;
+    // a continuation byte (10xxxxxx) belongs to the character before it: back up to its start
+    while n > 0 && (text[n] & 0xC0) == 0x80 {
+        n -= 1;
+    }
+    &text[..n]
+}
+
 /// Run f on the screen (from LVGL callbacks and the harness).
 pub fn with<R>(f: impl FnOnce(&mut Ui) -> R) -> R {
     UI.with(|u| f(u.borrow_mut().as_mut().expect("ui::create first")))
@@ -295,8 +317,13 @@ impl Ui {
     /// the same text; refresh writes every label every second). Like set_label_fmt: at most
     /// 255 bytes.
     pub fn set(&mut self, l: Obj, text: impl AsRef<[u8]>) {
-        let text = text.as_ref();
-        let text = &text[..text.len().min(255)];
+        self.set_max(l, text, 255)
+    }
+
+    /// [`set`](Self::set) with another byte cap (the lost screen's contact words: 120
+    /// characters, up to 480 bytes). Any cut falls on a character boundary.
+    pub fn set_max(&mut self, l: Obj, text: impl AsRef<[u8]>, max: usize) {
+        let text = clip_utf8(text.as_ref(), max);
         let k = l.0 as usize;
         if self.label_cache.get(&k).map_or(text.is_empty(), |c| c.as_slice() == text) {
             return;
@@ -412,6 +439,10 @@ impl Ui {
     /// refresh() slows to [`DARK_REFRESH_MS`] (R18-P1-04: its background polls are what a dark
     /// second cost). Lit again: back to 1 s, and one refresh at once so nothing shows stale.
     pub fn idle(&mut self, dark: bool) {
+        if dark {
+            // the password never outlives a lit screen (DR2-1): not there when it wakes
+            self.share_close();
+        }
         if !self.refresh_timer.is_null() {
             if dark {
                 self.refresh_timer.set_period(DARK_REFRESH_MS);
@@ -524,7 +555,7 @@ impl Ui {
         if kit::sheet_visible(&self.ex.xm) {
             return true;
         }
-        self.power_menu_visible() || self.usbmode_visible()
+        self.power_menu_visible() || self.usbmode_visible() || self.radio_visible() || self.share_open_now()
     }
 
     pub fn update_tabs(&mut self) {
@@ -566,6 +597,7 @@ impl Ui {
     /// The render harness's to_tab: no subpage, no sheet, this tab.
     pub fn to_tab(&mut self, i: usize) {
         self.sub_close();
+        self.share_close();
         self.power_menu_set(false);
         self.exit_menu_set(false);
         self.tv.set_tile_by_index(i as u32, 0);
@@ -880,7 +912,10 @@ pub fn create(conf: Conf, launch: Launch, model: Rc<Model>, src: Box<dyn Source>
         op: op::Op::default(),
         pw: power::Power::default(),
         um: usbmode::Usb::default(),
+        rm: radio::Radio::default(),
         sms: sms::Sms::default(),
+        lo: lost::LostUi::default(),
+        sh: share::Drawer::default(),
         es: esim::Esim::default(),
         ds: dualsim::DualSim::default(),
         st: speed::Speed::default(),
@@ -1031,7 +1066,11 @@ pub fn create(conf: Conf, launch: Launch, model: Rc<Model>, src: Box<dyn Source>
     with(|u| {
         u.build_power_menu();
         u.build_usbmode();
+        u.build_radio();
         u.build_exit_menu();
+        u.build_share();
+        // the last one built: it covers every sheet
+        u.build_lost_screen();
         u.key_timer = lv::Timer::create(power::key_poll_cb, 50);
     });
 }

@@ -120,6 +120,9 @@ pub(crate) struct Projection {
     pub blocks: Vec<(&'static str, Result<Value, String>)>,
     /// 机型模板是 MU5252 时才有：IO 层再读外挂模组，补 `modems`、`thermal.modems`、`aggregation`、`multiwan`。
     pub mu5252: Option<Mu5252Ctx>,
+    /// The session counters (`real_rx_bytes`, `real_tx_bytes`) read this round; when not, the
+    /// `traffic` block carries zeros that are no reading (usage_log keeps its baseline, D28).
+    pub traffic_ok: bool,
 }
 
 pub(crate) fn project(inputs: Inputs, sample_interval_ms: u64) -> Projection {
@@ -184,6 +187,7 @@ pub(crate) fn project(inputs: Inputs, sample_interval_ms: u64) -> Projection {
     let board = object(board);
     let info = object(info);
     let mut raw_net = object(net);
+    let traffic_ok = counters_read(&traffic);
     let traffic = object(traffic);
     let accounting = object(accounting);
     let limit = object(limit);
@@ -680,6 +684,7 @@ pub(crate) fn project(inputs: Inputs, sample_interval_ms: u64) -> Projection {
         fields,
         blocks,
         mu5252,
+        traffic_ok,
     }
 }
 
@@ -759,6 +764,18 @@ pub(crate) fn uci_qci(v: &Result<Value, String>) -> Option<i64> {
         .and_then(|v| v.get("value"))
         .and_then(Value::as_str)
         .and_then(|s| s.trim().parse::<i64>().ok())
+}
+
+/// `get_wwandst` answered with both session byte counters as numbers (D28).
+pub(crate) fn counters_read(traffic: &Result<Value, String>) -> bool {
+    traffic.as_ref().is_ok_and(|v| {
+        let counter = |k: &str| match v.get(k) {
+            Some(Value::Number(n)) => n.as_i64().is_some_and(|x| x >= 0),
+            Some(Value::String(x)) => x.trim().parse::<i64>().is_ok_and(|x| x >= 0),
+            _ => false,
+        };
+        counter("real_rx_bytes") && counter("real_tx_bytes")
+    })
 }
 
 pub(crate) fn object(v: Result<Value, String>) -> Value {
@@ -982,11 +999,16 @@ fn attach_signals(
 }
 
 /// The data slot's radio from nwinfo: NR when it has an RSRP, else LTE; bars are the
-/// firmware's `signalbar`.
+/// firmware's `signalbar`. On plain LTE the NR figures are left over from 5G (measured
+/// `nr5g_rsrp` -116 next to `lte_rsrp` -95; the screen's `carriers` skips them too): LTE then.
 fn nwinfo_signal(raw_net: &Value, at: u64) -> Option<c::SimSignal> {
     let n = |k: &str| integer(raw_net, k);
     let f = |k: &str| string(raw_net, k).parse::<f64>().ok();
-    let (rat, rsrp, rsrq, snr) = if n("nr5g_rsrp") < 0 {
+    let lte_only = matches!(
+        crate::project::screen::rat_of(&string(raw_net, "network_type")),
+        crate::project::screen::Rat::G4
+    );
+    let (rat, rsrp, rsrq, snr) = if !lte_only && n("nr5g_rsrp") < 0 {
         ("nr", n("nr5g_rsrp"), n("nr5g_rsrq"), f("nr5g_snr"))
     } else if n("lte_rsrp") < 0 {
         ("lte", n("lte_rsrp"), n("lte_rsrq"), f("lte_snr"))
@@ -1245,8 +1267,17 @@ pub(crate) fn wifi_block(
     {
         return None;
     }
+    let mut uci = BTreeMap::new();
+    for set in sets {
+        uci.extend(set.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
     let band = |ap: &str, radio: &str| c::WifiBand {
         ap_on: get(ap, "disabled") != "1",
+        band: {
+            use luyaz_wifi::modes::{Band, radio_band};
+            let stock = if radio == "wifi0" { Band::G2 } else { Band::G5 };
+            radio_band(&uci, radio).unwrap_or(stock).id().into()
+        },
         radio_on: get(radio, "disabled") != "1",
         ssid: get(ap, "ssid").into(),
         encryption: get(ap, "encryption").into(),
@@ -1268,6 +1299,7 @@ pub(crate) fn wifi_block(
         country: get("wifi0", "country").into(),
         band_2g: band("main_2g", "wifi0"),
         band_5g: band("main_5g", "wifi1"),
+        radio_mode: luyaz_wifi::modes::current(&uci).map_or("custom", |m| m.id()).into(),
         guest: c::WifiGuest {
             ssid: get("guest_2g", "ssid").into(),
             encryption: get("guest_2g", "encryption").into(),
@@ -1966,6 +1998,20 @@ mod sim_dual_tests {
         let d = attach_signals(sim_dual(&sim, &mdm(&[])).unwrap(), None, None);
         assert!(d.slots.iter().all(|s| s.signal.is_none()));
         assert!(nwinfo_signal(&json!({}), 0).is_none());
+        // plain LTE: the NR reading is the one left from 5G
+        let lte = json!({"network_type":"LTE","nr5g_rsrp":"-116","lte_rsrp":"-95","lte_rsrq":"-9","lte_snr":"12.0","signalbar":"3"});
+        let s = nwinfo_signal(&lte, 1).unwrap();
+        assert_eq!((s.rat.as_str(), s.rsrp), ("lte", -95));
+        let nsa = json!({"network_type":"ENDC","nr5g_rsrp":"-100","lte_rsrp":"-95"});
+        assert_eq!(nwinfo_signal(&nsa, 1).unwrap().rat, "nr");
+        // same table as luyaz-web `view::lte_only` (plain_lte_ignores_the_nr_readings_left_from_5g)
+        use crate::project::screen::{Rat, rat_of};
+        for t in ["LTE", "LTE-A", "4G"] {
+            assert_eq!(rat_of(t), Rat::G4, "{t}");
+        }
+        for t in ["NSA", "ENDC", "SA", "NR5G_SA", "5G"] {
+            assert_ne!(rat_of(t), Rat::G4, "{t}");
+        }
     }
 
     /// 主力机（support_dual_sim=0）：整段省略，sim 块不多 `dual` 键。
@@ -1991,6 +2037,16 @@ mod traffic_number_tests {
         assert_eq!(t["rx_speed"], 43_750_000);
         assert_eq!(t["tx_speed"], 2_500_000);
         assert_eq!(t["rx_bytes"], 0, "not a number: 0, as a missing field");
+    }
+
+    #[test]
+    fn counters_read_only_when_both_are_numbers() {
+        assert!(counters_read(&Ok(json!({"real_rx_bytes": "100", "real_tx_bytes": 5}))));
+        assert!(counters_read(&Ok(json!({"real_rx_bytes": 0, "real_tx_bytes": 0}))));
+        assert!(!counters_read(&Ok(json!({"real_rx_bytes": 100}))));
+        assert!(!counters_read(&Ok(json!({"real_rx_bytes": "x", "real_tx_bytes": 1}))));
+        assert!(!counters_read(&Ok(json!({}))));
+        assert!(!counters_read(&Err("ubus failed".into())));
     }
 }
 

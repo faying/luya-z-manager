@@ -84,6 +84,22 @@ pub struct core_snapshot_t {
     pub ap5_ch: i32,
     #[serde(default)]
     pub ap5_width: i32,
+    /// the core's `wifi` block (core 1.129.0+): the band each radio is on ("2g"/"5g"/"6g", ""
+    /// = an older core, read as 2.4 / 5), the radio mode id, and each radio's uci channel and htmode
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wifi_band1: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wifi_band2: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wifi_mode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wifi_chan1: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wifi_chan2: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wifi_ht1: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wifi_ht2: String,
     /// the core's `charge` block (why charging is stopped, the limit); None = a core without it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charge: Option<charge_t>,
@@ -684,6 +700,14 @@ pub struct scenario_status_t {
     pub ai_gate: i32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ai_region: String,
+    /// the gate's mode ("floor" = 底线, set by 纯出国; "" = strict), why it is shut while it is
+    /// ("unsupported" / "conflict" / "unknown") and the place the exit was found in (display name)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ai_mode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ai_why: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ai_place: String,
     /// GET /api/scenario (logged-in read, core 1.50): 1 = read; the rest is only meaningful then
     #[serde(default, skip_serializing_if = "is_zero")]
     pub detail: i32,
@@ -745,6 +769,17 @@ pub struct today_hour_t {
     pub link_down: i32,
 }
 
+/// Lost mode as the touch screen reads it (core `GET /v2/api/lostfound/screen`); read only.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct lost_t {
+    /// 1 = lost mode: the lost screen covers everything
+    pub on: i32,
+    /// the owner's words (up to 3 lines)
+    pub contact: String,
+    /// seconds of flashing left (an `LZ FLASH` text sets it; a tap on the screen flashes by itself)
+    pub flash_left_s: i32,
+}
+
 /// Today's timeline: clock_trusted 0 = paused (no "today" without a set clock).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct today_t {
@@ -778,6 +813,10 @@ pub struct landing_t {
     /// bytes since, all cards
     pub rx: i64,
     pub tx: i64,
+    /// 1 = the first time in this country since the passport began (playability plan DR7-2);
+    /// an older core has no such field
+    #[serde(default)]
+    pub first: i32,
 }
 
 /// One card's use on one device date (core GET /v2/usage/days): bytes up + down.
@@ -881,6 +920,9 @@ pub struct ni_scene_t {
     pub abroad: i32,
     pub when: String,
     pub does: String,
+    /// only a pin enters it, and only while abroad (纯出国)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub manual: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -957,6 +999,27 @@ pub struct netinfo_t {
     pub cands: Vec<ni_apn_t>,
     pub apn_picked: String,
     pub apn_notice: String,
+    /// core's /api/netinfo/reg-rejects was read (an old core has none: the 被拒记录 section stays out)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rej_known: i32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub nrej: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejs: Vec<ni_rej_t>,
+}
+
+/// One registration reject of the SIM in now (core's reg-rejects ledger).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ni_rej_t {
+    pub plmn: String,
+    /// "2G".."5G" or ""
+    pub radio: String,
+    pub cause: i32,
+    pub text: String,
+    pub count: i32,
+    /// device clock, seconds
+    pub last: i64,
+    pub this_boot: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -194,6 +194,8 @@ async fn through_the_gate() {
     let apn_seen: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>> = Default::default();
     let apn_seen2 = apn_seen.clone();
 
+    let locate_seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+    let locate_seen2 = locate_seen.clone();
     let core = Router::new()
         .route("/v2/api/public/status", rget(|| async { axum::Json(json!({"ok": true, "data": status()})) }))
         .route("/v2/api/health", rget(|| async { axum::Json(json!({"ok": true, "data": {"checks": [], "bad": 0, "warn": 0}})) }))
@@ -211,6 +213,28 @@ async fn through_the_gate() {
                 let src = h.get(luyaz_api::headers::SOURCE_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                 seen.lock().unwrap().push((src, b));
                 axum::Json(json!({"ok": true, "data": {"op_id": "mcp-apn-1"}}))
+            }
+        }))
+        .route("/v2/api/locate/last", rget(|| async { axum::Json(json!({"ok": true, "data": {
+            "job": {"id": 2, "source": "web", "state": "done", "outcome": "no_google", "error_en": "Could not reach Google",
+                    "sent": [{"wifiAccessPoints": [{"macAddress": "04:00:5e:00:53:01"}]}], "cell": {"cellTowers": [{"cellId": 54321}]}},
+            "fix": {"job": 1, "t": 1_800_000_000_i64, "utc_offset": 28800, "clock_trusted": true, "lat": 1.0, "lng": 2.0,
+                    "road_lat": 1.0, "road_lng": 2.0, "accuracy_m": 30.0, "method": "wifi", "source": "web", "age_s": 60,
+                    "sent_summary": {"wifi": 2, "cell": {"cell": 54321}}},
+            "key": {"saved": true}, "limits": {"mcp": {"left": 5}}, "clock": {"trusted": true}}})) }))
+        .route("/v2/api/locate/history", rget(|axum::extract::RawQuery(q): axum::extract::RawQuery| async move {
+            let q = q.unwrap_or_default();
+            let limit: usize = q.split('&').find_map(|p| p.strip_prefix("limit=")).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let fix = |job: i64| json!({"job": job, "t": 1_800_000_000_i64 + job, "utc_offset": 28800, "clock_trusted": true,
+                "lat": 1.0, "lng": 2.0, "road_lat": 1.0, "road_lng": 2.0, "accuracy_m": 30.0, "method": "cell", "source": "web",
+                "sent_summary": {"wifi": 0, "cell": {"radio": "lte", "mcc": 334, "mnc": 20, "cell": 54321}}});
+            axum::Json(json!({"ok": true, "data": {"items": (0..limit.min(3) as i64).map(fix).collect::<Vec<_>>(), "total": 3, "asked": limit}}))
+        }))
+        .route("/v2/api/locate", axum::routing::post(move |axum::Json(b): axum::Json<Value>| {
+            let seen = locate_seen2.clone();
+            async move {
+                seen.lock().unwrap().push(b);
+                axum::Json(json!({"ok": true, "data": {"state": "started", "job": 3}}))
             }
         }))
         .route("/v2/api/alerts", rget(|axum::extract::RawQuery(q): axum::extract::RawQuery| async move {
@@ -401,6 +425,38 @@ async fn through_the_gate() {
     std::fs::write(&act_allow, "192.168.50.88/32\n").unwrap();
     let (st, v) = act("/agent-api/act/chill/exit", T1, json!({"state": "direct_keep_ai"})).await;
     assert_eq!((st, v["reason"].as_str()), (403, Some("act_source")));
+    // device location (lost-found.md R2/D7): reading is read-only; locate needs act but not
+    // agent.act-allow; nothing about BSSIDs or the cell reaches the agent
+    let (st, v) = call("/agent-api/location", Some(T2)).await;
+    assert_eq!((st, v["location"]["map_url"].as_str()), (200, Some("https://www.google.com/maps/search/?api=1&query=1.000000,2.000000")), "{v}");
+    assert_eq!(v["last_job"]["reason"], "Could not reach Google");
+    assert!(!v.to_string().contains("00:5e:00:53") && !v.to_string().contains("54321"), "{v}");
+    // the history: a read token is enough; shaped the same, no cell id, the limit clamped
+    assert_eq!(call("/agent-api/location/history", None).await.0, 401);
+    let (st, v) = call("/agent-api/location/history?limit=2", Some(T2)).await;
+    assert_eq!((st, v["items"].as_array().map(Vec::len), v["total"].as_u64()), (200, Some(2), Some(3)), "{v}");
+    assert_eq!(v["items"][0]["map_url"], "https://www.google.com/maps/search/?api=1&query=1.000000,2.000000");
+    assert!(!v.to_string().contains("54321") && !v.to_string().contains("sent_summary"), "{v}");
+    let (st, v) = call("/agent-api/location/history?limit=0", Some(T2)).await;
+    assert_eq!((st, v["items"].as_array().map(Vec::len)), (200, Some(1)), "at least one: {v}");
+    let (st, v) = act("/agent-api/locate", T2, json!({"source": "web"})).await;
+    assert_eq!((st, v["reason"].as_str()), (403, Some("read_only_token")));
+    assert!(locate_seen.lock().unwrap().is_empty());
+    let (st, v) = act("/agent-api/locate", T1, json!({"source": "web", "lang": "zh"})).await;
+    assert_eq!((st, v["state"].as_str(), v["job"].as_u64()), (200, Some("started"), Some(3)), "an act token outside act-allow may locate");
+    assert_eq!(locate_seen.lock().unwrap().last().cloned(), Some(json!({"source": "mcp", "lang": "en"})), "rebuilt as mcp");
+    // Lost & Found writes: a read token is refused at the route (403 read_only_token), an act
+    // token goes past the check (whatever the stub core then answers is not a 403)
+    for (path, body) in [
+        ("/agent-api/lostfound/accept", json!({"mode": "current"})),
+        ("/agent-api/lostfound/lost", json!({"state": "on"})),
+    ] {
+        let (st, v) = act(path, T2, body.clone()).await;
+        assert_eq!((st, v["reason"].as_str()), (403, Some("read_only_token")), "{path}: {v}");
+        let (st, v) = act(path, T1, body).await;
+        assert_ne!(st, 403, "{path}: an act token is let through: {v}");
+        assert_ne!(v["reason"].as_str(), Some("read_only_token"), "{path}: {v}");
+    }
     std::fs::write(&act_allow, "127.0.0.1/32\n").unwrap();
     // act taken back: the third column dropped = read, the line deleted = no token
     std::fs::write(&tf, format!("claude {T1}\nhermes {T2}\n")).unwrap();

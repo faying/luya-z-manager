@@ -466,6 +466,19 @@ const PAGES = {
       ok(await p.inputValue("#smsc-to") === "" && await p.inputValue("#smsc-body") === "", "the form empties after the send");
       const ids = s1.op_ids.filter((x) => x.startsWith("lw-"));
       ok(new Set(ids).size === ids.length, "own op_id, not resent");
+      // 1207-S1: u60d can't tell whether it went out → 「maybe sent」, not 「没有生效」, form emptied
+      await mock("/mock/control?noreadback=true");
+      await p.fill("#smsc-to", "+886 912-000-451");
+      await p.fill("#smsc-body", "测试 e2e");
+      await send.click();
+      await p.waitForSelector("#smsc-confirm", { timeout: 5000 }).catch(() => {});
+      await p.click("#smsc-confirm .nd-btn--confirm");
+      await p.waitForFunction(() => /结果未知/.test(document.querySelector("#smsc-op")?.textContent ?? ""), null, { timeout: 20000 }).catch(() => {});
+      const maybe = await txt(p, "#smsc-op");
+      ok(/可能已经发出/.test(maybe) && !/没有生效/.test(maybe), `unknown reads as maybe sent: ${maybe}`);
+      ok(await p.locator("#smsc-op .t-note--warn").count() > 0, "unknown: warn tone");
+      ok(await p.inputValue("#smsc-to") === "" && await p.inputValue("#smsc-body") === "", "unknown: the form empties too");
+      ok((await stats()).sms_sends.length === s1.sms_sends.length + 1, "unknown: one send, not resent");
     },
   },
   changes: {

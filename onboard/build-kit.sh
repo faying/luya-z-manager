@@ -438,6 +438,11 @@ python3 -I "$ONB/third-party.py" --check --kit "$KIT" --cargo-metadata "$WORK/ca
   --alpine-lock "$ROOT/scripts/esim/alpine.lock" --apk-dir "$CACHE/alpine-pkgs" --list "$ONB/third-party.list" \
   -o "$KIT/THIRD-PARTY.md" || die "第三方许可证清单不完整（ESIM_TGZ 用现成包时 $CACHE/alpine-pkgs 也要有对应的 .apk）"
 
+# 设备上的 ash 读到行尾的 CR 会解析失败：Windows 上 core.autocrlf=true 克隆的仓库会给脚本加 CR
+# （.gitattributes 已固定 LF，这里再拦一次；docs/research/ext-1208-sadykov-manager-132.md 1208-G1）
+_crlf=$(find "$KIT" -type f \( -name '*.sh' -o -name '*.init' -o -name '*.example' -o -name '*.json' \) -exec grep -lI "$(printf '\r')" {} + 2>/dev/null | sed "s|^$KIT/||" || true)   # 没有命中时 grep 回 1：pipefail 下不能当失败
+[ -z "$_crlf" ] || die "这些脚本带 Windows 换行（CR），设备上跑不了；用 LF 重新检出再打包：$(echo $_crlf)"
+
 # MANIFEST.txt：前面是给人看的来源（第 3 行起，打完包会印出几行），
 # 「sha256」那一行之后是 install.sh 要逐个核对的「摘要  路径」（两个空格）
 kit_hashes() {

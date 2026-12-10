@@ -623,6 +623,13 @@ pub fn operator(mcc: u16, mnc: u16) -> Option<&'static str> {
         (302, 220 | 221) => "Telus",
         (302, 610 | 640) => "Bell",
         (302, 720) => "Rogers",
+        (334, 20) => "Telcel",
+        (334, 50 | 90) => "AT&T México",
+        (334, 3 | 30) => "Movistar",
+        (222, 1) => "TIM",
+        (222, 10) => "Vodafone IT",
+        (222, 88) => "WINDTRE",
+        (222, 50) => "iliad",
         (234, 10) => "O2 UK",
         (234, 15) => "Vodafone UK",
         (234, 20) => "Three UK",
@@ -1021,7 +1028,14 @@ pub struct Station {
     /// as GHz so it is never read as the cellular 5G).
     pub band: &'static str,
     pub channel: Option<u32>,
+    /// The AP interface's channel width (what the AP runs, not what this client got).
     pub width_mhz: Option<u32>,
+    /// The width this client negotiated: the wider of its tx/rx bitrate lines ("… 160MHz …";
+    /// no width token = 20). Lower than `width_mhz` = the client, not the AP, is narrower.
+    pub link_mhz: Option<u32>,
+    /// The same per direction: tx bitrate (client download) and rx bitrate (client upload).
+    pub link_down_mhz: Option<u32>,
+    pub link_up_mhz: Option<u32>,
     /// From the station's tx bitrate: EHT = Wi-Fi 7, HE = 6, VHT = 5, HT = 4.
     pub wifi_gen: Option<u8>,
     /// Negotiated link rates in Mbit/s (AP tx = client download).
@@ -1106,6 +1120,18 @@ pub fn parse_bitrate(v: &str) -> (Option<u32>, Option<u8>) {
     (mbps, wgen)
 }
 
+/// The channel width in a station's bitrate line: "… 160MHz …" → 160; `iw` writes no width
+/// for 20 MHz, so a rate without one is 20. No rate at all → None.
+pub fn bitrate_mhz(v: &str) -> Option<u32> {
+    v.split_whitespace().next()?.parse::<f64>().ok()?;
+    Some(
+        v.split_whitespace()
+            .filter_map(|w| w.strip_suffix("MHz")?.parse::<u32>().ok())
+            .max()
+            .unwrap_or(20),
+    )
+}
+
 /// AP interfaces from `iw dev`: "Interface wlan0" … "type AP".
 pub fn ap_ifaces(iw_dev: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1155,11 +1181,15 @@ pub fn parse_station_dump(text: &str, iface: &str) -> Vec<Station> {
                 let (m, g) = parse_bitrate(v.trim());
                 st.link_down_mbps = m;
                 st.wifi_gen = g.or(st.wifi_gen);
+                st.link_down_mhz = bitrate_mhz(v.trim());
+                st.link_mhz = st.link_mhz.max(st.link_down_mhz);
             }
             "rx bitrate" => {
                 let (m, g) = parse_bitrate(v.trim());
                 st.link_up_mbps = m;
                 st.wifi_gen = st.wifi_gen.or(g);
+                st.link_up_mhz = bitrate_mhz(v.trim());
+                st.link_mhz = st.link_mhz.max(st.link_up_mhz);
             }
             _ => {}
         }
@@ -1194,6 +1224,23 @@ pub fn rate(prev: Option<(u64, i64)>, now_bytes: u64, t: i64) -> Option<u64> {
 /// The Wi-Fi part of one station, shared by /api/netinfo clients and
 /// /api/network/clients `wifi`.
 pub fn station_wifi_json(st: &Station) -> Value {
+    let mut v = station_wifi_base(st);
+    // only when read (the old shape stays for clients that pin it)
+    if let Some(o) = v.as_object_mut() {
+        for (k, m) in [
+            ("link_mhz", st.link_mhz),
+            ("link_down_mhz", st.link_down_mhz),
+            ("link_up_mhz", st.link_up_mhz),
+        ] {
+            if let Some(m) = m {
+                o.insert(k.into(), m.into());
+            }
+        }
+    }
+    v
+}
+
+fn station_wifi_base(st: &Station) -> Value {
     json!({
         "mac": st.mac,
         "iface": st.iface,

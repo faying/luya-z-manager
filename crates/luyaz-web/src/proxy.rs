@@ -77,6 +77,7 @@ const OWN_PREFIX: &[&str] = &[
     "/tools/speedtest",
     "/router/signal-detect",
     "/tools/diagnose",
+    "/tools/location",
     "/device-info",
     "/router/qci",
     "/tools/cpu",
@@ -122,6 +123,8 @@ const OWN_PREFIX: &[&str] = &[
     "/router/dns",
     // travel-assist §4
     "/usage",
+    // playability E-T4: the passport page and its body
+    "/passport",
 ];
 
 /// Paths anyone may load: assets, the login page, the language switch, the link status.

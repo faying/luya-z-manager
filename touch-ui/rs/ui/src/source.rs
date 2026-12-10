@@ -87,6 +87,7 @@ pub struct Polled {
     /// the usage ledger changed
     pub usage: bool,
     pub alerts: bool,
+    pub lost: bool,
     pub diagnose: bool,
 }
 
@@ -194,6 +195,17 @@ pub trait Source {
     /// That request's answer, once: (HTTP status, the core's error code); status 0 = core not
     /// reached. None = still out, or none sent.
     fn sim_reread_take(&mut self) -> Option<(i32, String)>;
+    /// 扫码连接: read the AP list (ap None) or, after the confirm, one AP's key, off the LVGL
+    /// thread. Returns the ask's number (a newer ask drops an older one); None = not started.
+    fn wifi_share_ask(&mut self, _ap: Option<&str>) -> Option<u32> {
+        None
+    }
+    /// The answer to an ask, with its number, once it is in.
+    fn wifi_share_take(&mut self) -> Option<(u32, crate::data::wifi_share::Share)> {
+        None
+    }
+    /// Forget any ask out (the drawer closed): its answer is dropped, never read.
+    fn wifi_share_drop(&mut self) {}
     /// chill: also measure through CHILL (`path:"chill"`); roaming_ok: full while roaming (R11)
     fn speedtest_start(&mut self, chill: bool, roaming_ok: bool) -> bool;
     fn speedtest_stop(&mut self) -> bool;

@@ -69,6 +69,8 @@ pub struct Cfg {
     alerts: String,
     /// `regress-sms-off`: the owner turned regress SMS off (detection goes on)
     regress_off: String,
+    /// `/data/luyaz/SAFE`: global safe mode (1209X-J1); the first row says so while it exists
+    safe: String,
     crash: String,
     data_dir: String,
     tmp_dir: String,
@@ -77,6 +79,8 @@ pub struct Cfg {
     rc: String,
     ps: Vec<String>,
     wget: Vec<String>,
+    /// `iw`, for each AP's actual channel width
+    iw: Vec<String>,
     proc_dir: String,
     heartbeat: String,
     marker: String,
@@ -119,6 +123,8 @@ pub struct Cfg {
     kmsg: String,
     jsonfilter: Vec<String>,
     wan_if: String,
+    /// The IPA netdev's tx queues (`tx-*/tx_timeout`, ext-1210 IPA §E4).
+    ipa_queues: String,
     route: String,
     selftest_wait: i64,
     scorecard_url: String,
@@ -159,6 +165,7 @@ impl Cfg {
             clock_ok: s("DOC_CLOCK_OK", &format!("{guard_tmp}/clock-ok")),
             alerts: s("DOC_ALERTS", "/data/alerts"),
             regress_off: s("DOC_REGRESS_SMS_OFF", luyaz_api::alerts::REGRESS_SMS_OFF),
+            safe: s("DOC_SAFE", "/data/luyaz/SAFE"),
             crash: s("DOC_CRASH", "/data/crashlog"),
             data_dir: s("DOC_DATA", "/data"),
             tmp_dir: s("DOC_TMP", "/tmp"),
@@ -167,6 +174,7 @@ impl Cfg {
             rc: s("DOC_RC", "/etc/rc.local"),
             ps: w("DOC_PS", "ps w"),
             wget: w("DOC_WGET", "wget"),
+            iw: w("DOC_IW", "/usr/sbin/iw"),
             proc_dir: s("DOC_PROC", "/proc"),
             heartbeat: s("DOC_HEARTBEAT", "/tmp/scenario.heartbeat"),
             marker: s("DOC_MARKER", "/tmp/luyaz/wifiguard.took-over"),
@@ -209,6 +217,7 @@ impl Cfg {
             kmsg: s("DOC_KMSG", "/dev/kmsg"),
             jsonfilter: w("DOC_JSONFILTER", "jsonfilter"),
             wan_if: s("DOC_WAN_IF", "rmnet_data0"),
+            ipa_queues: s("DOC_IPA_QUEUES", "/sys/class/net/rmnet_ipa0/queues"),
             route: s("DOC_ROUTE", "/proc/net/route"),
             selftest_wait: digits(&s("DOC_SELFTEST_WAIT", "6")).unwrap_or(6),
             scorecard_url: s("DOC_SCORECARD_URL", "http://127.0.0.1:9460/v2/scorecard"),
@@ -219,6 +228,13 @@ impl Cfg {
                 ip: w("DOC_IP", "ip"),
                 template: s("DOC_CHILL_TEMPLATE", "/data/chill/template.yaml"),
                 dir: s("DOC_CHILL_DIR", "/data/chill"),
+                dhcp: s("DOC_CHILL_DHCP", "/etc/config/dhcp"),
+                pidfile: s("DOC_CHILL_PID", "/tmp/chill.core.pid"),
+                lan_v6_flag: s("DOC_LAN_V6_FLAG", "/data/luyaz/scripts/lan-ipv6-off"),
+                lan_v6_sys: s(
+                    "DOC_LAN_V6_SYS",
+                    "/proc/sys/net/ipv6/conf/br-lan/disable_ipv6",
+                ),
             },
             core_env: s("DOC_CORE_ENV", &format!("{data_dir}/core.env")),
             netrec_dir: s("DOC_NETREC_DIR", crate::netrec::DIR),
@@ -330,6 +346,8 @@ fn cat(path: &str) -> Option<String> {
 /// The whole check, in doctor.sh's order. `None` slots are rows of later batches.
 pub fn run(c: &Cfg, mode: Mode) -> Vec<Row> {
     let mut rows = Vec::new();
+    // global safe mode first: while it is on, the rows below (core, web, phone … down) follow from it
+    rows.extend(safe_mode(c));
     // the manifest: first line for people, last row for --tsv (R9)
     TIMED_OUT.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let m = manifest::state(c, false);
@@ -359,6 +377,7 @@ pub fn run(c: &Cfg, mode: Mode) -> Vec<Row> {
     rows.extend(cards(c));
     rows.extend(esim_lock(c));
     rows.push(crashes(c, unread));
+    rows.extend(ipa_txq(c));
     rows.push(disk(c));
     rows.extend(tmp_disk(c));
     rows.extend(netrec(c));
@@ -375,6 +394,25 @@ pub fn run(c: &Cfg, mode: Mode) -> Vec<Row> {
         rows.push(mrow);
     }
     rows
+}
+
+/// 1209X-J1: `/data/luyaz/SAFE` exists = the luyaz inits start nothing (the owner's switch, or
+/// luyaz-recover.sh after 3 short unasked boots). No row at all when it is off.
+fn safe_mode(c: &Cfg) -> Option<Row> {
+    // the inits test `[ -e ]`: a directory or an unreadable SAFE counts as on too
+    std::fs::metadata(&c.safe).ok()?;
+    let t = std::fs::read(&c.safe).unwrap_or_default();
+    let line = String::from_utf8_lossy(&t);
+    let line = line.lines().next().unwrap_or("").trim();
+    let line: String = line.chars().take(120).collect();
+    Some(row(
+        "warn",
+        "safe",
+        "安全模式",
+        format!("SAFE 开着（{line}）：luyaz-core/web/phone/audio/chill 不会启动，原厂、SSH、Tailscale、哨兵照常；删 /data/luyaz/SAFE（tools/luyaz safe off）后下次开机恢复"),
+        "Safe mode",
+        format!("SAFE is on ({line}): luyaz-core/web/phone/audio/chill do not start; stock services, SSH, Tailscale and the sentinel run as usual; delete /data/luyaz/SAFE (tools/luyaz safe off), normal from the next boot"),
+    ))
 }
 
 /// `[ -c ]` names in the overlay's rc.d (`ls -la | awk '/^c/ {print $NF}'`), in ls order
@@ -534,8 +572,15 @@ fn phonehome(c: &Cfg) -> Row {
             })
         })
         .count();
+    // a live channel back to ZTE is a warning: TR-069 on with an ACS set (remote config and
+    // firmware), or MQTT reporting on and its client running; on-but-idle is the stock state
+    let level = if (tre == "1" && !tru.is_empty()) || (mq == "1" && pmq) {
+        "warn"
+    } else {
+        "ok"
+    };
     row(
-        "ok",
+        level,
         "phonehome",
         "原厂外联上报",
         format!(
@@ -725,18 +770,28 @@ fn boot_sync(c: &Cfg) -> Row {
     }
 }
 
+/// The `zwrt_mc.device.manager` methods the anonymous session must not reach (rpc-acl.sh's
+/// METHODS, same order). The first six are anonymous in the stock B31 ACL; the rest are not
+/// (2026-12-09, web.json.b31) but are as dangerous, so a firmware that opens them shows here too.
+pub(crate) const RPC_ACL_FNS: [&str; 11] = [
+    "fac_open",
+    "fac_close",
+    "fac_reset",
+    "fac_reboot",
+    "fac_query_key",
+    "adb_switch",
+    "adb_switch_no_login",
+    "device_reset",
+    "set_device_info",
+    "device_restore_proc",
+    "device_resest_backuprestore_proc",
+];
+
 /// The stock rpcd ACL lets the anonymous session reach the factory/ADB methods (B31,
 /// 2026-10-16). Asked with `session access`, never by calling them; a warning, not an error.
 fn rpc_acl(c: &Cfg) -> Row {
     let (mut hit, mut no) = (Vec::new(), 0);
-    for f in [
-        "fac_open",
-        "fac_close",
-        "fac_reset",
-        "fac_reboot",
-        "fac_query_key",
-        "adb_switch",
-    ] {
+    for f in RPC_ACL_FNS {
         let q = format!(
             r#"{{"ubus_rpc_session":"00000000000000000000000000000000","scope":"ubus","object":"zwrt_mc.device.manager","function":"{f}"}}"#
         );
@@ -760,7 +815,7 @@ fn rpc_acl(c: &Cfg) -> Row {
             ),
         );
     }
-    let (z, e) = if no == 6 {
+    let (z, e) = if no == RPC_ACL_FNS.len() {
         (
             "出厂/ADB 方法要登录才能调",
             "Factory/ADB methods need a login",
@@ -1147,15 +1202,74 @@ fn hostapd_count(ps: &str) -> usize {
         .count()
 }
 
+/// Each AP's band and actual width (" · 2.4G 40 MHz · 6G 320 MHz"), the band and the set width
+/// from the core's wifi block (the slots carry whatever band the radio mode put there), the actual
+/// one from `iw dev <if> info`; an AP running narrower than set says both (5 GHz's automatic
+/// channel can land on 80 when 160 is set: research ext-1209 §12). Informational only: nothing
+/// here makes the row a warning. Empty when the core or `iw` does not answer.
+fn wifi_widths(c: &Cfg) -> (String, String) {
+    let out = sh_raw(&c.wget, &["-q", "-T", "2", "-O", "-", &c.core_url], true);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) else {
+        return Default::default();
+    };
+    let d = &v["blocks"]["wifi"]["data"];
+    let mut aps = Vec::new();
+    for (slot, ifname) in [("band_2g", "wlan0"), ("band_5g", "wlan2")] {
+        let r = &d[slot];
+        if r["ap_on"] != true || r["radio_on"] == false {
+            continue;
+        }
+        let Some(actual) = iw_width(&sh_raw(&c.iw, &["dev", ifname, "info"], true)) else {
+            continue;
+        };
+        let band = r["band"].as_str().unwrap_or_default().to_owned();
+        let set = r["htmode"].as_str().unwrap_or_default().to_owned();
+        aps.push((band, set, actual));
+    }
+    widths_text(&aps)
+}
+
+/// MHz from `iw dev <if> info`'s "width: 80 MHz".
+fn iw_width(out: &str) -> Option<u32> {
+    let rest = &out[out.find("width:")? + 6..];
+    rest.split_whitespace().next()?.parse().ok()
+}
+
+/// (band "2g"/"5g"/"6g", uci htmode like "EHT160", actual MHz) → the row's tail.
+fn widths_text(aps: &[(String, String, u32)]) -> (String, String) {
+    let (mut zh, mut en) = (String::new(), String::new());
+    for (band, htmode, actual) in aps {
+        let name = match band.as_str() {
+            "2g" => "2.4G",
+            "5g" => "5G",
+            "6g" => "6G",
+            _ => continue,
+        };
+        let digits = htmode.trim_start_matches(|ch: char| !ch.is_ascii_digit());
+        match digits.parse::<u32>() {
+            Ok(set) if set > *actual => {
+                zh.push_str(&format!(" · {name} 设 {set} 实跑 {actual} MHz"));
+                en.push_str(&format!(" · {name} set {set}, running {actual} MHz"));
+            }
+            _ => {
+                zh.push_str(&format!(" · {name} {actual} MHz"));
+                en.push_str(&format!(" · {name} {actual} MHz"));
+            }
+        }
+    }
+    (zh, en)
+}
+
 fn wifi(c: &Cfg) -> Row {
     if hostapd_count(&sh_raw(&c.ps, &[], true)) > 0 {
+        let (zh, en) = wifi_widths(c);
         return row(
             "ok",
             "wifi",
             "Wi-Fi",
-            "在广播".into(),
+            format!("在广播{zh}"),
             "Wi-Fi",
-            "Broadcasting".into(),
+            format!("Broadcasting{en}"),
         );
     }
     // 情景有意关掉的（在家）不算问题：问后台当前情景是不是关 Wi-Fi 的那种
@@ -1563,6 +1677,34 @@ fn crashes(c: &Cfg, unread: usize) -> Row {
     }
 }
 
+/// The cellular data path's tx queue stalls this boot: the kernel's netdev watchdog counts each
+/// `NETDEV WATCHDOG: rmnet_ipa0 (ipa): transmit queue 0 timed out` in `tx-N/tx_timeout` (12-10:
+/// 7 on u60, 1 on u60g). The kernel recovers by itself; the row only says how often it happened,
+/// so a slow or stuck upload can be matched to it. No row when there are none or the netdev is
+/// not there (another platform).
+fn ipa_txq(c: &Cfg) -> Option<Row> {
+    let dir = std::fs::read_dir(&c.ipa_queues).ok()?;
+    let mut n: u64 = 0;
+    for e in dir.flatten() {
+        if e.file_name().to_string_lossy().starts_with("tx-") {
+            let t = std::fs::read_to_string(e.path().join("tx_timeout")).unwrap_or_default();
+            n += t.trim().parse::<u64>().unwrap_or(0);
+        }
+    }
+    (n > 0).then(|| {
+        row(
+            "ok",
+            "ipa-txq",
+            "蜂窝数据通道",
+            format!("本次开机发送队列卡住 {n} 次（内核自己恢复；上传变慢或断流时对照这个数）"),
+            "Cellular data path",
+            format!(
+                "Tx queue stalled {n} times this boot (the kernel recovers; check against slow or stalled uploads)"
+            ),
+        )
+    })
+}
+
 /// `$DF -k "$DATA_DIR" | tail -n 1 | awk '{print $(NF - 2)}'`
 fn df_free(out: &str) -> Option<i64> {
     let s = out.strip_suffix('\n').unwrap_or(out);
@@ -1870,3 +2012,5 @@ mod selftest;
 mod standby;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_wifi;

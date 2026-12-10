@@ -42,6 +42,7 @@ pub struct Live {
     scenario: Cached<Scenario>,
     netinfo: Cached<Netinfo>,
     alerts: Cached<Alerts>,
+    lost: Cached<super::lost::Lost>,
     esim: Cached<Esim>,
     speed: Cached<Speedtest>,
     ladder: Cached<Ladder>,
@@ -57,6 +58,9 @@ pub struct Live {
     aux: Option<Task<(i32, i32, i32)>>,
     /// 重新读取卡槽: the one request out
     reread: Option<Task<(i32, String)>>,
+    /// 扫码连接: the one ask out and its number
+    share: Option<(u32, Task<super::wifi_share::Share>)>,
+    share_n: u32,
     /// 电池与充电's write and the PUT out for it
     charge: ChargeCtl,
     charge_put: Option<Task<super::core_api::Reply>>,
@@ -74,6 +78,7 @@ impl Live {
             scenario: Cached::new(Scenario::new()),
             netinfo: Cached::new(Netinfo::default()),
             alerts: Cached::new(Alerts::default()),
+            lost: Cached::new(super::lost::Lost::default()),
             esim: Cached::new(Esim::default()),
             speed: Cached::new(Speedtest::default()),
             ladder: Cached::new(Ladder::default()),
@@ -88,6 +93,8 @@ impl Live {
             chill: Cached::new(Chill::default()),
             aux: None,
             reread: None,
+            share: None,
+            share_n: 0,
             charge: ChargeCtl::default(),
             charge_put: None,
             bl: Backlight::init(),
@@ -219,6 +226,7 @@ impl Live {
             landing: self.landing.get().cloned(),
             direct_lat: self.direct_lat.get().cloned(),
             today: self.today.get().cloned(),
+            lost: self.lost.get().cloned(),
             usage_days: self.usage.get().to_vec(),
 
             bl_panel_lit: self.bl.panel_lit() as i32,
@@ -356,6 +364,10 @@ impl Source for Live {
         let mut ag = self.agent.clone();
         let active = a.alerts;
         p.alerts = self.alerts.poll(move |s| s.poll(&mut ag, active) as u32) != 0;
+        // lost mode: one read on a lit screen (see data/lost.rs: read only)
+        let mut ag = self.agent.clone();
+        let lit = a.lit;
+        p.lost = self.lost.poll(move |s| s.poll(&mut ag, lit) as u32) != 0;
         p
     }
 
@@ -525,6 +537,30 @@ impl Source for Live {
         };
         self.reread = None;
         Some(r)
+    }
+    fn wifi_share_ask(&mut self, ap: Option<&str>) -> Option<u32> {
+        let mut api = self.agent.clone();
+        let ap = ap.map(str::to_owned);
+        self.share_n = self.share_n.wrapping_add(1);
+        // a newer ask replaces the older: its receiver goes, so its answer is never read
+        self.share = Task::start_own(move || super::wifi_share::read(&mut api, ap.as_deref())).map(|t| (self.share_n, t));
+        self.share.as_ref().map(|s| s.0)
+    }
+    fn wifi_share_take(&mut self) -> Option<(u32, super::wifi_share::Share)> {
+        let (n, t) = self.share.as_ref()?;
+        let r = match t.take() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                super::wifi_share::Share::List(Err(super::wifi_share::Fail::Unreachable))
+            }
+        };
+        let n = *n;
+        self.share = None;
+        Some((n, r))
+    }
+    fn wifi_share_drop(&mut self) {
+        self.share = None;
     }
     fn speedtest_start(&mut self, chill: bool, roaming_ok: bool) -> bool {
         self.speed.start(&mut self.agent, chill, roaming_ok)

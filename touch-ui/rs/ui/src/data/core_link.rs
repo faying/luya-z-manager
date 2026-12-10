@@ -92,9 +92,10 @@ const B_HEAT: usize = 17;
 const B_WIFI_DFS: usize = 18;
 const B_CARDS: usize = 19;
 const B_CHARGE: usize = 20;
-const B_COUNT: usize = 21;
+const B_WIFI: usize = 21;
+const B_COUNT: usize = 22;
 const V2_NAMES: [&str; B_COUNT] =
-    ["signal", "battery", "charger", "live", "sms", "sms_list", "sim", "qos", "clients", "wlan", "nfc", "dhcp", "interfaces", "typec", "powerbank", "regress", "display", "heat", "wifi_dfs", "cards", "charge"];
+    ["signal", "battery", "charger", "live", "sms", "sms_list", "sim", "qos", "clients", "wlan", "nfc", "dhcp", "interfaces", "typec", "powerbank", "regress", "display", "heat", "wifi_dfs", "cards", "charge", "wifi"];
 
 #[derive(Default, Clone)]
 struct Blk {
@@ -240,6 +241,22 @@ fn num(o: &[u8], key: &str, def: i64) -> i64 {
 
 fn small(o: &[u8], key: &str) -> i32 {
     num(o, key, 0) as i32
+}
+
+/// The core's `wifi` block (core 1.129.0+): which band each radio is on, the radio mode, and the
+/// channel and width as uci has them. An older core has none of it; the fields stay empty.
+fn read_wifi_radios(s: &[u8], d: &mut core_snapshot_t) {
+    d.wifi_mode = jget(s, "radio_mode", 24);
+    for (key, band, ch, ht) in [
+        ("band_2g", &mut d.wifi_band1, &mut d.wifi_chan1, &mut d.wifi_ht1),
+        ("band_5g", &mut d.wifi_band2, &mut d.wifi_chan2, &mut d.wifi_ht2),
+    ] {
+        if let Some(b) = json::get(s, key, 1024) {
+            *band = jget(&b, "band", 8);
+            *ch = jget(&b, "channel", 12);
+            *ht = jget(&b, "htmode", 16);
+        }
+    }
 }
 
 fn read_net(s: &[u8], d: &mut core_snapshot_t) {
@@ -497,6 +514,9 @@ pub fn decode_snapshot(buf: &[u8]) -> Option<core_snapshot_t> {
         } else {
             yes("on_dfs") as i32
         };
+    }
+    if let Some(s) = section("wifi") {
+        read_wifi_radios(&s, &mut d);
     }
     d.cards = section("cards").and_then(|s| cards(&s));
     d.charge = section("charge").map(|s| super::battery::charge_of(&s));
@@ -863,7 +883,7 @@ impl CoreLink {
     /// The fresh blocks as one old-/state object: signal → net, charger → power, live →
     /// system + traffic, sms + sms_list → sms {unread, list}. None when it would not fit.
     fn v2_rebuild(&self) -> Option<Vec<u8>> {
-        const SAME: [(usize, &str); 15] = [
+        const SAME: [(usize, &str); 16] = [
             (B_SIGNAL, "net"),
             (B_BATTERY, "battery"),
             (B_CHARGER, "power"),
@@ -879,6 +899,7 @@ impl CoreLink {
             (B_HEAT, "heat"),
             (B_WIFI_DFS, "wifi_dfs"),
             (B_CARDS, "cards"),
+            (B_WIFI, "wifi"),
         ];
         let mut out: Vec<u8> = b"{\"v2\":1".to_vec();
         let mut cat = |parts: &[&[u8]]| {

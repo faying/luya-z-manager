@@ -242,3 +242,10 @@ fn poll_until_abort_stops_at_once_and_reports_why() {
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(poll_until_abort(Duration::ZERO, || false, || false), (false, false));
 }
+
+#[test]
+fn a_single_band_mode_keeps_the_second_ap_off() {
+    assert!(!second_wanted(true, true, true));
+    assert!(second_wanted(false, true, true));
+    assert!(!second_wanted(false, true, false));
+}

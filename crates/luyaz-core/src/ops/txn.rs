@@ -923,7 +923,8 @@ impl Txn {
                     if self.ever_matched {
                         return self.finish(Phase::Cancelled, Reason::ManualChange);
                     }
-                    if self.apply_failed {
+                    // 射频模式切换跑着时读不出值：读到旧值就是它失败、自己退回了，不用等到时限
+                    if self.apply_failed || (self.item == super::spec::WIFI_RADIO && r.registered) {
                         return self.finish(Phase::NotApplied, Reason::Ignored);
                     }
                 } else if !blank(v) && !self.transient_values() {

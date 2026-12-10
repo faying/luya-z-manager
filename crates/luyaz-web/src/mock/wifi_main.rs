@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use super::{Mock, active_op, set_field};
 
-const KEYS: [&str; 5] = ["on", "wifi6", "country", "band_2g", "band_5g"];
+const KEYS: [&str; 6] = ["on", "wifi6", "country", "radio_mode", "band_2g", "band_5g"];
 
 #[derive(Default)]
 struct Hooks {
@@ -42,9 +42,10 @@ fn defaults() -> Value {
         "on": true,
         "wifi6": true,
         "country": "CN",
-        "band_2g": {"ap_on": true, "radio_on": true, "ssid": "U60-Home", "encryption": "psk2+ccmp", "has_password": true,
+        "radio_mode": "2g_5g_split",
+        "band_2g": {"band": "2g", "ap_on": true, "radio_on": true, "ssid": "U60-Home", "encryption": "psk2+ccmp", "has_password": true,
                     "hidden": false, "channel": "auto", "txpower": "100", "htmode": "HT20"},
-        "band_5g": {"ap_on": true, "radio_on": true, "ssid": "U60-Home-5G", "encryption": "psk2+psk3+ccmp", "has_password": true,
+        "band_5g": {"band": "5g", "ap_on": true, "radio_on": true, "ssid": "U60-Home-5G", "encryption": "psk2+psk3+ccmp", "has_password": true,
                     "hidden": false, "channel": "149", "txpower": "100", "htmode": "VHT80"},
     })
 }
@@ -238,11 +239,52 @@ fn settings(m: &Arc<Mock>, body: &Value) -> Response {
     axum::Json(json!({"ok": true, "action": A, "result": result, "op": {"op_id": id, "phase": "applying"}})).into_response()
 }
 
+/// `wifi.radio_mode`: a transaction on item `wifi.radio` that moves the radios.
+fn radio(m: &Arc<Mock>, body: &Value) -> Response {
+    const A: &str = "wifi.radio_mode";
+    m.page_ops.lock().unwrap().push(body.clone());
+    let mode = body["params"]["mode"].as_str().unwrap_or_default().to_owned();
+    if mode.is_empty() || mode.ends_with("_mlo") || body["source"].as_str().is_none() {
+        return reply_err(StatusCode::BAD_REQUEST, A, "invalid_parameter", "mode must be one of the radio modes", None);
+    }
+    let mut want = current(m);
+    want["radio_mode"] = json!(mode);
+    let mut ids = mode.split('_').filter(|x| x.ends_with('g'));
+    let first = ids.next().unwrap_or("2g");
+    let second = ids.next();
+    want["band_2g"]["band"] = json!(first);
+    want["band_5g"]["band"] = json!(second.unwrap_or(if first == "2g" { "5g" } else { "2g" }));
+    want["band_5g"]["ap_on"] = json!(second.is_some());
+    let id = body["op_id"].as_str().unwrap_or("mock-radio").to_owned();
+    let base = json!({"op_id": id, "action": A, "item": "wifi.radio", "source": "web", "undo": false,
+        "source_zh": "网页", "source_en": "Web", "what_zh": "射频模式", "what_en": "Radio mode",
+        "reason": null, "can_revert": false, "can_keep": false, "steps": []});
+    let mut active = base.clone();
+    for (k, v) in [("phase", json!("verifying")), ("say_zh", json!("正在换射频模式")), ("say_en", json!("Changing the radio mode")),
+        ("mark", Value::Null), ("stay", json!("live")), ("remaining_ms", json!(780000))] {
+        active[k] = v;
+    }
+    let mut last = base;
+    for (k, v) in [("phase", json!("confirmed")), ("reason", json!("verified")), ("mark", json!("ok")), ("stay", json!("brief")),
+        ("acked", json!(false)), ("needs_ack", json!(false)), ("say_zh", json!("射频模式已切换")), ("say_en", json!("Radio mode changed"))] {
+        last[k] = v;
+    }
+    publish_op(m, active, Value::Null);
+    let m2 = m.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        publish_keys(&m2, &want);
+        publish_op(&m2, Value::Null, last);
+    });
+    axum::Json(json!({"ok": true, "action": A, "result": {"status": "ok"}, "op": {"op_id": id, "phase": "applying"}})).into_response()
+}
+
 /// `/control` bodies this page's writes send; None = not this page's.
 pub(super) fn control(m: &Arc<Mock>, body: &Value, noreadback: bool) -> Option<Response> {
     let action = body["action"].as_str()?;
     match action {
         "wifi.settings" => Some(settings(m, body)),
+        "wifi.radio_mode" => Some(radio(m, body)),
         "wifi.power_save" => {
             m.page_ops.lock().unwrap().push(body.clone());
             let Some(on) = body["params"]["enabled"].as_bool() else {

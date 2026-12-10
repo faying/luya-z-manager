@@ -16,3 +16,4 @@ logo 是各运营商的商标，只用来标出所连的网络。SVG 随公开�
   verizon.svg（Commons Verizon 2024.svg，2024 起去掉红勾）、rakuten.svg（Commons Rakuten Mobile logo.svg；原来的是乐天集团的 R）。
   其余 19 个核对为现行版。3 Macau 用 three-hk、澳门电信用 china-telecom、联通香港用 china-unicom、PCCW/HKT 用 csl。
 - cmlink.png：2026-09-26，esim.cmlink.com 页头 logo@3x.png（没有官方 SVG），裁掉「| eSIM」。触屏按卡的 SPN=CMLink 选它（IMSI 454-12 与 CMHK 共用）；网页只认 SVG，暂不用。
+- 2026-12-05 新增（Wikimedia Commons）：telcel（Telcel logo 2022.svg）、movistar（Movistar 2020 logo.svg）、tim（TIM logo (2016-present).svg）、rogers（Rogers logo.svg）、bell（Bell logo.svg，四周加了 4 单位透明边，否则触屏脚本从角落填色会把「B」吃掉）、telus（Telus-Logo.svg）。AT&T México 用 att。

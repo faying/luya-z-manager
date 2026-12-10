@@ -984,3 +984,35 @@ fn one_operation_at_a_time() {
     assert!(claim(&mut o, OpKind::Reverting).is_ok());
     assert_eq!(o.kind, OpKind::Reverting);
 }
+
+#[test]
+fn client_width_is_read_from_its_own_bitrate_lines() {
+    assert_eq!(
+        bitrate_mhz("2401.9 MBit/s 160MHz HE-MCS 11 HE-NSS 2 HE-GI 0 HE-DCM 0"),
+        Some(160)
+    );
+    assert_eq!(
+        bitrate_mhz("866.7 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 2"),
+        Some(80)
+    );
+    assert_eq!(
+        bitrate_mhz("144.4 MBit/s MCS 15 short GI"),
+        Some(20),
+        "no width token: 20"
+    );
+    assert_eq!(bitrate_mhz(""), None);
+    // the AP runs 160, this client only got 80 on tx and 40 on rx: 80
+    let dump = "Station aa:bb:cc:dd:ee:ff (on wlan2)\n\
+        \ttx bitrate:\t1201.0 MBit/s 80MHz HE-MCS 11 HE-NSS 2 HE-GI 0 HE-DCM 0\n\
+        \trx bitrate:\t286.7 MBit/s 40MHz HE-MCS 11 HE-NSS 2 HE-GI 0 HE-DCM 0\n";
+    let st = parse_station_dump(dump, "wlan2");
+    assert_eq!(st[0].link_mhz, Some(80));
+    assert_eq!(station_wifi_json(&st[0])["link_mhz"], 80);
+    assert_eq!((st[0].link_down_mhz, st[0].link_up_mhz), (Some(80), Some(40)));
+    assert_eq!(station_wifi_json(&st[0])["link_down_mhz"], 80);
+    assert_eq!(station_wifi_json(&st[0])["link_up_mhz"], 40);
+    assert!(
+        station_wifi_json(&Station::default()).get("link_mhz").is_none(),
+        "not read: absent"
+    );
+}

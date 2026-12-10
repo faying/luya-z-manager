@@ -199,6 +199,27 @@ fn master_writes(want_on: bool, current_on: bool) -> Vec<(&'static str, &'static
 
 /// 总开关关 = 访客也关（有的节）：两个主网络关了、访客还开着，固件跑不起来（`luyaz_wifi::layout`
 /// 的 GUEST_ALONE），关 Wi-Fi 就会被拒。开的时候访客不动（和原厂一样，要自己再开）。
+/// 单频模式（`luyaz_wifi::modes`）里第二个 AP 不属于模式：「Wi-Fi 开」不开它。
+fn second_idle(cur: &Uci) -> bool {
+    get(cur, luyaz_wifi::modes::IDLE) == "1"
+}
+
+/// 6 GHz 的 radio 只认 WPA3、自己的信道和带宽；2.4/5 GHz 没有 320。看请求键落在哪个 radio 上。
+fn band_refusal(cur: &Uci, key: &str, value: &str) -> Option<&'static str> {
+    use luyaz_wifi::modes::{self, Band, SLOT0, SLOT1};
+    let (item, which) = key.rsplit_once('_')?;
+    let slot = match which {
+        "2g" => SLOT0,
+        "5g" => SLOT1,
+        _ => return None,
+    };
+    let band = modes::slot_band(cur, slot);
+    if item == "key" && band == Band::G6 && !(8..=63).contains(&value.len()) {
+        return Some(modes::NEEDS_PASSWORD);
+    }
+    modes::option_refusal(band, item, value)
+}
+
 fn guests_off_with_mains(plan: &mut Plan, cur: &Uci, want_on: bool) {
     if want_on || master_on(cur) == want_on {
         return;
@@ -322,6 +343,12 @@ pub fn main_plan(body: &Map<String, Value>, cur: &Uci) -> Result<Plan, String> {
     }
     for (key, value) in body {
         if let (Some(path), Some(v)) = (main_path(key), body_str(value)) {
+            // 没变的不查：旧值是别处写的，改名之类不能因此被拒
+            if get(cur, &path) != v
+                && let Some(why) = band_refusal(cur, key, &v)
+            {
+                return Err(why.into());
+            }
             plan.put(cur, &path, &v);
         }
     }
@@ -329,6 +356,9 @@ pub fn main_plan(body: &Map<String, Value>, cur: &Uci) -> Result<Plan, String> {
         let want_on = want != "0";
         plan.vendor_on = want_on && get(cur, "wireless.zte_mbb.wifi_onoff") == "0";
         for (path, v) in master_writes(want_on, master_on(cur)) {
+            if want_on && second_idle(cur) && path == "wireless.main_5g.disabled" {
+                continue;
+            }
             plan.put(cur, path, v);
         }
         guests_off_with_mains(&mut plan, cur, want_on);
@@ -514,6 +544,9 @@ pub fn plan_for(
     if let Some(want_on) = master {
         plan.vendor_on = want_on && get(cur, "wireless.zte_mbb.wifi_onoff") == "0";
         for (path, v) in master_writes(want_on, master_on(cur)) {
+            if want_on && second_idle(cur) && path == "wireless.main_5g.disabled" {
+                continue;
+            }
             plan.put(cur, path, v);
         }
         guests_off_with_mains(&mut plan, cur, want_on);

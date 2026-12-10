@@ -402,3 +402,37 @@ fn rule_check_names_the_missing_field_and_checks_formats() {
         "把 Webhook 地址填上。"
     );
 }
+
+#[test]
+fn sms_rule_carries_the_abroad_switch() {
+    let l = Lang::En;
+    let mut f = rin("sms");
+    f.number = "+8613800000000".into();
+    // off by default: written out explicitly, and the agent's missing field reads as off
+    let b = rule_check(&f, None, l).unwrap();
+    assert_eq!(b["destination"]["allow_abroad"], false);
+    assert!(same_dest(&b["destination"], &json!({"type": "sms", "forward_number": "+8613800000000"})));
+    f.allow_abroad = true;
+    let b = rule_check(&f, None, l).unwrap();
+    assert_eq!(b["destination"]["allow_abroad"], true);
+    assert!(!same_dest(&b["destination"], &json!({"type": "sms", "forward_number": "+8613800000000"})));
+}
+
+/// The form shows the switch (with the per-SMS charge note) for an SMS rule and opens it in
+/// the rule's state; only the SMS block carries it.
+#[test]
+fn form_shows_the_abroad_switch_in_its_current_state() {
+    let sms = json!({"config": {"enabled": true, "rules": [
+        {"id": 7, "name": "p", "enabled": true, "filter": {"type": "all"},
+         "destination": {"type": "sms", "forward_number": "+886912345678", "allow_abroad": true}},
+        {"id": 8, "name": "q", "enabled": true, "filter": {"type": "all"},
+         "destination": {"type": "sms", "forward_number": "+886912345678"}}]}});
+    let c = config(&sms).unwrap();
+    let on = open_form(Some(&c.rules[0]), Lang::En);
+    let off = open_form(Some(&c.rules[1]), Lang::En);
+    assert!(on.contains("Also forward while abroad") && on.contains("billed per message"));
+    assert!(on.contains("&#34;_rab&#34;:true"), "{on}");
+    assert!(off.contains("&#34;_rab&#34;:false"));
+    assert!(open_form(Some(&c.rules[0]), Lang::Zh).contains("出国也转发到手机号"));
+    assert!(open_form(None, Lang::En).contains("_rab"), "a new rule has the signal too");
+}

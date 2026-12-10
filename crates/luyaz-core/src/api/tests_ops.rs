@@ -265,6 +265,9 @@ async fn writes_are_404_until_step_9() {
         ("POST", "/api/services/chill/enable"),
         ("POST", "/api/services/chill/disable"),
         ("PUT", "/api/services/chill/profile"),
+        ("PUT", "/api/services/chill/ai-gate"),
+        ("POST", "/api/services/chill/ai-gate/allow"),
+        ("DELETE", "/api/services/chill/ai-gate/allow"),
         ("GET", "/api/services/chill/job"),
         ("POST", "/api/alerts/read"),
         ("GET", "/api/speedtest/servers"),
@@ -845,6 +848,36 @@ async fn chill_exit_abroad() {
         (200, Some("direct_keep_ai")),
         "{b}"
     );
+    // the AI gate's mode: kept in a file, the old verdict dropped, shown on the status
+    let mode_file = root.join("data/chill/ai-gate-mode");
+    let ok_file = root.join("tmp/chill.ai-ok");
+    fs::create_dir_all(ok_file.parent().unwrap()).unwrap();
+    fs::write(&ok_file, "v2 b 1 2 direct if 10.0.0.1 US\n").unwrap();
+    assert_eq!(
+        call(addr, "PUT", "/api/services/chill/ai-gate", r#"{"mode":"loose"}"#).await.0,
+        400
+    );
+    assert!(ok_file.exists(), "a bad request changes nothing");
+    let (st, b) = call(addr, "PUT", "/api/services/chill/ai-gate", r#"{"mode":"floor"}"#).await;
+    assert_eq!((st, b["data"]["mode"].as_str()), (200, Some("floor")), "{b}");
+    assert_eq!(fs::read_to_string(&mode_file).unwrap().trim(), "floor");
+    assert!(!ok_file.exists(), "the verdict went with the mode");
+    let (st, _) = call(addr, "PUT", "/api/services/chill/ai-gate", r#"{"mode":"strict"}"#).await;
+    assert_eq!(st, 200);
+    assert_eq!(fs::read_to_string(&mode_file).unwrap().trim(), "strict");
+    // the manual allow: refused while the gate loop shows nothing (it does not run here); a DELETE
+    // takes back only a manual line
+    let (st, b) = call(addr, "POST", "/api/services/chill/ai-gate/allow", "").await;
+    assert_eq!((st, b["ok"].as_bool()), (409, Some(false)), "{b}");
+    assert!(!ok_file.exists(), "a refusal writes nothing");
+    fs::write(&ok_file, "v2 b 1 2 direct if 10.0.0.1 US\n").unwrap();
+    let (st, b) = call(addr, "DELETE", "/api/services/chill/ai-gate/allow", "").await;
+    assert_eq!((st, b["data"]["had"].as_bool()), (200, Some(false)), "{b}");
+    assert!(ok_file.exists(), "a lookup's verdict stays");
+    fs::write(&ok_file, "v2 b 1 2 manual if 10.0.0.1 -\n").unwrap();
+    let (st, b) = call(addr, "DELETE", "/api/services/chill/ai-gate/allow", "").await;
+    assert_eq!((st, b["data"]["had"].as_bool()), (200, Some(true)), "{b}");
+    assert!(!ok_file.exists());
     let l = log.lock().unwrap().clone();
     assert!(
         l[1].starts_with("PUT /proxies/") && l[1].ends_with(r#"{"name":"DIRECT"}"#),

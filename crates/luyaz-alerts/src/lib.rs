@@ -682,6 +682,8 @@ pub fn kind_label(kind: &str) -> String {
         // luyaz-core sim_alerts.rs (once per SIM identity epoch)
         ("sim-changed", "SIM 卡换了（卡号/IMSI 变了）"),
         ("sim-stalled", "换卡后 3 分钟还没恢复数据"),
+        ("lost-sim-swap", "插入了陌生的卡（不在认可清单里）"),
+        ("lost-cmd", "收到了找回短信暗号"),
         ("esim-failed", "eSIM 切换没成功"),
         ("esim-rebooted", "eSIM 切换后已自动重启设备"),
         // luyaz-core card_watch.rs (dual-slot D2/D3): inbox only
@@ -703,6 +705,8 @@ pub fn kind_label(kind: &str) -> String {
         ("heat-protect", "温度偏高，暂停充电 / CHILL 降档"),
         ("wifi-5g-down", "5G Wi-Fi 停了 5 分钟以上"),
         ("wifi-5g-fallback", "5G Wi-Fi 被停掉，已换到 36 信道"),
+        ("wifi-mode-2g-only", "切换射频模式没成功，只开回了 2.4G"),
+        ("wifi-mode-down", "切换射频模式没成功，Wi-Fi 没有恢复"),
         (
             "chill-direct-kept",
             "CHILL 恢复后仍是「全部直连」（之前被切成直连）",
@@ -798,6 +802,8 @@ pub fn kind_label_en(kind: &str) -> String {
         ("lan-new-device", "A new device joined the hotspot"),
         ("sim-changed", "SIM card changed (ICCID/IMSI)"),
         ("sim-stalled", "No data 3 min after a SIM change"),
+        ("lost-sim-swap", "An unrecognised SIM card was inserted"),
+        ("lost-cmd", "A find-my-device SMS command was received"),
         ("esim-failed", "eSIM switch did not succeed"),
         (
             "esim-rebooted",
@@ -841,6 +847,8 @@ pub fn kind_label_en(kind: &str) -> String {
             "Running warm: charging paused / CHILL to eco",
         ),
         ("wifi-5g-down", "5 GHz Wi-Fi down for 5+ min"),
+        ("wifi-mode-2g-only", "Radio mode switch failed: 2.4 GHz only"),
+        ("wifi-mode-down", "Radio mode switch failed: Wi-Fi did not come back"),
         (
             "wifi-5g-fallback",
             "5 GHz Wi-Fi stopped; moved to channel 36",
@@ -990,12 +998,16 @@ mod tests {
             "sms-test",
             "sim-changed",
             "sim-stalled",
+            "lost-sim-swap",
+            "lost-cmd",
             "esim-failed",
             "esim-rebooted",
             "sim-standby-changed",
             "voice-card-followed",
             "voice-card-missing",
             "wifi-post-stuck",
+            "wifi-mode-2g-only",
+            "wifi-mode-down",
             "no-service-long",
             "ops-unsaved",
             "regress-reboot",
@@ -1214,6 +1226,21 @@ mod tests {
         // the web shows the record by these, not by a table of its own
         assert_eq!(s["sms"]["recent"][0]["label"], kind_label("d"));
         assert_eq!(s["sms"]["recent"][0]["label_en"], "Other alert (d)");
+        let _ = fs::remove_dir_all(&a.dir);
+    }
+
+    /// The one judgement the alert SMS and the SMS forwarder share: `abroad` or `roaming`.
+    #[test]
+    fn away_from_home_is_abroad_or_roaming() {
+        let a = scratch("away");
+        assert!(!a.away_from_home());
+        a.set_flag(sms::ROAMING_FLAG, true).unwrap();
+        assert!(a.away_from_home());
+        a.set_flag(sms::ROAMING_FLAG, false).unwrap();
+        a.set_flag("abroad", true).unwrap();
+        assert!(a.away_from_home());
+        a.set_flag("abroad", false).unwrap();
+        assert!(!a.away_from_home());
         let _ = fs::remove_dir_all(&a.dir);
     }
 

@@ -835,8 +835,8 @@ pub trait Host: Send + Sync + 'static {
         Instant::now()
     }
     /// The card lock other processes see (`CARD_FLOCK`): `Ok(Some)` held until
-    /// the file drops, `Ok(None)` no such lock here, `Err(Taken)` held elsewhere (only when
-    /// `wait` is false), `Err(Broken)` it cannot be opened or locked: then nothing may touch
+    /// the file drops, `Ok(None)` no such lock here, `Err(Taken)` held elsewhere (when
+    /// `wait` is false at once, otherwise after `LOCK_WAIT_MAX`), `Err(Broken)` it cannot be opened or locked: then nothing may touch
     /// the card (esim-card-guard.md §1).
     fn lock_card(&self, _wait: bool) -> Result<Option<std::fs::File>, LockErr> {
         Ok(None)
@@ -869,7 +869,8 @@ pub trait Host: Send + Sync + 'static {
 /// Why the card lock was not taken ([`Host::lock_card`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockErr {
-    /// Another holder has it (only when not waiting): the lock itself works.
+    /// Another holder has it (at once when not waiting, else after `LOCK_WAIT_MAX`): the lock
+    /// itself works.
     Taken,
     /// The lock file cannot be opened or locked: fail closed, the card is left alone.
     Broken(String),
@@ -878,33 +879,57 @@ pub enum LockErr {
 /// How often a waiting card lock tries again.
 const LOCK_POLL: Duration = Duration::from_millis(200);
 
+/// How long a waiting card lock waits for another process before giving up (`Taken`; the
+/// callers answer "card busy", nothing was sent to the card). Probes and EID reads hold the
+/// lock for seconds, so a minute means a stuck or manual holder; the core's own lpac runs
+/// are serialised by the in-process mutex and never wait on this long.
+const LOCK_WAIT_MAX: Duration = Duration::from_secs(60);
+
 /// Take the card lock file at `path` (create, no truncate). Waiting is a `try_lock` poll, so a
 /// signal (EINTR) is just another try on both paths and never reads as a broken lock.
 fn lock_file(path: &str, wait: bool) -> Result<std::fs::File, LockErr> {
+    lock_file_within(path, wait, LOCK_WAIT_MAX)
+}
+
+fn lock_file_within(path: &str, wait: bool, max: Duration) -> Result<std::fs::File, LockErr> {
     let f = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)
         .map_err(|e| LockErr::Broken(format!("open {path}: {e}")))?;
-    lock_loop(wait, || f.try_lock(), std::thread::sleep).map_err(|e| match e {
+    lock_loop(wait, max, || f.try_lock(), std::thread::sleep).map_err(|e| match e {
         LockErr::Broken(why) => LockErr::Broken(format!("flock {path}: {why}")),
-        taken => taken,
+        LockErr::Taken => {
+            if wait {
+                eprintln!(
+                    "esim: card lock {path}: held by another process for {:?}, giving up (card busy)",
+                    max
+                );
+            }
+            LockErr::Taken
+        }
     })?;
     Ok(f)
 }
 
 /// The retry loop of [`lock_file`]: `Interrupted` tries again, `WouldBlock` waits `LOCK_POLL`
-/// (or is `Taken` when not waiting), any other error is `Broken`.
+/// (or is `Taken` when not waiting, or once the waits add up to `max`), any other error is
+/// `Broken`.
 fn lock_loop(
     wait: bool,
+    max: Duration,
     mut try_once: impl FnMut() -> Result<(), std::fs::TryLockError>,
     mut sleep: impl FnMut(Duration),
 ) -> Result<(), LockErr> {
+    let mut waited = Duration::ZERO;
     loop {
         match try_once() {
             Ok(()) => return Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) if wait => sleep(LOCK_POLL),
+            Err(std::fs::TryLockError::WouldBlock) if wait && waited < max => {
+                sleep(LOCK_POLL);
+                waited += LOCK_POLL;
+            }
             Err(std::fs::TryLockError::WouldBlock) => return Err(LockErr::Taken),
             Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
             }
@@ -1277,13 +1302,8 @@ fn lpac_result(ran: Ran, timeout: Duration, release: impl FnOnce()) -> Result<Va
     })
 }
 
-/// Lowest free logical channel on the card, read by opening and closing one
-/// (`qmi_uim_probe open` prints `[open] channel=N` on stderr).
-pub fn free_channel() -> Option<u8> {
-    free_channel_on(1)
-}
-
-/// [`free_channel`] on card slot `slot`.
+/// Lowest free logical channel on card slot `slot`, read by opening and closing one
+/// (`qmi_uim_probe open` prints `[open] channel=N` on stderr). Callers hold the card lock.
 fn free_channel_on(slot: u8) -> Option<u8> {
     channel_of(&run_cmd(&probe_open(slot), PROBE_TIMEOUT))
 }
@@ -2151,6 +2171,25 @@ fn json_body(body: &[u8]) -> Result<Value, Reply> {
 }
 
 /// The request's `iccid`, which must look like one.
+/// A switch whose screen was out of date (1117-E4): the job's message.
+const STATE_CHANGED_ERR: &str =
+    "the card's enabled profile changed since this screen was read: nothing was sent to the card; refresh and try again";
+
+/// The request's `expect_enabled`: the ICCID the asker saw enabled, `""` for none; absent or not
+/// text = no check.
+fn expect_enabled_of(v: &Value) -> Option<String> {
+    v.get("expect_enabled")?.as_str().map(|s| s.trim().to_owned())
+}
+
+/// The enabled profile's ICCID in a card list, if one is.
+fn enabled_iccid(list: &Value) -> Option<String> {
+    list.as_array()?
+        .iter()
+        .find(|p| p["profileState"].as_str() == Some("enabled"))
+        .and_then(|p| p["iccid"].as_str())
+        .map(str::to_owned)
+}
+
 fn iccid_of(v: &Value) -> Result<String, Reply> {
     match body_str(v, "iccid") {
         Some(id) if valid_iccid(id) => Ok(id.to_owned()),
@@ -2586,6 +2625,9 @@ impl Esim {
             Ok(p) => p,
             Err(reply) => return reply,
         };
+        // 1117-E4: the profile the asker saw enabled (`""` = none); checked on the card before
+        // anything is sent. Absent: not checked (older screens).
+        let expect = expect_enabled_of(&v);
         let Some(job_id) = self.try_start_job("switch", &iccid) else {
             return busy_reply();
         };
@@ -2613,6 +2655,34 @@ impl Esim {
             // the card took the profile (only then is its next generation the same eUICC)
             let mut card_switched = false;
             let run = || {
+                // 1117-E4: a screen showing an old state (another tab, the touch screen, MCP
+                // switched meanwhile) must not switch from a card it did not see. Read first,
+                // before anything with a side effect; unreadable is not a mismatch (the enable's
+                // own checks still hold).
+                let seen = expect
+                    .as_deref()
+                    .and_then(|want| read_profiles_retry(h).map(|list| (want, list)));
+                if let Some((want, list)) = seen {
+                    let now = enabled_iccid(&list);
+                    let same = match (now.as_deref(), want) {
+                        (None, "") => true,
+                        (Some(n), w) => iccid_eq(n, w),
+                        (None, _) => false,
+                    };
+                    if !same {
+                        eprintln!(
+                            "esim: switch {iccid}: the card's enabled profile is not the one the screen showed; nothing sent"
+                        );
+                        h.wake(false);
+                        return finish_job_with(
+                            &job,
+                            &running,
+                            Err(STATE_CHANGED_ERR.to_owned()),
+                            false,
+                            "state_changed",
+                        );
+                    }
+                }
                 // The switch (and the simreset / zte_topsw_mdm restart after it) does
                 // not go through core: tell it first, so a network-mode change still
                 // confirming is not rolled back over the new card (D40). Best effort.
@@ -4578,6 +4648,63 @@ mod tests {
         panic!("switch never ended");
     }
 
+    /// 1117-E4: a switch from a screen that saw another enabled profile sends nothing.
+    fn switch_expecting(enabled: &str, expect: Option<&str>) -> (Value, Arc<Fake>) {
+        let fake = Arc::new(Fake {
+            enable_works: true,
+            converges: true,
+            ..Fake::default()
+        });
+        fake.state.lock().unwrap().enabled = enabled.into();
+        let e = Esim::new(fake.clone());
+        let f2 = fake.clone();
+        let mut body = json!({"iccid": "89852000000000000002"});
+        if let Some(x) = expect {
+            body["expect_enabled"] = json!(x);
+        }
+        let (code, v) = e.switch(
+            body.to_string().as_bytes(),
+            Box::new(move || f2.state.lock().unwrap().interrupted = true),
+        );
+        assert_eq!(code, 200, "{v}");
+        for _ in 0..500 {
+            let (_, j) = e.job();
+            if j["data"]["status"] != "running" {
+                return (j["data"].clone(), fake);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("switch never ended");
+    }
+
+    #[test]
+    fn a_switch_from_an_out_of_date_screen_sends_nothing() {
+        let sent = |f: &Arc<Fake>| {
+            let s = f.state.lock().unwrap();
+            (s.log.iter().any(|l| l.contains("profile enable")), s.interrupted)
+        };
+        // the screen saw 01 enabled, the card has 01: goes on
+        let (j, f) = switch_expecting("89852000000000000001", Some("89852000000000000001"));
+        assert_eq!(j["status"], "done", "{j}");
+        assert_eq!(sent(&f), (true, true));
+        // trailing F padding is the same ICCID
+        let (j, _) = switch_expecting("89852000000000000001", Some("89852000000000000001F"));
+        assert_eq!(j["status"], "done", "{j}");
+        // none seen, none enabled: goes on
+        let (j, _) = switch_expecting("", Some(""));
+        assert_eq!(j["status"], "done", "{j}");
+        // the screen saw 01, the card has another one enabled (or none): nothing sent, said why
+        for (now, seen) in [("89852000000000000003", "89852000000000000001"), ("", "89852000000000000001"), ("89852000000000000001", "")] {
+            let (j, f) = switch_expecting(now, Some(seen));
+            assert_eq!((j["status"].as_str(), j["reason"].as_str()), (Some("error"), Some("state_changed")), "{now} / {seen}: {j}");
+            assert!(j["message"].as_str().unwrap().contains("nothing was sent"), "{j}");
+            assert_eq!(sent(&f), (false, false), "{now} / {seen}: no enable, core not told");
+        }
+        // no expect_enabled (older screens): no check
+        let (j, _) = switch_expecting("89852000000000000003", None);
+        assert_eq!(j["status"], "done", "{j}");
+    }
+
     fn net_switch(net: Vec<NetProbe>, cost: u64) -> (Value, usize) {
         let (j, fake) = switch_with(Fake {
             enable_works: true,
@@ -5956,6 +6083,34 @@ mod tests {
     }
 
     #[test]
+    fn lock_file_wait_gives_up_after_the_limit() {
+        let d = temp_lock_dir("limit");
+        let p = d.join("lock").to_string_lossy().into_owned();
+        let held = lock_file(&p, false).unwrap();
+        let t = Instant::now();
+        let got = lock_file_within(&p, true, Duration::from_millis(600));
+        assert_eq!(got.err(), Some(LockErr::Taken));
+        assert!(t.elapsed() >= Duration::from_millis(550), "it did wait");
+        assert!(t.elapsed() < Duration::from_secs(5), "and then stopped");
+        drop(held);
+        assert!(lock_file(&p, false).is_ok(), "the lock itself still works");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lock_loop_stops_waiting_at_the_limit() {
+        use std::fs::TryLockError;
+        let mut slept = 0;
+        let r = lock_loop(
+            true,
+            Duration::from_secs(1),
+            || Err(TryLockError::WouldBlock),
+            |_| slept += 1,
+        );
+        assert_eq!((r, slept), (Err(LockErr::Taken), 5));
+    }
+
+    #[test]
     fn lock_file_wait_on_a_missing_dir_is_broken_at_once() {
         let d = temp_lock_dir("gone");
         let p = d
@@ -5980,6 +6135,7 @@ mod tests {
             let mut n = 0;
             let r = lock_loop(
                 wait,
+                LOCK_WAIT_MAX,
                 || {
                     n += 1;
                     if n == 1 {
@@ -5996,6 +6152,7 @@ mod tests {
         let (mut n, mut slept) = (0, 0);
         let r = lock_loop(
             true,
+            LOCK_WAIT_MAX,
             || {
                 n += 1;
                 if n < 3 {
@@ -6013,6 +6170,7 @@ mod tests {
         assert_eq!(
             lock_loop(
                 false,
+                LOCK_WAIT_MAX,
                 || Err(TryLockError::WouldBlock),
                 |_| panic!("no wait")
             ),
@@ -6025,7 +6183,7 @@ mod tests {
             )))
         };
         assert!(matches!(
-            lock_loop(true, denied, |_| {}),
+            lock_loop(true, LOCK_WAIT_MAX, denied, |_| {}),
             Err(LockErr::Broken(_))
         ));
     }

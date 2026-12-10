@@ -84,7 +84,8 @@ pub fn for_job(j: &Value) -> Option<Say> {
             "inactive_slot" | "card_lock" => Some(AFTER_RESTART),
             _ => Some(RECOVERED),
         },
-        "error" if reason == "cancelled" => None,
+        // stopped, or the card moved elsewhere before anything was sent: nothing went wrong
+        "error" if matches!(reason, "cancelled" | "state_changed") => None,
         "error" => Some(GAVE_UP),
         _ => None,
     }
@@ -148,6 +149,7 @@ mod tests {
         assert_eq!(job("error", "card_busy", "x"), Some(GAVE_UP.zh));
         assert_eq!(job("error", "not_switched", "x"), Some(GAVE_UP.zh));
         assert_eq!(job("error", "cancelled", "x"), None);
+        assert_eq!(job("error", "state_changed", "x"), None);
         assert_eq!(job("idle", "", ""), None);
         let reboot = json!({"kind": "switch", "status": "done", "reason": "", "rebooting": true});
         assert_eq!(for_job(&reboot), Some(SWITCHING));

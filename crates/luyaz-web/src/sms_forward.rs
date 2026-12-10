@@ -824,6 +824,9 @@ pub struct RuleIn {
     pub method: String,
     #[serde(default, rename = "_rsn")]
     pub number: String,
+    /// SMS rule: also forward while roaming (an international SMS is billed per message).
+    #[serde(default, rename = "_rab")]
+    pub allow_abroad: bool,
     #[serde(default, rename = "_rnu")]
     pub ntfy_url: String,
     #[serde(default, rename = "_rnt")]
@@ -989,7 +992,7 @@ pub fn rule_check(f: &RuleIn, cur: Option<&Rule>, l: Lang) -> Result<Value, Stri
                     )
                     .into());
             }
-            json!({"type": "sms", "forward_number": n})
+            json!({"type": "sms", "forward_number": n, "allow_abroad": f.allow_abroad})
         }
         "ntfy" => {
             let u = f.ntfy_url.trim();
@@ -1042,7 +1045,8 @@ fn rule_is(r: &Rule, b: &Value) -> bool {
         && same_dest(&r.dest, &b["destination"])
 }
 
-/// Same destination, the agent's defaults filled in (`silent` false, `method` POST, `headers` []).
+/// Same destination, the agent's defaults filled in (`silent` false, `allow_abroad` false,
+/// `method` POST, `headers` []).
 fn same_dest(a: &Value, b: &Value) -> bool {
     let norm = |d: &Value| {
         let mut d = d.clone();
@@ -1050,6 +1054,9 @@ fn same_dest(a: &Value, b: &Value) -> bool {
             match o.get("type").and_then(Value::as_str) {
                 Some("telegram") => {
                     o.entry("silent").or_insert(json!(false));
+                }
+                Some("sms") => {
+                    o.entry("allow_abroad").or_insert(json!(false));
                 }
                 Some("webhook") => {
                     o.entry("method").or_insert(json!("POST"));
@@ -1450,6 +1457,7 @@ pub fn open_form(r: Option<&Rule>, l: Lang) -> String {
         "_rwu": "",
         "_rwm": if ty == "webhook" && !s("method").is_empty() { s("method") } else { "POST".into() },
         "_rsn": if ty == "sms" { s("forward_number") } else { String::new() },
+        "_rab": r.is_some_and(|r| r.dest["allow_abroad"] == true),
         "_rnu": if ty == "ntfy" { s("url") } else { "https://ntfy.sh".into() },
         "_rnt": "",
         "_rnk": "",

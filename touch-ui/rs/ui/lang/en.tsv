@@ -661,7 +661,7 @@ U60 在充电	U60 charging
 每次询问	Ask every time
 组件版本	Component versions
 核心	Core
-管理网页	Admin web
+管理网页	Web admin
 哨兵	Sentinel
 触屏界面	Touch screen
 设备脚本	Device scripts
@@ -689,6 +689,7 @@ U60 在充电	U60 charging
 已切换，数据还没恢复	Switched, data not back yet
 卡已换，重启设备完成切换	Card switched, restart to finish
 已停止重试	Retries stopped
+配置已在别处换过，没有切换	Profiles changed elsewhere; nothing switched
 卡忙，自动重试中 · 已 %ld 秒	Card busy, retrying · %ld s
 %s · 已 %ld 秒	%s · %ld s
 卡片还在稳定，列表稍后更新	Card settling, list updates soon
@@ -1147,3 +1148,87 @@ eSIM 正在操作，等它结束再试	An eSIM change is running; try later
 电池格|状态未知	Unknown
 充到 100%	To 100%
 %s到%d%%	%s→%d%%
+纯出国（CHILL 关，全部直连）	Abroad only (CHILL off, all direct)
+纯出国 · 当前 · 点一下退出	Abroad only · current · tap to leave
+再点一下：进入纯出国（CHILL 整个关掉）	Tap again: abroad only (CHILL off entirely)
+退出纯出国，打开 CHILL	Leave abroad-only, turn on CHILL
+纯出国：CHILL 已关，全部直连；AI 只挡不支援的地区。回国自动退出	Abroad only: CHILL off, all direct; AI blocked only where unsupported. Ends when home
+没成功：%s	Failed: %s
+只在国外	Abroad only
+只在国外才能选，换回国内卡会自动退出	Only while abroad; it ends by itself when the SIM is home
+落地在%s，AI 已拦截	Exit in %s, AI blocked
+几个查询对落地的说法不一致，AI 暂停	Location lookups disagree, AI paused
+正在确认落地在哪，AI 暂停	Checking where the exit is, AI paused
+全部直连，AI 只挡不支援的地区	All direct; AI blocked only where unsupported
+确认中…	Checking…
+扫码连接	Scan to join
+访客网	Guest
+主网	Main
+Wi-Fi 关着	Wi-Fi off
+关着	Off
+加密方式不能扫码	Security type can't be scanned
+没有设密码	No password set
+正在套用设置	Applying settings
+已停	Stopped
+不能分享	Can't share
+状态未确认	Status unconfirmed
+名称或密码太长，只能手动输入	Name or password too long; type it in
+再 30 秒	30 s more
+▲ %s 刚停了，换一个	▲ %s just stopped; pick another
+▲ 读不到密码，再试一次	▲ Couldn't read the password; try again
+没有密码，直接连	No password, just join
+密码 %s	Password %s
+用相机扫码 · %d 秒后收起	Scan with the camera · closes in %d s
+收起	Close
+（没有名称）	(no name)
+core 版本太旧，不支持扫码连接	core too old for Scan to join
+读不到网络设置	Couldn't read the network settings
+Wi-Fi 关着，先在 Wi-Fi 页打开	Wi-Fi is off; turn it on in Wi-Fi first
+屏幕上会显示密码和二维码	The password and QR will show on screen
+正在套用设置，稍等	Applying settings, wait a moment
+没有能分享的网络	No network to share
+再试一次	Try again
+再按一次显示	Tap again to show
+显示二维码	Show QR code
+从%s来 · 第一次来 · 落地以来 %s	From %s · first time · %s since landing
+第一次来 · 落地以来 %s	First time here · %s since landing
+此设备已遗失	This device is lost
+点一下屏幕，屏幕会闪烁 10 秒，方便找到它	Tap the screen to flash it for 10 seconds
+%d 次	%d×
+上次重启前	before the last restart
+被拒记录	Refused by networks
+最近没有网络拒绝这张卡。	No network has refused this SIM lately.
+网络拒绝这张卡注册的记录，来自基带日志。只记录，不会因此自动换网。	Networks that turned down this SIM's registration, from the modem's log. Recorded only; nothing is switched because of it.
+6G 频段	6 GHz band
+2.4G 信道	2.4 GHz channel
+6G 信道	6 GHz channel
+本模式不用	Not used in this mode
+射频模式	Radio mode
+切换射频模式？	Change the radio mode?
+确认切换	Confirm change
+选一项，再确认	Pick one, then confirm
+尚未验证	Not verified yet
+MLO 在本机还没验证过，暂时不能选	MLO is not verified on this device yet, so it can't be picked
+现在就是这个模式	It is already in this mode
+先打开 Wi-Fi，再换射频模式	Turn Wi-Fi on before changing the radio mode
+读不到现在的射频模式，等一下再试	Can't read the radio mode now, try again shortly
+Wi-Fi 会重启，连着的设备断开约 20–60 秒；起不来时设备会自己改回。	Wi-Fi restarts: devices on it drop for about 20–60 seconds. If the new mode does not start, the device puts the old one back by itself.
+6G 只用 WPA3，不支持 6G 的设备看不到它。	6 GHz uses WPA3 only; devices without 6 GHz don't see it.
+只支持其他频段的设备会连不上。	Devices that only support other bands can't connect.
+正在切换…	Switching…
+已切换	Changed
+没切成，已改回	Not changed, put back
+没切成，核心没有接受	Not changed: the core did not accept it
+没等到结果，看「改动记录」	No result yet, see the Change log
+自定义	Custom
+2.4G+5G 多频合一（推荐）	2.4 + 5 GHz, one name (recommended)
+2.4G+5G Wi-Fi 7 MLO（同名称）	2.4 + 5 GHz Wi-Fi 7 MLO (one name)
+2.4G+5G 分频独立名称	2.4 + 5 GHz, separate names
+2.4G+6G 多频合一	2.4 + 6 GHz, one name
+2.4G+6G Wi-Fi 7 MLO（同名称）	2.4 + 6 GHz Wi-Fi 7 MLO (one name)
+2.4G+6G 分频独立名称	2.4 + 6 GHz, separate names
+5G+6G 高频并发	5 + 6 GHz together
+5 GHz 单频	5 GHz only
+6 GHz 320M 单频	6 GHz only, 320 MHz
+2.4 GHz 单频	2.4 GHz only
+没切成，模式被别处改了	Not changed: the mode was changed elsewhere

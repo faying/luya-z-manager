@@ -817,6 +817,42 @@ async fn poll_until(
     false
 }
 
+/// U60 当主机时 xHCI 下挂着的、要 U60 继续当主机的外设：Hub（`bDeviceClass` 09）、存储接口
+/// （`bInterfaceClass` 08）、或接口下已有 `net/`（驱动认成网卡；B31 内核内建 r8152、ax88179、
+/// aqc111、cdc_ether、cdc_ncm，12-10 两台 `/proc/config.gz` 核过）。只看 `[12]-*` 这类外设节点，
+/// 不看根 Hub（`usb1`/`usb2`）。手机在 U60 当主机时也会枚举出设备（MTP/PTP；三星默认组合还带
+/// CDC ACM 02/0a），所以不按 CDC 类别算、也不是「有设备就算」。只读 sysfs，不会重枚举。
+/// 读不到目录 = 没有（原厂 usb2rj45 那条仍在前面挡）。
+fn host_peripheral(devices: &std::path::Path) -> Option<&'static str> {
+    let rd = |p: &std::path::Path| {
+        std::fs::read_to_string(p)
+            .map(|t| t.trim().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let mut names: Vec<_> = std::fs::read_dir(devices)
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let periph = |n: &str| n.starts_with(|c: char| c.is_ascii_digit()) && n.contains('-');
+    for n in names.iter().filter(|n| periph(n) && !n.contains(':')) {
+        if rd(&devices.join(n).join("bDeviceClass")) == "09" {
+            return Some("hub");
+        }
+    }
+    for n in names.iter().filter(|n| periph(n) && n.contains(':')) {
+        let d = devices.join(n);
+        if d.join("net").is_dir() {
+            return Some("network adapter");
+        }
+        if rd(&d.join("bInterfaceClass")) == "08" {
+            return Some("storage device");
+        }
+    }
+    None
+}
+
 /// 插线时的 USB 用法（manager docs/designs/usb-attach-mode.md）。U60 给插上的手机供电时是
 /// source + host，手机没有网卡；原厂屏幕这时弹窗问用法，这里做和它一样的调用（B31 真机 `ubus monitor`
 /// 2026-10-07 抓到的原样，`source_module` 也照抄）：
@@ -865,6 +901,13 @@ async fn usb_attach_mode(params: &Value) -> Outcome {
                     }
                     Ok(_) => {}
                     Err(e) => return Outcome::Failed(e),
+                }
+                if let Some(what) =
+                    host_peripheral(std::path::Path::new(&state::host_path("/sys/bus/usb/devices")))
+                {
+                    return Outcome::Failed(format!(
+                        "a USB {what} is attached and needs this U60 as host; left in host mode"
+                    ));
                 }
             }
             let args = json!({"source_module": USB_SOURCE_MODULE, "DR_Swap": "device"});
@@ -1486,6 +1529,47 @@ mod tests {
         assert_eq!(stock_ui_switch_update(Some("enable"), true), Some("1"));
     }
     use super::*;
+    #[test]
+    fn host_peripherals_that_keep_the_u60_as_host() {
+        let root = std::env::temp_dir().join(format!("core-usbhost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |name: &str, files: &[(&str, &str)]| {
+            let d = root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            for (f, v) in files {
+                if *f == "net" {
+                    std::fs::create_dir_all(d.join("net/eth0")).unwrap();
+                } else {
+                    std::fs::write(d.join(f), format!("{v}\n")).unwrap();
+                }
+            }
+        };
+        assert_eq!(host_peripheral(&root), None, "missing directory: nothing");
+        // root hubs only (always there): nothing
+        mk("usb1", &[("bDeviceClass", "09")]);
+        mk("usb2", &[("bDeviceClass", "09")]);
+        assert_eq!(host_peripheral(&root), None);
+        // a phone (MTP, vendor-specific class): not counted
+        mk("1-1", &[("bDeviceClass", "00")]);
+        mk("1-1:1.0", &[("bInterfaceClass", "06")]);
+        assert_eq!(host_peripheral(&root), None);
+        // a USB stick
+        mk("2-1:1.0", &[("bInterfaceClass", "08")]);
+        assert_eq!(host_peripheral(&root), Some("storage device"));
+        std::fs::remove_dir_all(root.join("2-1:1.0")).unwrap();
+        // RTL8153 (vendor class ff) bound by r8152: seen by its net/ directory
+        mk("2-1:1.0", &[("bInterfaceClass", "ff"), ("net", "")]);
+        assert_eq!(host_peripheral(&root), Some("network adapter"));
+        std::fs::remove_dir_all(root.join("2-1:1.0")).unwrap();
+        // a phone whose default set has a CDC ACM modem interface (Samsung): not counted
+        mk("2-1:1.0", &[("bInterfaceClass", "02")]);
+        mk("2-1:1.1", &[("bInterfaceClass", "0a")]);
+        assert_eq!(host_peripheral(&root), None);
+        // a hub wins
+        mk("1-2", &[("bDeviceClass", "09")]);
+        assert_eq!(host_peripheral(&root), Some("hub"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test]
     fn doh_off_leaves_chill_dns_alone() {
         let off = DOH_OFF_SCRIPT;

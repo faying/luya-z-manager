@@ -57,6 +57,7 @@ RESTART_FLAG=/tmp/chill.restart       # 有它 = 监督循环下一拍平稳重�
 THERMAL_ECO=/tmp/chill.thermal-eco    # 有它 = 因温度暂时按 eco 跑（重启设备自然清掉）
 HEAT_REQ="${HEAT_REQ:-/tmp/luyaz/heat}"  # core 温控的请求（docs/designs/thermal-care.md）：hot = 降到 eco，critical = 停核直连；没有 = 不管
 IDLE_LEASE=/tmp/chill.idle.v2            # 核心写的「息屏暂停」租约：到这个秒数前停着（u60-radio.md 6e）
+WAKE_LEASE=/tmp/chill.wake.v2            # 核心写的「定位唤醒」租约：到期前关着/暂停/息屏也照开（lost-found.md，大陆只有经 CHILL 才连得到 Google）
 
 FAKE_IP_NET=198.18.0.0/16
 TABLE=2022
@@ -71,6 +72,14 @@ CN_MARK=0x1000000
 CN_PRIO=8998
 CN_NFT=/tmp/chill.cn.nft
 CN_SET_MARK=/tmp/chill.cnset          # 有它 = CN 段由 nft 集合绕开，render 不再把 CN 段写进 route-exclude-address
+# 按设备（MAC）绕行：nft 表 inet chillbyp 的集合给名单里的 MAC 打这一位，8996 把它送回 main。
+# 名单只改集合元素（luyaz-core bypass_set），规则本身核心起来时建一次；位避开 CN_MARK、0xff0000、0xC0。
+BYP_MARK=0x2000000
+BYP_MAC_PRIO=8996
+BYP_NFT=/tmp/chill.byp.nft
+# 局域网发往 fake-ip 段的包一律进 TUN，排在两种绕行之前：绕行设备若用路由器的 DNS 会拿到
+# 198.18.x，走 main 表就是黑洞（连不上）；这样它按域名的连接仍经过 CHILL，但不会断。
+FAKE_PRIO=8995
 
 TEMP_HOT_DEFAULT=75000      # 毫摄氏度。占位值，待第 3 组基线峰值加余量回填
 TEMP_RECOVER_DELTA=10000    # 恢复阈值比触发阈值低 10°C
@@ -89,6 +98,7 @@ LOG_MAX_BYTES=524288        # 512 KB
 CHILL_API_LAN="${CHILL_API_LAN:-0}"
 CHILL_CN_SET="${CHILL_CN_SET:-0}"
 CHILL_BYPASS_IP="${CHILL_BYPASS_IP:-}"
+CHILL_BYPASS_MAC="${CHILL_BYPASS_MAC:-}"
 CHILL_API_ALLOW_IP="${CHILL_API_ALLOW_IP:-}"
 CHILL_TEMP_HOT="${CHILL_TEMP_HOT:-$TEMP_HOT_DEFAULT}"
 # 温度到这里先降到 eco，再高到 CHILL_TEMP_HOT 才停核直连。**默认不设 = 不自动降档**：
@@ -138,6 +148,7 @@ deadline_state() {
   [ "$_dn" -lt "$4" ]
 }
 idle_paused() { deadline_state "$IDLE_LEASE"; [ "$?" -eq 0 ]; }
+woken() { deadline_state "$WAKE_LEASE"; [ "$?" -eq 0 ]; }
 # An unreadable manual pause/legacy epoch must not silently resume traffic. Explicit
 # pause 0 clears it. A valid v2 pause expires on reboot, not on service restart.
 manual_paused() {
@@ -243,9 +254,13 @@ AI_LIST="$CHILL_DIR/ruleset/ai_domain.list"
 AI_BLOCK="${AI_BLOCK:-/tmp/dnsmasq.d/luyaz-ai-block.conf}"
 AI_OK="${AI_OK:-/tmp/chill.ai-ok}"
 AI_LOCK="${AI_LOCK:-/tmp/chill.ai-gate.lock}"
+# 闸门模式（核心 PUT /api/services/chill/ai-gate 写）：strict（默认）= 直连落地要等于 🤖 AI 的地区；
+# floor（底线）= 落地不在「不支援 AI 的地区」就放。文件缺了、读不懂都当 strict。
+AI_MODE_FILE="${AI_MODE_FILE:-$CHILL_DIR/ai-gate-mode}"
 AI_FALLBACK="openai.com chatgpt.com oaistatic.com oaiusercontent.com sora.com anthropic.com claude.ai claude.com gemini.google.com aistudio.google.com generativelanguage.googleapis.com perplexity.ai x.ai grok.com"
 
 ai_strict() { [ "${CHILL_AI_STRICT:-0}" = 1 ]; }
+ai_floor() { [ "$(cat "$AI_MODE_FILE" 2>/dev/null)" = floor ]; }
 
 # dnsmasq 的封锁文件内容：每个网域一行 address=/网域/（连子网域一起答 NXDOMAIN，A 和 AAAA 都是）。
 ai_block_text() {
@@ -263,11 +278,20 @@ ai_route_key() {
 }
 
 # 核心确认过：这次开机、这条蜂窝连接、还没到期，直连的落地就是 🤖 AI 的地区。
-# 文件：v2 <boot_id> <起> <止> direct <接口> <IPv4> <地区>（起止是 /proc/uptime 的秒）。
+# 文件：v2 <boot_id> <起> <止> direct|floor <接口> <IPv4> <国家>（起止是 /proc/uptime 的秒）。
+# direct = strict 的确认（落地就是 🤖 AI 的地区），floor = 底线的确认（落地在受支援的地方）；
+# strict 只认 direct，floor 两种都认（direct 的地区本来就受支援）。
+# manual = 用户在网页上手动放行这条连线（查询误判时）：两种模式都认，同样只限这次开机、这条连线、到期为止。
 ai_ok_direct() {
   _ok=$(cat "$AI_OK" 2>/dev/null) || return 1
   set -f; set -- $_ok; set +f
-  [ "$#" -eq 8 ] && [ "$1" = v2 ] && [ "$5" = direct ] || return 1
+  [ "$#" -eq 8 ] && [ "$1" = v2 ] || return 1
+  case "$5" in
+    direct) ;;
+    floor) ai_floor || return 1 ;;
+    manual) ;;
+    *) return 1 ;;
+  esac
   uint "$3" && uint "$4" || return 1
   _ob=$(boot_id) && _on=$(boot_now) || return 1
   [ "$2" = "$_ob" ] && [ "$_on" -ge "$3" ] && [ "$_on" -lt "$4" ] || return 1
@@ -372,6 +396,33 @@ restore_dns() {
   return 0
 }
 
+# 开机孤儿检查（1204-N1）：uci 的 dhcp 上游还指着 mihomo（noresolv=1 + server 127.0.0.1），
+# 而 CHILL 不会再起来（disabled 在，或 chill.sh / bin/mihomo 不可执行），mihomo 也没在跑 → 回滚 DNS，
+# 否则整屋 DNS 断着，重启也不好（stop 是先写 disabled 再 init stop，中间断电就这样）。
+# disabled 不在且两个程序都可执行时 rc.local 稍后会起它，一律不动。没有 dhcp.backup 只报不动。
+# 核心开机时调一次（engines/chill_dns_orphan.rs，同一套判断）；dhcp 本来正常时零写入零重启。
+restore_dns_if_orphan() {
+  [ -f "$DHCP_CONF" ] || return 0
+  awk '
+    /^config /      { sec = ($0 ~ /lan_dns/) }
+    sec && $1 == "option" && $2 == "noresolv" && $3 ~ /^[\047"]?1[\047"]?$/ { nr = 1 }
+    sec && ($1 == "list" || $1 == "option") && $2 == "server" && $3 ~ /^[\047"]?127\.0\.0\.1[\047"]?$/ { sv = 1 }
+    END { exit !(nr && sv) }
+  ' "$DHCP_CONF" || return 0
+  _pid=$(cat "$CORE_PID" 2>/dev/null)
+  [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null && return 0
+  if [ ! -f "$DISABLED" ] && [ -x "$CHILL_DIR/chill.sh" ] && [ -x "$BIN" ]; then
+    return 0
+  fi
+  if [ ! -f "$DHCP_BACKUP" ]; then
+    log "restore_dns_if_orphan: DNS 指向 mihomo 但 CHILL 不会再起，且没有 dhcp.backup：不动"
+    event "dns_orphan_no_backup"
+    return 0
+  fi
+  log "restore_dns_if_orphan: DNS 指向没在跑的 mihomo，回滚"
+  restore_dns
+}
+
 # 让 dnsmasq 把查询转发给 mihomo。**必须在确认 mihomo 的 dns.listen 能应答之后再调**，
 # 反序会造成启动期间全屋 DNS 中断。
 apply_dns() {
@@ -423,9 +474,48 @@ wait_core_ready() {
   done
 }
 
-# ── 绕行（决定 1：按源 IP，不再用 exclude-mac-address）──────────────────────
-# 增删绕行设备只是加删一条 ip rule，不碰配置文件、不 reload、不重建 TUN、零中断。
+# ── 绕行 ──────────────────────────────────────────────────────────────────
+# 两种名单，增删都不碰配置文件、不 reload、不重建 TUN、零中断：
+#   - 按设备（CHILL_BYPASS_MAC，首选）：nft 集合 + 一条 fwmark 规则；换 IP 照样生效。
+#     mihomo 自己的 exclude-mac-address 要 auto-redirect 的 nft 规则，这里没开，所以自己打标。
+#   - 按源 IP（CHILL_BYPASS_IP）：每个 IP 一条 ip rule。留给局域网里看不到 MAC 的来源
+#     （经另一台路由器、tailnet 过来的），以及旧名单。
+bypass_mac_ok() { # 已转小写的 MAC，六组两位十六进制
+  case "$1" in
+    [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) return 0 ;;
+  esac
+  return 1
+}
+byp_nft_file() { # byp_nft_file "<已校验的 MAC，空格分隔>"：输出 nft 脚本（集合可以是空的）
+  printf 'table inet chillbyp {\n  set macs {\n    type ether_addr;\n'
+  [ -n "$1" ] && printf '    elements = { %s }\n' "$(echo $1 | sed 's/ /, /g')"
+  printf '  }\n  chain pre {\n    type filter hook prerouting priority -140; policy accept;\n'
+  printf '    iifname "br-lan" ether saddr @macs meta mark set meta mark or %s\n  }\n}\n' "$BYP_MARK"
+}
 apply_bypass() {
+  ip rule del priority "$FAKE_PRIO" 2>/dev/null || true
+  ip rule add iif br-lan to "$FAKE_IP_NET" priority "$FAKE_PRIO" lookup "$TABLE" 2>/dev/null \
+    || log "bypass: fake-ip 进 TUN 的规则 ${FAKE_PRIO} 添加失败"
+
+  macs=""
+  for one in $CHILL_BYPASS_MAC; do
+    one=$(echo "$one" | tr 'A-F' 'a-f')
+    bypass_mac_ok "$one" || { log "bypass: 跳过非法 MAC ${one}"; continue; }
+    macs="${macs:+$macs }$one"
+  done
+  nft delete table inet chillbyp 2>/dev/null || true
+  ip rule del priority "$BYP_MAC_PRIO" 2>/dev/null || true
+  if byp_nft_file "$macs" > "$BYP_NFT" 2>/dev/null \
+    && nft -f "$BYP_NFT" 2>/dev/null \
+    && ip rule add fwmark "$BYP_MARK/$BYP_MARK" priority "$BYP_MAC_PRIO" lookup main 2>/dev/null; then
+    [ -n "$macs" ] && log "bypass: 按设备绕行 ${macs}"
+  else
+    nft delete table inet chillbyp 2>/dev/null || true
+    ip rule del priority "$BYP_MAC_PRIO" 2>/dev/null || true
+    log "bypass: 按设备绕行的 nft 表没建成（名单 ${macs:-空}）"
+  fi
+  rm -f "$BYP_NFT"
+
   [ -n "$CHILL_BYPASS_IP" ] || return 0
   lan=$(ip -4 addr show br-lan 2>/dev/null | awk '/inet /{print $2; exit}')
   for one in $CHILL_BYPASS_IP; do
@@ -448,6 +538,7 @@ flush() {
   nft delete table inet mihomo 2>/dev/null || true
   nft delete table inet chill 2>/dev/null || true
   nft delete table inet chillcn 2>/dev/null || true
+  nft delete table inet chillbyp 2>/dev/null || true
   rm -f "$CN_SET_MARK"
 
   # 只删自管区间，逐条删到没有。区间外一律不碰。
@@ -551,7 +642,7 @@ REGION_SG='新加坡|Singapore'
 REGION_US='美国|美國|United States'
 CODE_TW='TWN?'
 CODE_JP='JPN?'
-CODE_SG='SGP?'
+CODE_SG='(SGP?|SIN)'  # SIN：机场代码式命名（CT-SIN-H01-1），括号别省，边界要套住整个并集
 CODE_US='USA?'
 
 build_filters() {
@@ -933,8 +1024,8 @@ render() {
   # snap1/snap2 已改为 type:file 静态快照（2026-09-16 核对实际数据后的修正，见
   # template.yaml 里的注释），不再需要 URL；SUB_URL 仍是唯一的 type:http。
   # CHILL_SECRET 同样会落进单引号 YAML 标量（template.yaml 的 secret: 字段），
-  # 校验规则跟 SUB_URL 一样。
-  for v in SUB_URL CHILL_SECRET; do
+  # 校验规则跟 SUB_URL 一样。SUB_URL2 是第二个 type:http（自建节点的 Clash 版订阅）。
+  for v in SUB_URL SUB_URL2 CHILL_SECRET; do
     eval "val=\${$v:-}"
     case "$val" in
       *"'"*|*"
@@ -951,7 +1042,7 @@ render() {
   home_vars
   if [ -f "$CN_SET_MARK" ]; then _cn_routes=0; else _cn_routes=1; fi
   HC_INTERVAL="$HC_INTERVAL" KEEPALIVE="$KEEPALIVE" TCP_CONCURRENT="$TCP_CONCURRENT" \
-  CONTROLLER="$CONTROLLER" SUB_URL="${SUB_URL:-}" \
+  CONTROLLER="$CONTROLLER" SUB_URL="${SUB_URL:-}" SUB_URL2="${SUB_URL2:-}" \
   CHILL_SECRET="${CHILL_SECRET:-}" DIRECT_DNS_EXTRA="$DIRECT_DNS_EXTRA" \
   FILTER_UNION="${FILTER_UNION:-}" EXCLUDE_FILTER="${EXCLUDE_FILTER:-}" \
   FILTER_TW="${FILTER_TW:-}" FILTER_JP="${FILTER_JP:-}" \
@@ -1038,7 +1129,9 @@ owned_rules() {
 # 返回 1 = 缺了（快照里的规则不见了，或 table 2022 里没有 chill0 的路由）。
 # 还没有像样的快照（TUN 规则刚起来）就现在记，这一轮算好。
 tun_rules_ok() {
-  if ! grep -q "lookup $TABLE" "$TUN_SNAP" 2>/dev/null; then
+  # 「像样的快照」= 里面有 mihomo 自己的 9000 段规则。只认 lookup 2022 不够：我们自己的 8995
+  # （fake-ip 进 TUN）也指向 2022，mihomo 的规则还没建好时拍下的快照会被当真，之后它们丢了也看不出来。
+  if ! awk -F: -v t="lookup $TABLE" '$1+0 >= 9000 && index($0, t) { f = 1 } END { exit !f }' "$TUN_SNAP" 2>/dev/null; then
     owned_rules > "$TUN_SNAP"
     return 0
   fi
@@ -1195,19 +1288,30 @@ run() {
 
   started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   rules_drift=false; mem_pressure=false; bypass_stale_json='[]'
-  crash_n=0; crash_t0=-1; backoff=0; direct_since=0; degrade_n=0; state_idle=0
+  crash_n=0; crash_t0=-1; backoff=0; direct_since=0; degrade_n=0; state_idle=0; state_off=0
   heal_n=0; heal_t0=-1
 
   while :; do
     # ---- 不该启动的情形，保持进程存活、停在直连 ----
-    if [ -f "$DISABLED" ]; then enter_direct disabled; sleep 5; continue; fi
+    # 定位唤醒租约在跑：关着、暂停、息屏都照开（放弃了的不开）。租约到期后回到原样；
+    # 关着的那种由核心再 stop 一次，核心中途死掉也只是在这里停回直连
+    if ! woken; then
+      # 关着：只在进入时记一次（服务通常已被 stop 掉；在跑只会是唤醒租约刚到期）
+      if [ -f "$DISABLED" ]; then
+        [ "$state_off" = 1 ] || { enter_direct disabled; state_off=1; }
+        sleep 5; continue
+      fi
+    fi
+    state_off=0
     if [ -f "$GAVEUP" ];   then enter_direct gaveup;   sleep 5; continue; fi
-    if manual_paused; then enter_direct paused; sleep 5; continue; fi
-    [ -e "$PAUSE_UNTIL" ] && rm -f "$PAUSE_UNTIL"
-    # 息屏暂停：只在进入时记一次（每 5 秒一行的日志没有用）
-    if idle_paused; then
-      [ "$state_idle" = 1 ] || { enter_direct idle; state_idle=1; }
-      sleep 5; continue
+    if ! woken; then
+      if manual_paused; then enter_direct paused; sleep 5; continue; fi
+      [ -e "$PAUSE_UNTIL" ] && rm -f "$PAUSE_UNTIL"
+      # 息屏暂停：只在进入时记一次（每 5 秒一行的日志没有用）
+      if idle_paused; then
+        [ "$state_idle" = 1 ] || { enter_direct idle; state_idle=1; }
+        sleep 5; continue
+      fi
     fi
     state_idle=0
     if ! rulesets_ok; then enter_direct ruleset_missing; sleep 30; continue; fi
@@ -1273,12 +1377,16 @@ run() {
         break
       fi
 
-      if manual_paused; then enter_direct paused; break; fi
+      if ! woken; then
+        # 唤醒租约到期（或被核心删掉）后回到原样
+        if [ -f "$DISABLED" ]; then enter_direct disabled; state_off=1; break; fi
+        if manual_paused; then enter_direct paused; break; fi
 
-      # 息屏暂停：停核心回直连（不算崩溃：在「子进程消失」之前处理），外层循环等租约到期
-      if idle_paused; then
-        enter_direct idle; state_idle=1
-        break
+        # 息屏暂停：停核心回直连（不算崩溃：在「子进程消失」之前处理），外层循环等租约到期
+        if idle_paused; then
+          enter_direct idle; state_idle=1
+          break
+        fi
       fi
 
       if ! kill -0 "$(cat "$CORE_PID" 2>/dev/null)" 2>/dev/null; then
@@ -1393,6 +1501,7 @@ fi
 case "${1:-}" in
   run)     run ;;
   flush)   flush ;;
+  restore-dns-if-orphan) restore_dns_if_orphan ;;
   status)  cat "$STATE" 2>/dev/null || echo '{"state":"unknown"}' ;;
   start)   rm -f "$DISABLED" "$GAVEUP"; /etc/init.d/chill start ;;
   stop)

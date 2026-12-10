@@ -663,20 +663,33 @@ pub struct BypassQ {
     #[serde(default)]
     ip: String,
     #[serde(default)]
+    mac: String,
+    #[serde(default)]
     on: u8,
+}
+
+impl BypassQ {
+    /// Both parts empty or valid, at least one there.
+    fn ok(&self) -> bool {
+        (self.ip.is_empty() || ipv4(&self.ip)) && (self.mac.is_empty() || mac_ok(&self.mac)) && !(self.ip.is_empty() && self.mac.is_empty())
+    }
+    fn label(&self) -> &str {
+        if self.ip.is_empty() { &self.mac } else { &self.ip }
+    }
 }
 
 const BYPASS: &str = "/api/services/chill/bypass";
 
 pub async fn byp_ask(State(app): State<Shared>, Query(q): Query<BypassQ>, req: Request) -> impl IntoResponse {
     let (who, l, remote) = who(&app, &req);
-    if !ipv4(&q.ip) {
-        return one(done("ch-bp", l, Outcome::Failed(l.pick("not an IPv4 address", "不是 IPv4 地址").into())));
+    if !q.ok() {
+        return one(done("ch-bp", l, Outcome::Failed(l.pick("not a device address", "不是有效的设备地址").into())));
     }
     let on = q.on == 1;
+    let row = BypRow { ip: q.ip.clone(), mac: q.mac.clone() };
     let name = match read(&app, &who, "/api/network/clients").await {
-        Ok(c) => client_name(&c, &q.ip),
-        Err(_) => q.ip.clone(),
+        Ok(c) => row_name(Some(&c), &row),
+        Err(_) => q.label().to_owned(),
     };
     let (title, what, action) = match (l, on) {
         (Lang::En, true) => (format!("Bypass {name}?"), format!("{name} goes straight to the internet without CHILL, AI and VoWiFi included."), "Confirm: bypass".to_owned()),
@@ -684,34 +697,37 @@ pub async fn byp_ask(State(app): State<Shared>, Query(q): Query<BypassQ>, req: R
         (Lang::Zh, true) => (format!("让 {name} 绕行？"), format!("{name} 不经过 CHILL，直接上网（AI 和 VoWiFi 也一样）。"), "确认：绕行".to_owned()),
         (Lang::Zh, false) => (format!("取消 {name} 的绕行？"), format!("{name} 重新经过 CHILL。"), "确认：取消绕行".to_owned()),
     };
-    one(ask("ch-bp", l, remote, &format!("{PATH}/byp/set?ip={}&on={}", q.ip, u8::from(on)), inline(title, what, action)))
+    one(ask("ch-bp", l, remote, &format!("{PATH}/byp/set?ip={}&mac={}&on={}", q.ip, q.mac, u8::from(on)), inline(title, what, action)))
 }
 
 pub async fn byp_set(State(app): State<Shared>, Query(q): Query<BypassQ>, req: Request) -> impl IntoResponse {
     let (who, l, _) = who(&app, &req);
     let on = q.on == 1;
     write::respond(pending("ch-bp", l, l.pick("Saving…", "正在保存…")), async move {
-        if !ipv4(&q.ip) {
-            return done("ch-bp", l, Outcome::Failed(l.pick("not an IPv4 address", "不是 IPv4 地址").into()));
+        if !q.ok() {
+            return done("ch-bp", l, Outcome::Failed(l.pick("not a device address", "不是有效的设备地址").into()));
         }
-        // the list as it is now, not as the page drew it
-        let cur = match read(&app, &who, BYPASS).await {
-            Ok(v) => strs(&v["ips"]),
+        // the lists as they are now, not as the page drew them
+        let (cur_ips, cur_macs) = match read(&app, &who, BYPASS).await {
+            Ok(v) => (strs(&v["ips"]), strs(&v["macs"])),
             Err(e) => return done("ch-bp", l, Outcome::Failed(e.text(l))),
         };
-        let next = bypass_next(&cur, &q.ip, on);
-        let r = agent::send_json(&app, &who, reqwest::Method::PUT, BYPASS, &json!({"ips": next})).await;
+        let (next_ips, next_macs) = bypass_next(&cur_ips, &cur_macs, &q.ip, &q.mac, on);
+        let r = agent::send_json(&app, &who, reqwest::Method::PUT, BYPASS, &json!({"ips": next_ips, "macs": next_macs})).await;
         let o = match sent(r, l) {
             Err(o) => o,
             Ok((_, no_reply)) => {
-                let n = next.clone();
+                let what = q.label().to_owned();
                 let words = match (l, on) {
-                    (Lang::En, true) => format!("{} now bypasses CHILL", q.ip),
-                    (Lang::En, false) => format!("{} goes through CHILL again", q.ip),
-                    (Lang::Zh, true) => format!("{} 已绕行", q.ip),
-                    (Lang::Zh, false) => format!("{} 已取消绕行", q.ip),
+                    (Lang::En, true) => format!("{what} now bypasses CHILL"),
+                    (Lang::En, false) => format!("{what} goes through CHILL again"),
+                    (Lang::Zh, true) => format!("{what} 已绕行"),
+                    (Lang::Zh, false) => format!("{what} 已取消绕行"),
                 };
-                finish(&app, &who, BYPASS, no_reply, words, move |v| same_set(&strs(&v["ips"]), &n)).await
+                finish(&app, &who, BYPASS, no_reply, words, move |v| {
+                    same_set(&strs(&v["ips"]), &next_ips) && same_set(&strs(&v["macs"]), &next_macs)
+                })
+                .await
             }
         };
         done("ch-bp", l, o)

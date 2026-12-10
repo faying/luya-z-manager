@@ -99,6 +99,9 @@ pub struct RunContext {
     pub radio: Option<Radio>,
     /// `/data/luyaz/net-tune.want` exists (DR14)
     pub net_tune: Option<bool>,
+    /// The revision of the signal reading `radio` came from: a read during the download counts
+    /// only when it is newer than the one taken as the download started.
+    pub radio_rev: Option<u64>,
 }
 type Context = Arc<dyn Fn() -> RunContext + Send + Sync>;
 
@@ -147,6 +150,10 @@ pub struct SpeedTestProgress {
     server_sponsor: String,
     net_tune: Option<&'static str>,
     radio: Option<Radio>,
+    /// The carrier count read again during the multi download (None: not read, or no reading);
+    /// `radio` stays the reading at admission. The verdict uses the larger count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ca_loaded: Option<u8>,
     cpu_peak_pct: Option<f64>,
     mihomo_cpu_pct: Option<f64>,
     verdict: Option<Verdict>,
@@ -194,6 +201,7 @@ impl Default for SpeedTestProgress {
             server_sponsor: String::new(),
             net_tune: None,
             radio: None,
+            ca_loaded: None,
             cpu_peak_pct: None,
             mihomo_cpu_pct: None,
             verdict: None,
@@ -224,6 +232,21 @@ impl SpeedTestProgress {
         Self::default()
     }
     /// A new node is tried: forget the last attempt's measurements (not the byte counts).
+    pub(crate) fn note_loaded_ca(&mut self, ca: Option<u8>) {
+        self.ca_loaded = ca.filter(|n| *n > 0);
+    }
+
+    /// The radio for the verdict: the admission reading, its carrier count raised to the one
+    /// seen under load.
+    fn radio_for_verdict(&self, at_start: Option<&Radio>) -> Option<Radio> {
+        let mut r = at_start.cloned()?;
+        r.ca = match (r.ca, self.ca_loaded) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        Some(r)
+    }
+
     fn clear_measurements(&mut self) {
         let keep = Self {
             phase: self.phase,
@@ -830,9 +853,10 @@ impl SpeedTest {
         match runner::run(server, &self.env(job, budget)) {
             Ok(out) => {
                 if !self.cancelled() {
-                    let verdict = (!job.lim.coarse && !out.sample_short)
-                        .then(|| verdict::judge(&out.inputs(job.ctx.radio.as_ref())));
                     let mut p = self.progress.lock().unwrap();
+                    let radio = p.radio_for_verdict(job.ctx.radio.as_ref());
+                    let verdict = (!job.lim.coarse && !out.sample_short)
+                        .then(|| verdict::judge(&out.inputs(radio.as_ref())));
                     p.phase = Phase::Complete;
                     p.progress = 100;
                     p.live_speed_mbps = 0.0;

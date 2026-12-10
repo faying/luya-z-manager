@@ -9,10 +9,11 @@ use serde_json::{Value, json};
 /// the owner renames it, their name is shown in both languages. Worked out on
 /// every read and never saved, so the config file and older agents are
 /// unaffected (L2 review R6).
-pub const FACTORY_NAMES: [(&str, &str, &str); 3] = [
+pub const FACTORY_NAMES: [(&str, &str, &str); 4] = [
     ("home", "在家", "Home"),
     ("away", "外出", "Away"),
     ("abroad", "国外", "Abroad"),
+    ("abroad_direct", "纯出国", "Abroad · all direct"),
 ];
 
 pub fn name_en(id: &str, name: &str) -> Option<&'static str> {
@@ -68,6 +69,8 @@ pub enum When<'a> {
     Ssid(Vec<&'a str>),
     Mcc(&'a [String]),
     Abroad,
+    /// Only by hand, and only while abroad.
+    Manual,
     Fallback,
 }
 
@@ -104,14 +107,22 @@ pub fn picker(
         "current": current,
         "pin": pin,
         "guard_takeover": guard_takeover,
-        "list": scenes.iter().map(|s| json!({
-            "id": s.id,
-            "name": s.name,
-            "wifi_off": s.inhibit_sleep,
-            "abroad": s.abroad,
-            "when": describe_when(&s.when, home_mcc).0,
-            "does": describe_does(&s.does, s.inhibit_sleep).0,
-        })).collect::<Vec<_>>(),
+        "list": scenes.iter().map(|s| {
+            let mut o = json!({
+                "id": s.id,
+                "name": s.name,
+                "wifi_off": s.inhibit_sleep,
+                "abroad": s.abroad,
+                "when": describe_when(&s.when, home_mcc).0,
+                "does": describe_does(&s.does, s.inhibit_sleep).0,
+            });
+            // only a pin enters it, and only while abroad: said only when true, so the lists of
+            // the other scenarios stay byte for byte what the old screens read
+            if matches!(s.when, When::Manual) {
+                o["manual"] = json!(true);
+            }
+            o
+        }).collect::<Vec<_>>(),
         // English apart from `list`, and after it (keys come out sorted): the
         // old touch screen reads `list` into a 2 KB buffer that the English
         // would overflow, while the whole `scenes` object gets 8 KB.
@@ -184,6 +195,10 @@ pub fn describe_when(d: &When, home_mcc: &str) -> (String, String) {
                 mcc_name_en(home_mcc)
             ),
         ),
+        When::Manual => (
+            "手动选，只在国外才能选；回国自动退出".into(),
+            "Chosen by hand, only while abroad; ends when you are home".into(),
+        ),
         When::Fallback => (
             "其他情景都不符合时（默认）".into(),
             "When no other scenario matches (default)".into(),
@@ -235,6 +250,13 @@ pub fn describe_does(actions: &[Does], inhibit_sleep: bool) -> (String, String) 
                     "DIRECT" => pair("CHILL 改成直连", "CHILL goes direct"),
                     "" => pair("改 CHILL 出口", "Change CHILL route"),
                     m => (format!("CHILL 走 {m}"), format!("CHILL via {m}")),
+                }
+            }
+            "/api/services/chill/ai-gate" => {
+                if b.and_then(|v| v.get("mode")).and_then(Value::as_str) == Some("floor") {
+                    pair("AI 只挡不支援地区", "AI blocked only where unsupported")
+                } else {
+                    pair("AI 只走 AI 地区", "AI only through the AI region")
                 }
             }
             "/api/services/chill/bypass" => pair("改 CHILL 分流", "Change CHILL split routing"),

@@ -1717,3 +1717,57 @@ fn tailnet_restore_secs_defaults_when_missing() {
     .unwrap();
     assert_eq!(p.tailnet_restore_secs, 600);
 }
+
+// ── the manual scenario (纯出国) ──────────────────────────────────────────────
+
+#[test]
+fn a_manual_scenario_is_abroad_but_never_detected() {
+    let cfg = template();
+    let m = cfg.scenario(ABROAD_DIRECT_ID).unwrap();
+    assert!(is_manual(m) && is_abroad(m));
+    assert!(validate(&cfg).is_ok());
+    for mcc in [None, Some("460"), Some("440"), Some("310")] {
+        assert_ne!(detect(&cfg, &[], mcc).as_deref(), Some(ABROAD_DIRECT_ID), "{mcc:?}");
+    }
+    // more than one is fine (only abroad and fallback are single)
+    let mut two = cfg.clone();
+    let mut again = m.clone();
+    again.id = "other_manual".into();
+    two.scenarios.push(again);
+    assert!(validate(&two).is_ok());
+}
+
+#[test]
+fn the_manual_pin_ends_only_on_a_known_home_mcc() {
+    let cfg = template();
+    assert!(manual_pin_ends(&cfg, ABROAD_DIRECT_ID, Some("460")));
+    assert!(!manual_pin_ends(&cfg, ABROAD_DIRECT_ID, Some("440")));
+    assert!(!manual_pin_ends(&cfg, ABROAD_DIRECT_ID, None), "no read is not a trip home");
+    assert!(!manual_pin_ends(&cfg, "away", Some("460")), "only a manual one");
+    assert!(!manual_pin_ends(&cfg, "gone", Some("460")));
+    assert!(sim_abroad(&cfg, Some("440")));
+    assert!(!sim_abroad(&cfg, Some("460")) && !sim_abroad(&cfg, None));
+}
+
+#[test]
+fn leaving_a_manual_scenario_makes_the_abroad_only_restores_due() {
+    let cfg = template();
+    let abroad = cfg.scenario("abroad").unwrap();
+    let pending = vec![chill_on_restore(1), chill_exit_restore(1)];
+    assert!(due_restores(&pending, Some(abroad)).is_empty(), "abroad → abroad keeps them");
+    assert_eq!(
+        due_restores_ex(&pending, Some(abroad), true),
+        vec![CHILL_ON_KEY.to_string(), CHILL_EXIT_KEY.to_string()],
+        "CHILL on first, the exit last"
+    );
+}
+
+#[test]
+fn the_ai_gate_action_is_allowed_and_comes_back_through_the_status() {
+    assert!(ALLOWED_PATHS.contains(&"/api/services/chill/ai-gate"));
+    let a = chill_ai_gate_action("floor");
+    let back = restore_action(&a, Json::from("strict")).unwrap();
+    assert_eq!(back.action.body.as_ref().unwrap().get("mode"), Some(&Json::from("strict")));
+    assert_eq!(back.verify_field.as_ref().unwrap().equals, Json::from("strict"));
+    assert_eq!(restore_key(&a), restore_key(&chill_ai_gate_action("strict")), "one key whatever the mode");
+}

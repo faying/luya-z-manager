@@ -214,6 +214,9 @@ check_device() {
     *_ZTE_MU*) region=${iv%%_*} ;;                                                     # CN_ZTE_MU5250V…
     *) region=$(printf '%s' "$iv" | sed -n 's/^[A-Z]*_\([A-Z]*\)_\{0,1\}MU[0-9].*/\1/p') ;;  # BD_CNMU5250V… → CN；FLY_CN_MU5250V… → CN（实测 B11 出现过这种写法）
   esac
+  # FLY 是另一条产品线，外部版本号自成一套：FLY B11 / B13 / B14 = 内部 B27 / B28 / B29
+  # （docs/research/ext-1208-sadykov-manager-132.md §2.2）。键里带上 FLY，免得和 ZTE CN 的同号版本混成一行。
+  case "$iv" in FLY_*) [ -n "$region" ] && region="FLY-$region" ;; esac
   build=$(printf '%s' "$iv" | sed -n 's/.*V[0-9.]*\(B[0-9][0-9]*\)$/\1/p')
   [ -n "$model" ] && [ -n "$build" ] || fail "$(tx "认不出固件版本「${iv:-空}」，不装（不是 U60 Pro，或固件太新/太旧）" "Unknown firmware version \"${iv:-empty}\". Not installing (not a U60 Pro, or firmware too new/old)")"
   info "$(tx "设备：$model，固件 $region $build" "Device: $model, firmware $region $build")"

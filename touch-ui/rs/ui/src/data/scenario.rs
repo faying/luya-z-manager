@@ -112,6 +112,9 @@ pub struct Scenario {
     home_fallback: bool,
     ai_gate: i32,
     ai_region: String,
+    ai_mode: String,
+    ai_why: String,
+    ai_place: String,
     /// services.chill as last read (C keeps the buffer: a reply without it reads the old one)
     ch: Vec<u8>,
     /// changed locally (a switch from the screen): redraw on the next round
@@ -215,15 +218,25 @@ impl Scenario {
             // the AI gate (luyaz-core engines/chill_ai_gate.rs): null when off
             self.ai_gate = 0;
             self.ai_region.clear();
+            self.ai_mode.clear();
+            self.ai_why.clear();
+            self.ai_place.clear();
             // way "ai" (rule mode): AI goes through 🤖 AI, the gate has nothing to say, but the
             // region still names where AI lands
-            if let Some(g) = json::get(&self.ch, "ai_gate", 256)
+            if let Some(g) = json::get(&self.ch, "ai_gate", 512)
                 && g.first() == Some(&b'{')
             {
                 if jstr(&g, "way", 12) != "ai" {
                     self.ai_gate = if jtrue(&g, "open") { 2 } else { 1 };
                 }
                 self.ai_region = jstr(&g, "region", 4);
+                self.ai_mode = jstr(&g, "mode", 8);
+                if self.ai_gate == 1 {
+                    self.ai_why = jstr(&g, "why", 16);
+                }
+                // a name only for the places AI is not served; any other place as its code
+                let named = if lang::is_en() { jstr(&g, "seen_name_en", 40) } else { jstr(&g, "seen_name", 40) };
+                self.ai_place = if named.is_empty() { jstr(&g, "seen", 4) } else { named };
             }
         }
         if data.is_empty() {
@@ -289,7 +302,7 @@ impl Scenario {
         h = fnv(h, self.mf_kind.as_bytes());
         h = fnv(h, if self.mf_stale { b"stale" } else { b"live" });
         h = fnv(h, format!("{}/{}/{}", self.home_on, self.home_until, self.home_fallback as i32).as_bytes());
-        h = fnv(h, format!("{}/{}", self.ai_gate, self.ai_region).as_bytes());
+        h = fnv(h, format!("{}/{}/{}/{}/{}", self.ai_gate, self.ai_region, self.ai_mode, self.ai_why, self.ai_place).as_bytes());
         if let Some(d) = &self.detail {
             h = fnv(h, format!("{}/{}/{}/{}/{}/{}/{}", d.current, d.candidate, d.hits, d.enter_hits, d.matched_id, d.matched_ssid, d.matched_since).as_bytes());
             h = fnv(h, format!("{}/{}/{}/{}", d.misses, d.exit_misses, d.cand_name, d.cur_ssid).as_bytes());
@@ -323,6 +336,9 @@ impl Scenario {
             home_fallback: self.home_fallback as i32,
             ai_gate: self.ai_gate,
             ai_region: self.ai_region.clone(),
+            ai_mode: self.ai_mode.clone(),
+            ai_why: self.ai_why.clone(),
+            ai_place: self.ai_place.clone(),
             ..self.detail_status()
         }
     }

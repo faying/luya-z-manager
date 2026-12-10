@@ -23,6 +23,7 @@ pub(crate) fn when_view(d: &Detect) -> luyaz_api::scenario::When<'_> {
         Detect::Ssid { entries } => When::Ssid(entries.iter().map(|e| e.ssid.as_str()).collect()),
         Detect::Mcc { mccs } => When::Mcc(mccs),
         Detect::Abroad => When::Abroad,
+        Detect::Manual => When::Manual,
         Detect::Fallback => When::Fallback,
     }
 }

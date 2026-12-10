@@ -141,3 +141,15 @@
 .tr-line polyline.st-ladder-up { stroke: var(--nd-warnMark); }
 span.st-ladder-down { color: var(--nd-okT); }
 span.st-ladder-up { color: var(--nd-warnT); }
+/* /passport (passport.rs): countries as expandable rows, one column, 720 at most */
+.pp-col { display: grid; gap: 24px; max-width: 720px; }
+.pp-col .sb-wrap { margin-bottom: 0; }
+.pp-list { list-style: none; margin: 0; padding: 0; }
+.pp-c { list-style: none; }
+.pp-c__row { width: 100%; text-align: start; background: none; border: 0; font: inherit; color: inherit; cursor: pointer; min-height: 56px; }
+.pp-c__row:focus-visible { outline: 2px solid var(--nd-focus, currentColor); outline-offset: -2px; }
+.pp-flag { font-size: 20px; line-height: 1; }
+.pp-chev { flex: none; transition: transform .15s; }
+.pp-c__row[aria-expanded="true"] .pp-chev { transform: rotate(90deg); }
+.pp-ops { border-top: 1px solid var(--nd-sep); background: var(--nd-track); }
+.pp-op .nd-row__text { display: flex; flex-direction: column; min-width: 0; }

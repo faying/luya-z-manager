@@ -678,6 +678,9 @@ pub const AI_GROUP: &str = "🤖 AI";
 /// would leave stale rules neither side cleans up.
 pub const BYPASS_PRIO: &str = "8999";
 pub const MAX_BYPASS_IPS: usize = 32;
+/// Per-device bypass: chill.sh's `inet chillbyp` table and its `macs` set (`apply_bypass`).
+pub const BYPASS_NFT_TABLE: &str = "inet chillbyp";
+pub const MAX_BYPASS_MACS: usize = 32;
 
 /// What the traffic does, in the owner's terms rather than mihomo's:
 ///   proxy           rule mode, main group on a node (normal, at home)
@@ -795,22 +798,60 @@ pub fn valid_ipv4(s: &str) -> bool {
         })
 }
 
-/// PUT /api/services/chill/bypass's body (`{ips: [...]}`, the full desired list): sorted and
-/// deduplicated, or the reply refusing it.
-pub fn bypass_wanted(body: &[u8]) -> Result<Vec<String>, (u16, Value)> {
+/// `aa:bb:cc:dd:ee:ff` in any case → lowercase, or None.
+pub fn norm_mac(s: &str) -> Option<String> {
+    let m = s.trim().to_ascii_lowercase();
+    let parts: Vec<&str> = m.split(':').collect();
+    (parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit())))
+    .then_some(m)
+}
+
+fn list_of(env: &str, name: &str) -> Vec<String> {
+    env_var(env, name)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// PUT /api/services/chill/bypass's body, `{ips?: [...], macs?: [...]}` (each the full desired
+/// list): (ips, macs), sorted and deduplicated, or the reply refusing it. A list the body leaves
+/// out stays as it is in chill.env — older pages and saved scenarios send only `ips`.
+pub fn bypass_wanted(body: &[u8], env: &str) -> Result<(Vec<String>, Vec<String>), (u16, Value)> {
     let parsed: Value = serde_json::from_slice(body)
         .map_err(|_| (400, json!({"ok": false, "error": "invalid JSON"})))?;
-    let Some(arr) = parsed["ips"].as_array() else {
-        return Err((400, json!({"ok": false, "error": "missing 'ips' array"})));
+    let given = |k: &str| -> Result<Option<Vec<String>>, (u16, Value)> {
+        match parsed.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Array(a)) => Ok(Some(
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            )),
+            Some(_) => Err((
+                400,
+                json!({"ok": false, "error": format!("'{k}' must be an array")}),
+            )),
+        }
     };
-    let mut ips: Vec<String> = arr
-        .iter()
-        .filter_map(Value::as_str)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let (ips, macs) = (given("ips")?, given("macs")?);
+    if ips.is_none() && macs.is_none() {
+        return Err((
+            400,
+            json!({"ok": false, "error": "missing 'ips' or 'macs' array"}),
+        ));
+    }
+    let mut ips = ips.unwrap_or_else(|| list_of(env, "CHILL_BYPASS_IP"));
+    let macs = macs.unwrap_or_else(|| list_of(env, "CHILL_BYPASS_MAC"));
     if ips.len() > MAX_BYPASS_IPS {
         return Err((400, json!({"ok": false, "error": "too many IPs"})));
+    }
+    if macs.len() > MAX_BYPASS_MACS {
+        return Err((400, json!({"ok": false, "error": "too many MACs"})));
     }
     if let Some(bad) = ips.iter().find(|ip| !valid_ipv4(ip)) {
         return Err((
@@ -818,21 +859,93 @@ pub fn bypass_wanted(body: &[u8]) -> Result<Vec<String>, (u16, Value)> {
             json!({"ok": false, "error": format!("invalid IP: {bad}")}),
         ));
     }
+    let mut out_macs = Vec::with_capacity(macs.len());
+    for m in &macs {
+        match norm_mac(m) {
+            Some(n) => out_macs.push(n),
+            None => {
+                return Err((
+                    400,
+                    json!({"ok": false, "error": format!("invalid MAC: {m}")}),
+                ));
+            }
+        }
+    }
     ips.sort();
     ips.dedup();
-    Ok(ips)
+    out_macs.sort();
+    out_macs.dedup();
+    Ok((ips, out_macs))
 }
 
-/// GET /api/services/chill/bypass's data from chill.env and the state file.
-pub fn bypass_data(env: &str, state: Option<&Value>) -> Value {
-    let ips: Vec<String> = env_var(env, "CHILL_BYPASS_IP")
-        .split_whitespace()
-        .map(str::to_string)
+fn ipv4_le(ip: &str) -> Option<u32> {
+    let o: Vec<u8> = ip
+        .split('.')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    (o.len() == 4).then(|| u32::from_le_bytes([o[0], o[1], o[2], o[3]]))
+}
+
+/// The bypassed IPs that are on the LAN's own subnet (br-lan's row in `/proc/net/route`) but
+/// that nothing answers for: no DHCP lease (`/tmp/dhcp.leases`) and no complete neighbour entry
+/// (`/proc/net/arp`). Those rules match no one, so a device that took a new address is going
+/// through CHILL again. Off-subnet IPs (behind another router, tailnet) are never stale; with
+/// no br-lan route nothing is.
+pub fn bypass_stale(ips: &[String], route: &str, leases: &str, arp: &str) -> Vec<String> {
+    let nets: Vec<(u32, u32)> = route
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let c: Vec<&str> = l.split_whitespace().collect();
+            (c.len() > 7 && c[0] == "br-lan").then_some(())?;
+            Some((
+                u32::from_str_radix(c[1], 16).ok()?,
+                u32::from_str_radix(c[7], 16).ok()?,
+            ))
+        })
+        .filter(|(_, mask)| *mask != 0)
         .collect();
-    let stale = state
-        .and_then(|v| v.get("bypass_stale").cloned())
-        .unwrap_or(Value::Array(vec![]));
-    json!({"ips": ips, "stale": stale})
+    let leased = |ip: &str| {
+        leases
+            .lines()
+            .any(|l| l.split_whitespace().nth(2) == Some(ip))
+    };
+    let neighbour = |ip: &str| {
+        arp.lines().skip(1).any(|l| {
+            let c: Vec<&str> = l.split_whitespace().collect();
+            c.len() > 2 && c[0] == ip && c[2] != "0x0"
+        })
+    };
+    ips.iter()
+        .filter(|ip| {
+            ipv4_le(ip).is_some_and(|v| nets.iter().any(|(d, m)| v & m == *d))
+                && !leased(ip)
+                && !neighbour(ip)
+        })
+        .cloned()
+        .collect()
+}
+
+/// GET /api/services/chill/bypass's data from chill.env and the stale IPs.
+pub fn bypass_data(env: &str, stale: &[String]) -> Value {
+    json!({
+        "ips": list_of(env, "CHILL_BYPASS_IP"),
+        "macs": list_of(env, "CHILL_BYPASS_MAC"),
+        "stale": stale,
+    })
+}
+
+/// The nft script that makes `inet chillbyp`'s `macs` set exactly `macs` (already validated),
+/// in one transaction: no moment where a listed device falls back into the TUN.
+pub fn bypass_nft_set(macs: &[String]) -> String {
+    let mut s = format!("flush set {BYPASS_NFT_TABLE} macs\n");
+    if !macs.is_empty() {
+        s += &format!(
+            "add element {BYPASS_NFT_TABLE} macs {{ {} }}\n",
+            macs.join(", ")
+        );
+    }
+    s
 }
 
 #[cfg(test)]
@@ -897,16 +1010,105 @@ mod status_tests {
         assert!(in_group(&json!({"all": ["JP", "DIRECT"]}), "DIRECT"));
         assert!(!in_group(&json!({"all": ["JP"]}), "DIRECT"));
         assert_eq!(
-            bypass_wanted(br#"{"ips":["10.0.0.2"," 10.0.0.1","10.0.0.2"]}"#).unwrap(),
+            bypass_wanted(br#"{"ips":["10.0.0.2"," 10.0.0.1","10.0.0.2"]}"#, "")
+                .unwrap()
+                .0,
             vec!["10.0.0.1", "10.0.0.2"]
         );
         assert_eq!(
-            bypass_wanted(br#"{"ips":["10.0.0.256"]}"#).unwrap_err().0,
+            bypass_wanted(br#"{"ips":["10.0.0.256"]}"#, "")
+                .unwrap_err()
+                .0,
             400
         );
         assert_eq!(
-            bypass_data("CHILL_BYPASS_IP=\"10.0.0.1 10.0.0.2\"\n", None)["ips"][1],
+            bypass_data("CHILL_BYPASS_IP=\"10.0.0.1 10.0.0.2\"\n", &[])["ips"][1],
             "10.0.0.2"
+        );
+    }
+
+    #[test]
+    fn bypass_body_keeps_the_list_it_leaves_out() {
+        let env = "CHILL_BYPASS_IP='10.0.0.9'\nCHILL_BYPASS_MAC='aa:bb:cc:dd:ee:01'\n";
+        // an old page / saved scenario: only ips
+        let (ips, macs) = bypass_wanted(br#"{"ips":["10.0.0.1"]}"#, env).unwrap();
+        assert_eq!(
+            (ips, macs),
+            (
+                vec!["10.0.0.1".to_string()],
+                vec!["aa:bb:cc:dd:ee:01".to_string()]
+            )
+        );
+        // only macs: ips untouched; case folded, duplicates gone
+        let (ips, macs) = bypass_wanted(
+            br#"{"macs":["AA:BB:CC:DD:EE:02","aa:bb:cc:dd:ee:02"]}"#,
+            env,
+        )
+        .unwrap();
+        assert_eq!(
+            (ips, macs),
+            (
+                vec!["10.0.0.9".to_string()],
+                vec!["aa:bb:cc:dd:ee:02".to_string()]
+            )
+        );
+        // both empty: clears both
+        let (ips, macs) = bypass_wanted(br#"{"ips":[],"macs":[]}"#, env).unwrap();
+        assert!(ips.is_empty() && macs.is_empty());
+        for bad in [
+            &br#"{}"#[..],
+            br#"{"macs":"aa:bb:cc:dd:ee:ff"}"#,
+            br#"{"macs":["aa:bb:cc:dd:ee"]}"#,
+            br#"{"macs":["aa:bb:cc:dd:ee:fg"]}"#,
+            br#"{"macs":["aa:bb:cc:dd:ee:ff; flush ruleset"]}"#,
+            br#"{"macs":["aa-bb-cc-dd-ee-ff"]}"#,
+        ] {
+            assert_eq!(
+                bypass_wanted(bad, env).unwrap_err().0,
+                400,
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        let many: Vec<String> = (0..33).map(|i| format!("02:00:00:00:00:{i:02x}")).collect();
+        let body = serde_json::to_vec(&json!({"macs": many})).unwrap();
+        assert_eq!(bypass_wanted(&body, env).unwrap_err().0, 400);
+    }
+
+    #[test]
+    fn bypass_stale_is_on_subnet_with_no_lease_and_no_neighbour() {
+        // br-lan 192.168.0.0/24, rmnet default; little-endian hex like the kernel writes it
+        let route = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+                     rmnet_data0\t00000000\t01000000\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+                     br-lan\t0000A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+        let leases = "1765300000 02:00:00:00:00:01 192.168.0.20 mac *\n";
+        let arp = "IP address       HW type     Flags       HW address            Mask     Device\n\
+                   192.168.0.30       0x1         0x2         02:00:00:00:00:02     *        br-lan\n\
+                   192.168.0.40       0x1         0x0         00:00:00:00:00:00     *        br-lan\n";
+        let ips: Vec<String> = [
+            "192.168.0.20",
+            "192.168.0.30",
+            "192.168.0.40",
+            "192.168.0.50",
+            "192.168.50.5",
+        ]
+        .map(String::from)
+        .to_vec();
+        // leased, neighbour: fine; incomplete neighbour, nothing: stale; other subnet: never
+        assert_eq!(
+            bypass_stale(&ips, route, leases, arp),
+            ["192.168.0.40", "192.168.0.50"]
+        );
+        // no br-lan route (unreadable /proc): nothing is called stale
+        assert!(bypass_stale(&ips, "", leases, arp).is_empty());
+        assert_eq!(
+            bypass_nft_set(&["02:00:00:00:00:01".into(), "02:00:00:00:00:02".into()]),
+            "flush set inet chillbyp macs\nadd element inet chillbyp macs { 02:00:00:00:00:01, 02:00:00:00:00:02 }\n"
+        );
+        assert_eq!(bypass_nft_set(&[]), "flush set inet chillbyp macs\n");
+        assert_eq!(
+            norm_mac(" AA:bb:CC:dd:EE:0f "),
+            Some("aa:bb:cc:dd:ee:0f".into())
         );
     }
 }

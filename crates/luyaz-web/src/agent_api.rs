@@ -6,7 +6,7 @@
 //! - Source (R1): loopback, the tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and the CIDRs in
 //!   `/data/luyaz/agent.allow`; anything else 403. The token is still needed from all of them.
 //! - `Authorization: Bearer <token>`, compared in constant time; 401 otherwise. No cookie session.
-//! - GET only; each route asks the core over loopback and rebuilds the reply from a field
+//! - GET only (but `POST /agent-api/locate`, `agent_api/location.rs`); each route asks the core over loopback and rebuilds the reply from a field
 //!   whitelist (R2): a field the core adds later does not reach the agent. Secrets (the scenario
 //!   PIN, the ICCID, cell ids) are in no list.
 //! - Text that came from outside (health details, evidence, alert text) is cut to 64 characters
@@ -29,7 +29,7 @@ use axum::Router;
 use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde_json::{Value, json};
 
 use crate::agent::Fail;
@@ -76,6 +76,12 @@ pub fn routes() -> Router<Shared> {
         .route("/agent-api/incidents", get(incidents::list))
         .route("/agent-api/incidents/{id}", get(incidents::one_id))
         .route("/agent-api/sim", get(sim))
+        .route("/agent-api/location", get(location::last))
+        .route("/agent-api/location/history", get(location::history))
+        .route("/agent-api/locate", post(location::locate))
+        .route("/agent-api/lostfound", get(lostfound::get))
+        .route("/agent-api/lostfound/accept", post(lostfound::accept))
+        .route("/agent-api/lostfound/lost", post(lostfound::lost))
 }
 
 // ---- the gate: token file, source, token ----
@@ -772,6 +778,8 @@ async fn events(State(app): State<Shared>, Query(q): Query<EventsQ>, req: Reques
 
 mod firmware;
 mod incidents;
+mod location;
+mod lostfound;
 
 #[cfg(test)]
 mod tests;

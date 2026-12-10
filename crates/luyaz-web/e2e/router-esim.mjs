@@ -1,4 +1,4 @@
-// /router/esim (batch 5a): the common checks (first load ≤ 40 KiB gzip without fonts, axe
+// /router/esim (batch 5a): the common checks (first load ≤ 42 KiB gzip without fonts; 40 elsewhere, axe
 // light/dark 0, 390 px no sideways scroll, English body without Chinese, no page errors,
 // screenshots) and each write path once against the typed mock agent (fixtures/esim.ts) behind
 // e2e/fake-agent.mjs (`/__lw/esim`: POST counts, a fresh mock): rename, send notifications,
@@ -245,7 +245,8 @@ for (const [w, h, name, lang, theme] of [[1280, 900, "desk", "zh", "light"], [12
   await ready(p).catch(() => ok(false, `${name} ${lang}: live content never showed`));
   if (name === "desk" && lang === "zh") {
     const kb = (await firstLoad(p)) / 1024;
-    ok(kb <= 40, `first load ${kb.toFixed(1)} KiB gzip without fonts (≤ 40)`);
+    // 42, not the usual 40: this page's own HTML is the largest of any page (owner's call, 12-06)
+    ok(kb <= 42, `first load ${kb.toFixed(1)} KiB gzip without fonts (≤ 42)`);
     await own(p, ctx);
     // let the last pushes and the status colour transition settle before axe reads colours (an
     // axe pass straight after the switch flaked on color-contrast ×5, 2 runs out of 6)

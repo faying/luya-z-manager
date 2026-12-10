@@ -17,6 +17,8 @@ echo '+8612300000000' >$D/data/alerts/sms-to
 echo 'secret-sub-url' >$D/data/chill/chill.env
 echo 'nodekey' >$D/data/tailscale/state/tailscaled.state
 echo '{"runtime":1}' >$D/data/scenario/state.json      # runtime: must NOT be backed up
+mkdir -p $D/data/luyaz/core
+echo '{"v":1,"dev":"aaaaaaaaaaaa","countries":{}}' >$D/data/luyaz/core/passport.json
 cat >$T/bin/uci <<X
 #!/bin/sh
 case "\$*" in
@@ -40,6 +42,7 @@ check "--with-tailscale adds it" 'tar tzf $T/bts.tgz | grep -q "files/data/tails
 check "verify passes on a good backup" 'sh $CB verify $T/b.tgz >/dev/null'
 
 R=$T/root; mkdir -p $R/data/scenario; echo '{"old":1}' >$R/data/scenario/scenarios.json
+mkdir -p $R/data/luyaz/core; echo '{"own":1}' >$R/data/luyaz/core/passport.json   # the target's own record
 sh $CB plan $T/b.tgz $R >$T/plan
 check "plan: existing different file = overwrite" 'grep -q "overwrite  /data/scenario/scenarios.json" $T/plan'
 check "plan: missing file = new" 'grep -q "new        /data/luyaz/web.env" $T/plan'
@@ -49,6 +52,9 @@ check "restore writes the files" 'cmp -s $R/data/luyaz/web.env $D/data/luyaz/web
 check "secrets restored 600" '[ "$(stat -c %a $R/data/luyaz/web.env)" = 600 ] && [ "$(stat -c %a $R/data/chill/chill.env)" = 600 ]'
 check "plain config restored 644" '[ "$(stat -c %a $R/data/scenario/scenarios.json)" = 644 ]'
 check "previous copy kept" '[ "$(cat $R/data/scenario/scenarios.json.pre-restore)" = "{\"old\":1}" ]'
+check "passport backed up" 'echo "$list" | grep -q "files/data/luyaz/core/passport.json"'
+check "passport restored as .incoming, the live one untouched" '[ -f $R/data/luyaz/core/passport.json.incoming ] && cmp -s $R/data/luyaz/core/passport.json.incoming $D/data/luyaz/core/passport.json && [ "$(cat $R/data/luyaz/core/passport.json)" = "{\"own\":1}" ] && [ ! -e $R/data/luyaz/core/passport.json.pre-restore ]'
+check "plan says the passport goes in as incoming" 'sh $CB plan $T/b.tgz $R | grep -q "incoming   /data/luyaz/core/passport.json"'
 check "wireless written to etc/config under the root" 'grep -q "main_2g" $R/etc/config/wireless'
 
 # An archive from before F7: the password under the old key, restored under the new one

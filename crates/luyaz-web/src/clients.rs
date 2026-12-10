@@ -178,8 +178,20 @@ fn pos(st: &Value, k: &str) -> Option<u64> {
 /// rate line without MCS gives no generation, so the protocol then reads 「读不到」 too.
 fn link_rows(st: &Value, l: Lang) -> Vec<(&'static str, String, bool)> {
     let none = || l.pick("Not reported", "读不到").to_string();
-    let rate = |k| pos(st, k).map_or_else(none, |n| format!("{n} Mbps"));
-    let (down, up) = (rate("link_down_mbps"), rate("link_up_mbps"));
+    // the width this client got on that direction (iw's bitrate line), beside its rate
+    let rate = |k, w| {
+        pos(st, k).map_or_else(none, |n| match pos(st, w) {
+            Some(w) => match l {
+                Lang::En => format!("{n} Mbps ({w} MHz)"),
+                Lang::Zh => format!("{n} Mbps（{w} MHz）"),
+            },
+            None => format!("{n} Mbps"),
+        })
+    };
+    let (down, up) = (
+        rate("link_down_mbps", "link_down_mhz"),
+        rate("link_up_mbps", "link_up_mhz"),
+    );
     let rates_read = pos(st, "link_down_mbps").is_some() || pos(st, "link_up_mbps").is_some();
     let band = st["band"].as_str().filter(|b| !b.is_empty()).map(|b| {
         let mut s = b.to_string();
@@ -975,6 +987,12 @@ mod tests {
         assert!(rows.iter().all(|r| !r.2));
         assert!(rows[1..].iter().all(|r| r.1 == "读不到"));
         assert_eq!(link_rows(&bare, Lang::En)[3].1, "Not reported");
+        // the hotspot runs 160, this client got 80 down and 40 up: each beside its rate
+        let narrow = json!({"band": "5 GHz", "channel": 36, "width_mhz": 160,
+            "link_down_mbps": 1201, "link_up_mbps": 287, "link_down_mhz": 80, "link_up_mhz": 40});
+        assert_eq!(link_rows(&narrow, Lang::Zh)[0].1, "↓ 1201 Mbps（80 MHz） · ↑ 287 Mbps（40 MHz）");
+        assert_eq!(link_rows(&narrow, Lang::En)[0].1, "↓ 1201 Mbps (80 MHz) · ↑ 287 Mbps (40 MHz)");
+        assert_eq!(link_rows(&narrow, Lang::Zh)[1].1, "5 GHz · 信道 36 · 热点频宽 160 MHz");
         assert_eq!(wifi_line(&bare, Lang::Zh).0, "连着 Wi-Fi");
     }
 

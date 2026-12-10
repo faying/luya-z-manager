@@ -209,6 +209,107 @@ pub async fn profile(State(c): State<Compat>, req: Request) -> Response {
     }
 }
 
+/// PUT /api/services/chill/ai-gate `{"mode": "strict"|"floor"}`: how the AI gate judges a direct
+/// exit (`engines/chill_ai_gate.rs`). Kept in a file, so it holds over a reboot; the old verdict
+/// goes with the change. The gate loop picks the new mode up within its tick (strict closes first).
+pub async fn ai_gate(State(c): State<Compat>, req: Request) -> Response {
+    use crate::engines::chill_ai_gate as gate;
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    let (parts, body) = req.into_parts();
+    let who = super::chill_who::caller(&c.root, &parts.headers, peer);
+    let body = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let asked = parsed["mode"].as_str().unwrap_or("?").to_owned();
+    let record = |result: &str| {
+        super::chill_who::record(&c.root, c.clock.now(), "ai-gate", &asked, result, &who)
+    };
+    let Some(mode) = gate::Mode::parse(&asked) else {
+        record("HTTP 400");
+        return reply(
+            400,
+            json!({"ok": false, "error": "mode must be \"strict\" or \"floor\""}),
+        );
+    };
+    match gate::set_mode_in(
+        std::path::Path::new(&c.path(gate::MODE_FILE)),
+        std::path::Path::new(&c.path(gate::OK_FILE)),
+        mode,
+    ) {
+        Ok(()) => {
+            record("ok");
+            reply(200, json!({"ok": true, "data": {"mode": mode.as_str()}}))
+        }
+        Err(e) => {
+            record("write failed");
+            reply(500, json!({"ok": false, "error": e}))
+        }
+    }
+}
+
+/// POST /api/services/chill/ai-gate/allow: the owner lets AI out of this cellular link although the
+/// lookups said no (they misjudged it): [`OK_FILE`](crate::engines::chill_ai_gate::OK_FILE) gets a
+/// `manual` line for this boot and link, at most 12 h; the gate loop opens within its tick. A redial,
+/// another SIM, a reboot or a mode change ends it. DELETE takes it back (the loop asks again).
+/// Not a scenario action (not in `ALLOWED_PATHS`).
+pub async fn ai_gate_allow(State(c): State<Compat>, req: Request) -> Response {
+    use crate::engines::chill_ai_gate as gate;
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    let who = super::chill_who::caller(&c.root, req.headers(), peer);
+    let ok_file = c.path(gate::OK_FILE);
+    let record = |asked: &str, result: &str| {
+        super::chill_who::record(&c.root, c.clock.now(), "ai-gate", asked, result, &who)
+    };
+    if req.method() == axum::http::Method::DELETE {
+        let text = std::fs::read_to_string(&ok_file).unwrap_or_default();
+        let had = text.split_ascii_whitespace().nth(4) == Some("manual");
+        if had {
+            let _ = std::fs::remove_file(&ok_file);
+        }
+        record("allow off", if had { "ok" } else { "none" });
+        return reply(
+            200,
+            json!({"ok": true, "data": {"manual": false, "had": had}}),
+        );
+    }
+    let route = std::fs::read_to_string(c.path("/proc/net/route")).unwrap_or_default();
+    let key = super::exits::route_key(&route, super::exits::ipv4_of);
+    let line = match gate::allow_line(
+        &gate::view(),
+        &key,
+        luyaz_api::alerts::clock::BootTime::read(),
+    ) {
+        Ok(l) => l,
+        Err((code, why)) => {
+            record("allow", &format!("HTTP {code}"));
+            return reply(code, json!({"ok": false, "error": why}));
+        }
+    };
+    match super::ops::atomic_write(std::path::Path::new(&ok_file), line.as_bytes()) {
+        Ok(()) => {
+            record("allow", "ok");
+            reply(
+                200,
+                json!({"ok": true, "data": {"manual": true, "manual_left": gate::OK_S}}),
+            )
+        }
+        Err(e) => {
+            record("allow", "write failed");
+            reply(
+                500,
+                json!({"ok": false, "error": format!("cannot write {}: {e}", gate::OK_FILE)}),
+            )
+        }
+    }
+}
+
 /// PUT /api/services/chill/providers `{"name": "sub", "url": …}`: the subscription URL into
 /// chill.env, then `chill.sh reload` as the job (its render step checks with `mihomo -t` and keeps
 /// the old config on failure). Only the agent calls it (the web's subscription page).

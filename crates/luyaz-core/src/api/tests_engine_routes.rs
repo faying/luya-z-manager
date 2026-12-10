@@ -18,7 +18,10 @@ fn method(path: &str) -> &'static str {
     match path {
         "/api/wifi/guest" | "/api/device/power-save" => "PUT",
         "/api/services/chill/enable" | "/api/services/chill/disable" => "POST",
-        "/api/services/chill/regions" | "/api/services/chill/bypass" | "/api/services/chill/exit" => {
+        "/api/services/chill/regions"
+        | "/api/services/chill/bypass"
+        | "/api/services/chill/exit"
+        | "/api/services/chill/ai-gate" => {
             "PUT"
         }
         p => panic!("{p} is in ALLOWED_PATHS: add its method here"),

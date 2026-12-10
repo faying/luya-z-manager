@@ -38,6 +38,8 @@ pub(crate) mod slow_signal;
 mod cell_detect;
 mod charge;
 mod health;
+pub(crate) mod location;
+mod lostfound;
 mod chill_jobs;
 pub(crate) mod chill_who;
 mod chill_page;
@@ -50,6 +52,9 @@ pub(crate) mod finding;
 pub(crate) mod approve;
 pub(crate) mod propose;
 pub(crate) mod roam_guard;
+pub(crate) mod manual_watch;
+pub(crate) mod reg_recovery;
+pub(crate) mod reg_rejects;
 pub(crate) mod home;
 pub(crate) mod home_exit;
 mod neighbors;
@@ -67,6 +72,7 @@ mod ts_reads;
 pub(crate) mod underlay;
 pub(crate) mod watch;
 mod wifi_reads;
+mod wifi_share;
 
 /// Starts the background duties (they run with or without anyone calling the routes).
 pub fn start(c: Compat) {
@@ -368,6 +374,9 @@ impl Compat {
                 self.path(crate::sms_journal::SALT_PATH),
             );
             tokio::spawn(crate::sms_journal::run(self.clone()));
+            // 短信暗号的队列和陌生卡的处理（lost-found.md 第 2 期）
+            tokio::spawn(crate::lz_run::run());
+            tokio::spawn(crate::lost_run::run());
             tokio::spawn(crate::engines::sms_forward::run(self.clone()));
             tokio::spawn(crate::engines::guard_duties::run(self.clone()));
             tokio::spawn(crate::engines::sentinel_watch::run(self.clone()));
@@ -469,6 +478,20 @@ impl Compat {
             .route("/api/poller", get(poller_get))
             .route("/api/netinfo/neighbors/scan", get(neighbors::scan).post(neighbors::scan))
             .route("/api/netinfo", get(netinfo::get))
+            .route("/api/location/scan", post(location::scan))
+            .route("/api/locate", post(location::locate_post))
+            .route("/api/locate/last", get(location::locate_last))
+            .route("/api/locate/history", get(location::locate_history))
+            .route("/api/locate/key", get(location::key_get).post(location::key_post))
+            // Lost & Found phase 2: SMS passphrase settings, stranger's card state
+            .route("/api/lostfound", get(lostfound::get))
+            .route("/api/lostfound/config", post(lostfound::config))
+            .route("/api/lostfound/accept", post(lostfound::accept))
+            .route("/api/lostfound/travel", post(lostfound::travel))
+            // phase 3: lost mode (switch; the owner's words; the touch screen's read-only view)
+            .route("/api/lostfound/lost", post(lostfound::lost))
+            .route("/api/lostfound/contact", post(lostfound::contact))
+            .route("/api/lostfound/screen", get(lostfound::screen))
             // 8d-1b: the agent's last reads luyaz-web used (agent path and reply shape)
             .route("/api/cpu", get(sys_reads::cpu))
             .route("/api/device", get(sys_reads::device))
@@ -482,6 +505,8 @@ impl Compat {
             .route("/api/network/qos", get(net_reads::qos))
             .route("/api/wifi/status", get(wifi_reads::status))
             .route("/api/wifi/power-save", get(wifi_reads::power_save))
+            // the screen's 「扫码连接」 drawer (playability P2): loopback only, checked inside
+            .route("/api/wifi/share", get(wifi_share::share))
             .route(
                 "/api/cell/signal-detect/progress",
                 get(cell_detect::progress),
@@ -513,6 +538,7 @@ impl Compat {
                 .route("/api/netinfo/apn", post(ops::apn_use))
                 .route("/api/netinfo/roam-guard", axum::routing::put(roam_guard::put))
                 .route("/api/netinfo/roam-guard/forget", post(roam_guard::forget))
+                .route("/api/netinfo/reg-rejects", get(reg_rejects::get))
                 .route(
                     "/api/agent/roam-cheap",
                     get(ops::roam_cheap_get).put(ops::roam_cheap_put),
@@ -639,6 +665,14 @@ impl Compat {
                 .route(
                     "/api/services/chill/profile",
                     axum::routing::put(chill_jobs::profile),
+                )
+                .route(
+                    "/api/services/chill/ai-gate",
+                    axum::routing::put(chill_jobs::ai_gate),
+                )
+                .route(
+                    "/api/services/chill/ai-gate/allow",
+                    post(chill_jobs::ai_gate_allow).delete(chill_jobs::ai_gate_allow),
                 )
                 .route("/api/services/chill/job", get(chill_jobs::job))
                 .route(
@@ -957,6 +991,8 @@ mod tests_sys_reads;
 mod tests_net_reads;
 #[cfg(test)]
 mod tests_wifi_reads;
+#[cfg(test)]
+mod tests_wifi_share;
 #[cfg(test)]
 mod tests_cell_detect;
 #[cfg(test)]

@@ -1,11 +1,15 @@
 use super::*;
 
 fn up(chan: u32, width: u32, stations: u32) -> Obs {
-    Obs { want_5g: true, up: true, chan: Some(chan), width: Some(width), stations: Some(stations), in_call: false }
+    Obs { want_5g: true, up: true, chan: Some(chan), width: Some(width), stations: Some(stations), ..Default::default() }
 }
 
 fn down() -> Obs {
     Obs { want_5g: true, up: false, stations: Some(0), ..Default::default() }
+}
+
+fn cac() -> Obs {
+    Obs { cac: true, ..down() }
 }
 
 fn fell_back_at(g: &mut Guard, at: u64) {
@@ -187,4 +191,56 @@ fn kmsg_hints() {
     assert!(!kmsg_hint("mlme_init_dfs_cfg: dfs: zte_qdf_wlan_dfs_cac_timeout=3."));
     assert!(!kmsg_hint("hdd_hostapd_channel_allow_suspend: DFS: allowing suspend (chan_freq: 5180)"));
     assert!(!kmsg_hint("PM: suspend entry"));
+}
+
+#[test]
+fn standing_down_forgets_the_channel_to_put_back() {
+    let mut g = Guard::default();
+    g.fell_back(Override { channel: "0".into(), htmode: "EHT160".into(), at: 1 });
+    assert!(g.stand_down());
+    assert_eq!(g, Guard::default());
+    assert!(!g.stand_down());
+}
+
+#[test]
+fn a_radar_check_is_starting_not_down() {
+    let mut g = Guard::default();
+    g.step(&up(36, 160, 1), "EHT160", 0, true);
+    // the AP restarts on 36/160 and runs its 60 s check: no Down, no fallback, no alert
+    for t in [10, 10 + GRACE_S, 10 + CAC_MAX_S - 1] {
+        assert_eq!(g.step(&cac(), "EHT160", t, true), Step::default(), "at {t}");
+    }
+    assert!(g.step(&up(36, 160, 1), "EHT160", 10 + CAC_MAX_S, true).events.is_empty(), "never went down");
+    assert_eq!(g.cac_since, None);
+}
+
+#[test]
+fn a_radar_check_that_never_ends_counts_as_down() {
+    let mut g = Guard::default();
+    g.step(&up(36, 160, 1), "EHT160", 0, true);
+    assert_eq!(g.step(&cac(), "EHT160", 10, true), Step::default());
+    let s = g.step(&cac(), "EHT160", 10 + CAC_MAX_S, true);
+    assert_eq!(s.events, vec![Event::Down], "from CAC_MAX_S on it is an outage");
+    let s = g.step(&cac(), "EHT160", 10 + CAC_MAX_S + GRACE_S, true);
+    assert_eq!(s.action, Some(Action::Fallback { htmode: "EHT80".into() }));
+}
+
+#[test]
+fn a_radar_check_inside_an_outage_does_not_restart_it() {
+    let mut g = Guard::default();
+    g.step(&up(52, 80, 1), "EHT160", 0, true);
+    assert_eq!(g.step(&down(), "EHT160", 10, true).events, vec![Event::Down]);
+    g.step(&cac(), "EHT160", 40, true);
+    // the check ends with the AP still not serving: the outage started at 10, not now
+    let s = g.step(&down(), "EHT160", 10 + GRACE_S, true);
+    assert_eq!(s.action, Some(Action::Fallback { htmode: "EHT80".into() }));
+    assert!(s.events.is_empty(), "the same outage");
+}
+
+#[test]
+fn hostapd_states() {
+    assert_eq!(parse_hostapd_state("state=ENABLED\nphy=phy0\n"), (true, false));
+    assert_eq!(parse_hostapd_state("state=DFS\ncac_time_seconds=60\n"), (false, true));
+    assert_eq!(parse_hostapd_state("state=HT_SCAN\n"), (false, false));
+    assert_eq!(parse_hostapd_state(""), (false, false));
 }

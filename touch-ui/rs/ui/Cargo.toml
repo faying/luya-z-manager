@@ -1,6 +1,6 @@
 [package]
 name = "luyaz-ui"
-version = "1.35.0"
+version = "1.42.5"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

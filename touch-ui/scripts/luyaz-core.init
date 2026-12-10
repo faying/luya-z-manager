@@ -74,6 +74,8 @@ seed_token() {
 }
 
 start_service() {
+    # 1209X-J1 global safe mode: the owner's switch (or luyaz-recover.sh's boot breaker) says start nothing of ours
+    [ -e /data/luyaz/SAFE ] && return 0
     boot_is_normal || return 0
     [ -x "$BIN" ] || return 1
     seed_token || return 1

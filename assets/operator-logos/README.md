@@ -16,3 +16,4 @@ Sources (2026-09-25):
   verizon.svg (Commons Verizon 2024.svg, red check dropped since 2024), rakuten.svg (Commons Rakuten Mobile logo.svg; the old one was Rakuten Group's R).
   The other 19 were checked as current. 3 Macau uses three-hk, Macau China Telecom uses china-telecom, China Unicom HK uses china-unicom, PCCW/HKT uses csl.
 - cmlink.png: 2026-09-26, the logo@3x.png from the esim.cmlink.com header (no official SVG), with "| eSIM" cropped. The touch screen picks it when the card's SPN is CMLink (IMSI 454-12 is shared with CMHK); the web UI only uses SVGs, so it's unused there for now.
+- Added 2026-12-05 (Wikimedia Commons): telcel (Telcel logo 2022.svg), movistar (Movistar 2020 logo.svg), tim (TIM logo (2016-present).svg), rogers (Rogers logo.svg), bell (Bell logo.svg, a 4-unit transparent margin added so the touch-screen script's corner flood-fill does not eat the "B"), telus (Telus-Logo.svg). AT&T México uses att.

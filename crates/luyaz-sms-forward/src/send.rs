@@ -6,9 +6,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::text::{
-    decode_ucs2_hex, encode_ucs2_hex, format_sms_time, humanize_zte_date, is_ucs2_hex, now_ts,
-};
+use crate::text::{decode_sender, encode_ucs2_hex, format_sms_time, humanize_zte_date, now_ts};
 use crate::{
     fetch_sms_both_stores, item_id, DecodedSms, ForwardDestination, Host, SmsFilter,
 };
@@ -18,6 +16,14 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Discord rejects longer messages.
 const DISCORD_MAX: usize = 2000;
 pub(crate) const PERMANENT: &str = "(permanent error)";
+/// The firmware refused an SMS send on the spot; `attempt` lets one more try through.
+pub(crate) const REFUSED: &str = "device rejected";
+/// Looks at the send command this many times, [`STATUS_GAP`] apart (as the core's `send_host`).
+const STATUS_LOOKS: u32 = 20;
+const STATUS_GAP: Duration = Duration::from_millis(500);
+/// `zwrt_wms_get_cmd_status` results for the send command (`sms_cmd` 4).
+const CMD_DONE: i64 = 3;
+const CMD_FAILED: i64 = 2;
 
 // ── matching ──
 
@@ -30,7 +36,7 @@ fn normalize_phone(num: &str) -> String {
 
 /// The SMS came from the very number this rule sends to.
 pub(crate) fn is_forward_loop(to: &ForwardDestination, sender: &str) -> bool {
-    if let ForwardDestination::Sms { forward_number } = to {
+    if let ForwardDestination::Sms { forward_number, .. } = to {
         return normalize_phone(forward_number) == normalize_phone(sender);
     }
     false
@@ -109,6 +115,8 @@ pub(crate) fn wait_text(secs: i64) -> String {
 pub(crate) fn http_agent() -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
         .timeout_global(Some(HTTP_TIMEOUT))
+        // a 4xx/5xx is an answer to judge in `http_verdict`, not a transport error
+        .http_status_as_error(false)
         .build();
     ureq::Agent::from(cfg)
 }
@@ -141,7 +149,7 @@ fn sms_send_verdict(reply: &Value) -> Result<(), String> {
         .or_else(|| field.and_then(Value::as_str).and_then(|s| s.parse().ok()));
     match code {
         None | Some(3) => Ok(()),
-        Some(other) => Err(format!("sms forward: device rejected (result={other})")),
+        Some(other) => Err(format!("sms forward: {REFUSED} (result={other})")),
     }
 }
 
@@ -226,7 +234,14 @@ pub(crate) fn forward_to(
                 .map_err(|e| format!("webhook: {e}"))?;
             http_verdict("webhook", reply.status().into())
         }
-        D::Sms { forward_number } => {
+        D::Sms {
+            forward_number,
+            allow_abroad,
+        } => {
+            // an SMS from abroad is billed per message: only when the rule says so
+            if host.roaming() && !allow_abroad {
+                return Err(format!("漫游中未转发（国际短信按条收费；规则里打开「出国也转发到手机号」才会发） {PERMANENT}"));
+            }
             let params = json!({
                 "id": "-1",
                 "number": forward_number,
@@ -234,15 +249,41 @@ pub(crate) fn forward_to(
                 "message_body": encode_ucs2_hex(&chat_text(msg)),
                 "sms_time": format_sms_time(host.sms_zone_hours()),
             });
+            // an error here (ubus timeout, link gone) may come after the SMS went out, and every
+            // resend is another paid SMS: not tried again
             let reply = host
                 .vendor("zwrt_wms", "zte_libwms_send_sms", Some(&params.to_string()))
-                .map_err(|e| format!("sms forward: {e}"))?;
+                .map_err(|e| format!("sms forward: {e}（可能已发出，未重发） {PERMANENT}"))?;
             sms_send_verdict(&reply)?;
+            wait_sent(host)?;
             // the sent copy would sit in the device's conversation list: remove it
             delete_sent_copy(host, forward_number);
             Ok(())
         }
     }
+}
+
+/// The firmware took the SMS: ask what became of the send command until it is done or failed.
+/// No answer in time is not a reason to send again.
+fn wait_sent(host: &dyn Host) -> Result<(), String> {
+    for _ in 0..STATUS_LOOKS {
+        host.sleep(STATUS_GAP);
+        let status = host
+            .ubus_read(
+                "zwrt_wms",
+                "zwrt_wms_get_cmd_status",
+                Some(r#"{"sms_cmd":4}"#),
+                false,
+            )
+            .ok()
+            .and_then(|reply| reply.get("sms_cmd_status_result").and_then(Value::as_i64));
+        match status {
+            Some(CMD_DONE) => return Ok(()),
+            Some(CMD_FAILED) => return Err(format!("sms forward: 固件发送失败，未重发 {PERMANENT}")),
+            _ => {}
+        }
+    }
+    Err(format!("sms forward: 已交给固件，结果未知，未重发 {PERMANENT}"))
 }
 
 /// Best effort: find the newest sent SMS (tag 2) to `number` and delete it; the forward log
@@ -258,14 +299,7 @@ fn delete_sent_copy(host: &dyn Host, number: &str) {
         }
     };
     let want = normalize_phone(number);
-    let to_of = |row: &Value| {
-        let raw = row["number"].as_str().unwrap_or_default();
-        if is_ucs2_hex(raw) {
-            decode_ucs2_hex(raw)
-        } else {
-            raw.to_owned()
-        }
-    };
+    let to_of = |row: &Value| decode_sender(row["number"].as_str().unwrap_or_default());
     // only the newest match; id 0 means the row had none
     let Some(row) = rows.iter().find(|row| normalize_phone(&to_of(row)) == want) else {
         return;

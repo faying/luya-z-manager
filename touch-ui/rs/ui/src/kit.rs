@@ -165,6 +165,136 @@ pub fn tappable(o: Obj, cb: Option<EventCb>, user: usize) {
     }
 }
 
+// ---------------------------------------------------------------- long press
+/// Every long press on the screen (DESIGN.md §4, eng review D17): held this long, the target's
+/// long action runs; let go before, it is a tap. Both indevs (device, render finger) use it.
+pub const LONG_PRESS_MS: u16 = 500;
+/// Moving more than this from where the finger went down is a drag: no long press, no tap.
+pub const LONG_PRESS_SLOP: i32 = 10;
+
+/// One press on a long-press target, as [`long_press`] reads LVGL's events (no LVGL in here, so
+/// the rules are unit-tested).
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct Press {
+    x0: i32,
+    y0: i32,
+    /// moved past the slop, lost, or scrolled: neither long nor tap
+    moved: bool,
+    /// the long action ran: the release is not a tap
+    fired: bool,
+}
+
+impl Press {
+    /// The finger went down (a new press).
+    pub fn down(&mut self, x: i32, y: i32) {
+        *self = Press { x0: x, y0: y, moved: false, fired: false };
+    }
+    /// The finger is still down at x, y.
+    pub fn drag(&mut self, x: i32, y: i32) {
+        if (x - self.x0).abs() > LONG_PRESS_SLOP || (y - self.y0).abs() > LONG_PRESS_SLOP {
+            self.moved = true;
+        }
+    }
+    /// The press left the object or a scroll took it.
+    pub fn lost(&mut self) {
+        self.moved = true;
+    }
+    /// LVGL's long press: true = run the long action (once).
+    pub fn long(&mut self) -> bool {
+        if self.moved || self.fired {
+            return false;
+        }
+        self.fired = true;
+        true
+    }
+    /// LVGL's click (sent on release, after a long press too): true = it is a tap.
+    pub fn click(&mut self) -> bool {
+        !(self.moved || self.fired)
+    }
+}
+
+/// What a long-press target runs: its tap or its long action, with the `user` it was made with.
+pub type PressFn = fn(usize);
+
+struct LongTarget {
+    press: Press,
+    tap: PressFn,
+    long: PressFn,
+    user: usize,
+}
+
+thread_local! {
+    static LONG_TARGETS: std::cell::RefCell<Vec<LongTarget>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+unsafe extern "C" fn long_press_cb(e: *mut sys::lv_event_t) {
+    // SAFETY: LVGL's event
+    let (slot, code) = unsafe { (lv::event_user(e), sys::lv_event_get_code(e)) };
+    let mut p = sys::lv_point_t { x: 0, y: 0 };
+    // SAFETY: the indev sending this event (null outside an input read: the point stays 0,0)
+    unsafe {
+        let ind = sys::lv_indev_active();
+        if !ind.is_null() {
+            sys::lv_indev_get_point(ind, &mut p);
+        }
+    }
+    let run = LONG_TARGETS.with(|l| {
+        let mut l = l.borrow_mut();
+        let t = l.get_mut(slot)?;
+        let go = match code {
+            sys::lv_event_code_t::LV_EVENT_PRESSED => {
+                t.press.down(p.x, p.y);
+                None
+            }
+            sys::lv_event_code_t::LV_EVENT_PRESSING => {
+                t.press.drag(p.x, p.y);
+                None
+            }
+            sys::lv_event_code_t::LV_EVENT_PRESS_LOST => {
+                t.press.lost();
+                None
+            }
+            sys::lv_event_code_t::LV_EVENT_LONG_PRESSED => t.press.long().then_some(t.long),
+            sys::lv_event_code_t::LV_EVENT_CLICKED => t.press.click().then_some(t.tap),
+            _ => None,
+        };
+        go.map(|f| (f, t.user))
+    });
+    // outside the borrow: the action may build or show things
+    if let Some((f, user)) = run {
+        f(user);
+    }
+}
+
+/// Make `o` a tap target with a long action (DESIGN.md §4): pressed feedback as [`tappable`];
+/// let go within [`LONG_PRESS_MS`] = `tap(user)`; held that long = `long(user)` once, and its
+/// release is not a tap; moved more than [`LONG_PRESS_SLOP`] px (or scrolled) = neither.
+pub fn long_press(o: Obj, tap: PressFn, long: PressFn, user: usize) {
+    tappable(o, None, 0);
+    let slot = LONG_TARGETS.with(|l| {
+        let mut l = l.borrow_mut();
+        l.push(LongTarget { press: Press::default(), tap, long, user });
+        l.len() - 1
+    });
+    for code in [
+        sys::lv_event_code_t::LV_EVENT_PRESSED,
+        sys::lv_event_code_t::LV_EVENT_PRESSING,
+        sys::lv_event_code_t::LV_EVENT_PRESS_LOST,
+        sys::lv_event_code_t::LV_EVENT_LONG_PRESSED,
+        sys::lv_event_code_t::LV_EVENT_CLICKED,
+    ] {
+        o.add_event_cb(long_press_cb, code, slot);
+    }
+}
+
+/// An indev's long-press time set to [`LONG_PRESS_MS`] (the device's touchscreen, the finger).
+///
+/// # Safety
+/// `indev` is a live LVGL input device, on the LVGL thread.
+pub unsafe fn long_press_time(indev: *mut sys::lv_indev_t) {
+    unsafe { sys::lv_indev_set_long_press_time(indev, LONG_PRESS_MS) }
+}
+
 // ---------------------------------------------------------------- cards, rows
 /// 12 px t3 above a card.
 pub fn section(p: Obj, y: i32, title: &str) -> Obj {
@@ -252,13 +382,18 @@ pub fn name_address_reflow(name: Obj, address: Obj, right: i32) -> i32 {
 
 /// A 40 px key/value row at y inside card c; returns the value label (right-aligned, n15).
 pub fn row(c: Obj, y: i32, key: &str, first: bool) -> Obj {
+    row_k(c, y, key, first).0
+}
+
+/// [`row`], and the key label too (for a key that changes): (value, key).
+pub fn row_k(c: Obj, y: i32, key: &str, first: bool) -> (Obj, Obj) {
     if !first {
         sep(c, y);
     }
     let k = label(c, uf().cj14, t().t2, PAD, y + 11, key);
     let v = label_r(c, uf().n15, t().t1, pw(c) - PAD, y + 10, "");
     value_fits_beside(v, k, pw(c) - PAD);
-    v
+    (v, k)
 }
 
 pub fn chevron(c: Obj, y: i32) -> Obj {
@@ -966,6 +1101,62 @@ pub fn sheet_item(s: &Sheet, y: i32, text: &str, col: u32, cb: Option<EventCb>, 
     let l = label(r, uf().cj15, col, 0, 0, text);
     l.center();
     (l, r)
+}
+
+#[cfg(test)]
+mod press_tests {
+    use super::*;
+
+    #[test]
+    fn a_quick_release_is_a_tap() {
+        let mut p = Press::default();
+        p.down(100, 400);
+        p.drag(103, 398);
+        assert!(p.click());
+    }
+
+    #[test]
+    fn a_hold_runs_the_long_action_once_and_its_release_is_no_tap() {
+        let mut p = Press::default();
+        p.down(100, 400);
+        assert!(p.long());
+        assert!(!p.long(), "once per press");
+        assert!(!p.click(), "letting go after the long action is not a tap");
+        // the next press starts clean
+        p.down(100, 400);
+        assert!(p.click());
+    }
+
+    #[test]
+    fn moving_past_ten_px_is_a_drag() {
+        for (dx, dy) in [(11, 0), (-11, 0), (0, 11), (0, -11)] {
+            let mut p = Press::default();
+            p.down(100, 400);
+            p.drag(100 + dx, 400 + dy);
+            assert!(!p.long(), "{dx},{dy}: no long press");
+            assert!(!p.click(), "{dx},{dy}: no tap");
+        }
+        // exactly 10 px is still a press
+        let mut p = Press::default();
+        p.down(100, 400);
+        p.drag(110, 390);
+        assert!(p.long());
+        // moved back does not undo a drag
+        let mut p = Press::default();
+        p.down(100, 400);
+        p.drag(120, 400);
+        p.drag(100, 400);
+        assert!(!p.click());
+    }
+
+    #[test]
+    fn a_lost_or_scrolled_press_does_nothing() {
+        let mut p = Press::default();
+        p.down(100, 400);
+        p.lost();
+        assert!(!p.long());
+        assert!(!p.click());
+    }
 }
 
 #[cfg(test)]

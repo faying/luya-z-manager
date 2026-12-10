@@ -10,11 +10,15 @@ use crate::cf;
 use crate::json;
 use crate::lang::{self, tr};
 use crate::source::{NI_APN, NI_CLIENTS, NI_HOME, NI_PAGE};
-use ui_model::{netinfo_t, ni_apn_t, ni_cell_t, ni_client_t, ni_exit_t, ni_oper_t, ni_scan_op_t, ni_scene_t};
+use ui_model::{netinfo_t, ni_apn_t, ni_cell_t, ni_client_t, ni_exit_t, ni_oper_t, ni_scan_op_t, ni_scene_t, ni_rej_t};
 
 const NI_TTL_MS: i64 = 5000;
 const NI_BUSY_MS: i64 = 2000;
 const NI_HOME_MS: i64 = 30000;
+/// the reject ledger changes once a minute at most (core scans key.log every 60 s)
+const NI_REJ_MS: i64 = 20000;
+/// rows of the ledger kept for the page (the core sends every identity's, newest first)
+pub const NI_MAX_REJS: usize = 6;
 /// a full read with apn (~1 KB) has room to spare; a cut one reads as 读网络信息失败
 const NI_RESP_MAX: usize = 32768;
 pub const NI_MAX_OPS: usize = 8;
@@ -34,11 +38,13 @@ pub struct Netinfo {
     last: Option<(netinfo_t, String)>,
     /// an action was just sent: read at the busy pace until then
     hurry_until: i64,
+    /// the last reg-rejects read (0 = none yet)
+    rej_ms: i64,
 }
 
 impl Default for Netinfo {
     fn default() -> Self {
-        Netinfo { ni: empty(), act_err: String::new(), was_mode: 0, poll_ms: 0, last: None, hurry_until: 0 }
+        Netinfo { ni: empty(), act_err: String::new(), was_mode: 0, poll_ms: 0, last: None, hurry_until: 0, rej_ms: 0 }
     }
 }
 
@@ -134,6 +140,33 @@ fn parse_apn(o: &[u8]) -> ni_apn_t {
     }
 }
 
+/// /api/netinfo/reg-rejects' "data" into the rows of the SIM in now (`mine`), newest first
+/// (the core sorts them), at most NI_MAX_REJS.
+pub fn parse_rejs(n: &mut netinfo_t, data: &[u8]) {
+    n.rej_known = 1;
+    n.nrej = 0;
+    n.rejs.clear();
+    let Some(arr) = json::get(data, "rows", NI_RESP_MAX) else { return };
+    let mut cur = 0;
+    while n.rejs.len() < NI_MAX_REJS
+        && let Some(o) = next_obj(&arr, &mut cur, 1024)
+    {
+        if jstr(&o, "mine", 8) != "true" {
+            continue;
+        }
+        n.rejs.push(ni_rej_t {
+            plmn: jstr(&o, "plmn", 8).chars().filter(char::is_ascii_digit).collect(),
+            radio: jstr(&o, "radio", 4),
+            cause: strtol(&jstr(&o, "cause", 12)) as i32,
+            text: jstr_pick(&o, "text", "text_en", 96),
+            count: strtol(&jstr(&o, "count", 12)) as i32,
+            last: json::get_int(&o, "last", 0),
+            this_boot: (jstr(&o, "this_boot", 8) == "true") as i32,
+        });
+    }
+    n.nrej = n.rejs.len() as i32;
+}
+
 /// /api/netinfo's "data" into the struct (parse).
 pub fn parse(n: &mut netinfo_t, data: &[u8]) {
     n.now = json::get_int(data, "now", 0);
@@ -205,6 +238,7 @@ pub fn parse(n: &mut netinfo_t, data: &[u8]) {
                     abroad: (jstr(&o, "abroad", 16) == "true") as i32,
                     when: jstr(&o, "when", 160),
                     does: jstr(&o, "does", 160),
+                    manual: (jstr(&o, "manual", 16) == "true") as i32,
                 };
                 n.nscenes += 1;
             }
@@ -359,6 +393,25 @@ impl Netinfo {
         parse(&mut self.ni, &data);
     }
 
+    /// 被拒记录: the ledger of the SIM in now, read with the 运营商选择 page only. An old core
+    /// (404) has none: the section stays out; a failed read keeps what was shown.
+    fn load_rejs(&mut self, agent: &mut CoreApi) {
+        let (code, b) = agent.api("GET", "/api/netinfo/reg-rejects", None, NI_RESP_MAX);
+        match code {
+            404 => {
+                self.ni.rej_known = 0;
+                self.ni.nrej = 0;
+                self.ni.rejs.clear();
+            }
+            200 => {
+                if let Some(data) = b.and_then(|b| json::get(&b, "data", NI_RESP_MAX)) {
+                    parse_rejs(&mut self.ni, &data);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The next `secs` read at the busy pace (an action was just sent).
     pub fn hurry(&mut self, secs: i32) {
         self.hurry_until = mono_ms() + secs as i64 * 1000;
@@ -394,6 +447,10 @@ impl Netinfo {
         }
         self.poll_ms = t;
         self.load(agent, mode);
+        if mode == NI_PAGE && (just_shown || self.rej_ms == 0 || t - self.rej_ms >= NI_REJ_MS) {
+            self.rej_ms = t;
+            self.load_rejs(agent);
+        }
         // now moves every read: not "changed"
         let mut cur = self.ni.clone();
         cur.now = 0;

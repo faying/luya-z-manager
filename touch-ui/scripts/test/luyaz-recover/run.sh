@@ -85,7 +85,8 @@ addline() { # addline <line>: one more entry, before the final end=1
 }
 phase() { sed -n 's/^phase=//p' "$R/data/luyaz/ship/txn"; }
 reason() { sed -n 's/^reason=//p' "$R/data/luyaz/ship/txn"; }
-tree() { find "$R" | sort; find "$R" -type f | sort | while read -r f; do md5sum "$f"; done; }
+# the breaker's boots line (1209X-J1, safe_check) is one write every boot by design: not part of the comparison
+tree() { { find "$R" | sort; find "$R" -type f | sort | while read -r f; do md5sum "$f"; done; } | grep -v "/data/luyaz/safe"; }
 cs() { tr -d . </proc/uptime | cut -d' ' -f1; } # centiseconds
 recover() {
     _c0=$(cs)

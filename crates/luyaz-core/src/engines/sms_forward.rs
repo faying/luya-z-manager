@@ -84,6 +84,8 @@ fn ubus_name(obj: &str, method: &str) -> Option<(&'static str, &'static str)> {
         ("zte_nwinfo_api", "nwinfo_get_netinfo") => ("zte_nwinfo_api", "nwinfo_get_netinfo"),
         ("zwrt_data", "get_wwaniface") => ("zwrt_data", "get_wwaniface"),
         ("zwrt_wms", "zte_libwms_get_sms_data") => ("zwrt_wms", "zte_libwms_get_sms_data"),
+        // the send command's outcome (read-only), polled after a forward to a phone
+        ("zwrt_wms", "zwrt_wms_get_cmd_status") => ("zwrt_wms", "zwrt_wms_get_cmd_status"),
         _ => return None,
     })
 }
@@ -149,6 +151,10 @@ impl Host for U60dHost {
             crate::api::control::TIMEOUT,
         )
     }
+    /// Direct ubus rows get the same Lost & Found masking as `sms.list_after`'s.
+    fn screen(&self, items: &mut [Value]) {
+        crate::lz::screen_items(crate::lz::global(), items, &crate::locate::Stamp::now(0));
+    }
     /// A core action (`sms.delete`, `sms.mark_read`) as source `auto`.
     fn control(&self, action: &str, params: &Value) -> Result<Value, String> {
         self.send("auto", action, params, crate::api::control::TIMEOUT)
@@ -193,6 +199,17 @@ impl Host for U60dHost {
 
     fn hold(&self) -> bool {
         self.held.load(Ordering::SeqCst)
+    }
+
+    /// The alert sender's own judgement (`abroad` / `roaming` flags, the core writes the latter
+    /// from the serving country).
+    fn roaming(&self) -> bool {
+        luyaz_api::alerts::Alerts::at(&PathBuf::from(format!(
+            "{}{}",
+            self.root,
+            luyaz_api::alerts::DIR
+        )))
+        .away_from_home()
     }
 }
 
@@ -402,6 +419,13 @@ mod tests {
         assert!(h.held(Phase::Leaving, s(30)));
         assert!(h.held(Phase::Online, s(50)), "settle counts from the last online");
         assert!(!h.held(Phase::Online, s(80)));
+    }
+
+    /// The send command's status is read by the engine through the same allow-list.
+    #[test]
+    fn the_send_status_read_is_allowed() {
+        assert!(super::ubus_name("zwrt_wms", "zwrt_wms_get_cmd_status").is_some());
+        assert!(super::ubus_name("zwrt_wms", "zte_libwms_send_sms").is_none(), "a setter is not a read");
     }
 
     #[test]

@@ -138,6 +138,24 @@ fn row(label: &str, value: &str, tone: Option<&str>) -> String {
     )
 }
 
+/// "First time in Japan · Passport ›" under the title when the core says this landing is a new
+/// stamp (`first`, core ≥ the passport; an older core has no field = no line). No count, no
+/// "unlock" (design review DR3-1).
+fn stamp_line(first: bool, mcc: i64, l: Lang) -> String {
+    if !first {
+        return String::new();
+    }
+    let text = match l {
+        Lang::En => format!("First time in {}", country(mcc, l)),
+        _ => format!("第一次来{}", country(mcc, l)),
+    };
+    format!(
+        "<a class=\"nd-row__sub nd-link hm-land__first\" href=\"/passport\" data-data>{} · {} ›</a>",
+        esc(&text),
+        l.pick("Passport", "护照")
+    )
+}
+
 /// The card for the core's landing record (`None`: not read yet).
 pub(crate) fn card(l: Lang, land: Option<&Value>, n: &Now) -> String {
     let Some(d) = land.filter(|d| d.is_object()) else {
@@ -157,6 +175,7 @@ pub(crate) fn card(l: Lang, land: Option<&Value>, n: &Now) -> String {
         Lang::En => format!("From {} · {}", country(from, l), ago(n.t - at, l)),
         _ => format!("从{}来 · {}", country(from, l), ago(n.t - at, l)),
     };
+    let first = d["first"].as_bool() == Some(true);
     let sig = n.signal;
     let op = sig["operator"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("—");
     let roam = match sig["true_roaming"].as_bool() {
@@ -186,9 +205,10 @@ pub(crate) fn card(l: Lang, land: Option<&Value>, n: &Now) -> String {
     ));
     format!(
         "<section id=\"hm-land\" class=\"hm-o1 hm-land\" aria-labelledby=\"hm-land-t\"><div class=\"nd-group\">\
-<div class=\"nd-row hm-land__head\"><span class=\"nd-row__text\"><span id=\"hm-land-t\" class=\"nd-row__label\" data-data>{}</span><span class=\"nd-row__sub\" data-data>{}</span></span>\
+<div class=\"nd-row hm-land__head\"><span class=\"nd-row__text\"><span id=\"hm-land-t\" class=\"nd-row__label\" data-data>{}</span>{}<span class=\"nd-row__sub\" data-data>{}</span></span>\
 <button type=\"button\" class=\"nd-btn nd-btn--ghost nd-btn--sm\" data-on:click=\"{}\">{}</button></div>{rows}</div></section>",
         esc(&title),
+        stamp_line(first, mcc, l),
         esc(&sub),
         write::post_once(&format!("/home/landing/dismiss?at={at}")),
         l.pick("Dismiss", "收起"),
@@ -283,6 +303,22 @@ mod tests {
         // half-hour zones
         let dev_in = json!({"nitz_timezone": "5.50", "nitz_sync_flag": "1"});
         assert!(local_time(&now(1_007_200, &sig, &dev_in, None), 404, Lang::En).unwrap().starts_with("13:16 (UTC+5:30)"));
+    }
+
+    #[test]
+    fn first_time_line() {
+        let (sig, dev) = (json!({}), json!({}));
+        let mut land = json!({"mcc": 440, "from": 460, "at": 100, "rx": 0, "tx": 0, "first": true});
+        let h = card(Lang::Zh, Some(&land), &now(200, &sig, &dev, None));
+        assert!(h.contains("href=\"/passport\"") && h.contains("第一次来日本 · 护照 ›"), "{h}");
+        let h = card(Lang::En, Some(&land), &now(200, &sig, &dev, None));
+        assert!(h.contains("First time in Japan · Passport ›"), "{h}");
+        // not a new stamp, or an older core without the field: no line
+        land["first"] = json!(false);
+        assert!(!card(Lang::Zh, Some(&land), &now(200, &sig, &dev, None)).contains("/passport"));
+        let old = json!({"mcc": 440, "from": 460, "at": 100, "rx": 0, "tx": 0});
+        let h = card(Lang::Zh, Some(&old), &now(200, &sig, &dev, None));
+        assert!(!h.contains("/passport") && h.contains("到了日本"), "{h}");
     }
 
     #[test]

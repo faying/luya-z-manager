@@ -159,6 +159,10 @@ impl Ui {
             0
         };
         self.system_health_paint();
+        // lost mode: the lost screen over everything (before the core's early return: it stays up when the core is silent)
+        self.lost_refresh();
+        // 扫码连接: answers, the confirm's and the countdown's time, the 5 s recheck (only while open)
+        self.share_refresh();
 
         // the network pages only need the /api side, not /v2: before the core's early return
         {
@@ -200,6 +204,9 @@ impl Ui {
         }
         self.dg.net_roam = v.roam != 0;
         self.op_refresh(); // E4: 事务行 / Home's notice line
+        if !core_silent {
+            self.radio_tick(d); // 射频模式: follow a switch to its end (after op_refresh: it reads the op list)
+        }
         if self.sub_visible(Sub::Place) {
             self.place_paint(!core_silent);
         }
@@ -367,12 +374,22 @@ impl Ui {
         self.refresh_wifi(d);
         {
             let a = &self.aux;
-            let st = [a.w24 == 1 || a.w5 == 1, a.w24 == 1, a.w5 == 1, a.psm == 1, d.nfc_on != 0];
+            // a single-band mode: the second AP is idle, never "on" here
+            let single = self.wifi.single;
+            let w5 = a.w5 == 1 && !single;
+            let st = [a.w24 == 1 || w5, a.w24 == 1, w5, a.psm == 1, d.nfc_on != 0];
             let pool = a.pool.clone();
             let w = self.wifi.clone();
             for (i, &on) in st.iter().enumerate() {
                 super::cellular::sw_apply(w.sw[i], on);
                 self.set(w.sw_st[i], if on { tr("已开启") } else { tr("已关闭") });
+            }
+            // the second band switch cannot be tapped when the mode does not use it
+            if single {
+                w.sw[2].add_state(lv::LV_STATE_DISABLED);
+                self.set(w.sw_st[2], tr("本模式不用"));
+            } else {
+                w.sw[2].remove_state(lv::LV_STATE_DISABLED);
             }
             if !pool.is_empty() {
                 self.set_at(w.pool, 1, &pool);

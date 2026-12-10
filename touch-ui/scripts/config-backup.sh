@@ -45,7 +45,13 @@ FILES="
 /data/ssh/authorized_keys                    secret
 /data/homemode/ssids                         plain
 /data/homemode/config                        plain
+/data/luyaz/core/passport.json               json
 "
+# The passport (countries and operators; never a file the restore overwrites): restored next to
+# it as passport.json.incoming, which the core takes only when its device mark matches (the
+# device the backup came from) and drops otherwise, so a restore never wipes another device's
+# own record.
+PASSPORT=/data/luyaz/core/passport.json
 FILES="$FILES
 /data/chill/chill.env                        secret
 /data/chill/template.yaml                    secret
@@ -182,6 +188,7 @@ do_plan() { # <archive> <root>
     (cd "$X/u60-backup" && find files -type f | sort) | while read -r f; do
         p=${f#files}
         t=$R${p#/}
+        if [ "$p" = "$PASSPORT" ]; then echo "  incoming   $p (the core takes it only on the device it came from)"; continue; fi
         if [ ! -e "$t" ]; then echo "  new        $p"
         elif cmp -s "$X/u60-backup/$f" "$t"; then echo "  same       $p"
         else echo "  overwrite  $p"; fi
@@ -197,8 +204,10 @@ do_restore() { # <archive> <root>
     (cd "$X/u60-backup" && find files -type f) | while read -r f; do
         p=${f#files}
         t=$R${p#/}
+        # the passport goes beside the live file; the core decides (keeps the old one as .prev)
+        [ "$p" = "$PASSPORT" ] && t=$t.incoming
         mkdir -p "$(dirname "$t")"
-        [ -e "$t" ] && cp -p "$t" "$t.pre-restore" 2>/dev/null
+        [ -e "$t" ] && [ "$p" != "$PASSPORT" ] && cp -p "$t" "$t.pre-restore" 2>/dev/null
         cp "$X/u60-backup/$f" "$t.restore-tmp" || { echo "  FAIL $p"; continue; }
         # an archive from before F7 has the password under the old key: written under the new one
         if [ "$p" = /data/luyaz/web.env ] && ! grep -q '^LUYAZ_WEB_PASSWORD=' "$t.restore-tmp"; then
@@ -206,7 +215,7 @@ do_restore() { # <archive> <root>
         fi
         mv -f "$t.restore-tmp" "$t" || { echo "  FAIL $p"; continue; }
         case "$(kind_of "$p")" in secret | json-secret | tailscale) chmod 600 "$t" ;; *) chmod 644 "$t" ;; esac
-        echo "  restored $p"
+        if [ "$p" = "$PASSPORT" ]; then echo "  restored $p as $p.incoming"; else echo "  restored $p"; fi
     done
     if [ -f "$X/u60-backup/wireless.uci" ]; then
         mkdir -p "${R}etc/config"

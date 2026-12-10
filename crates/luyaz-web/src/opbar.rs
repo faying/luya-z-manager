@@ -43,7 +43,7 @@ fn item_route(item: &str) -> &'static str {
         "cell.lte" | "cell.nr" => "/router/celllock",
         "apn" | "apn.use" => "/router/apn",
         "netselect.session" => "/router/mobile-network",
-        "wifi.main" => "/router/wifi",
+        "wifi.main" | "wifi.radio" => "/router/wifi",
         "wifi.guest" => "/router/wifi-guest",
         "chill.profile" | "chill.exit" => "/services/chill",
         _ => "/changes",

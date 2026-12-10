@@ -553,11 +553,15 @@ fn groups(g: &Got, l: Lang, running: bool) -> String {
 fn bypass(g: &Got, l: Lang) -> String {
     let slot = &g.bypass;
     let ips = slot.v.as_ref().map(|v| strs(&v["ips"])).unwrap_or_default();
+    let macs = slot.v.as_ref().map(|v| strs(&v["macs"])).unwrap_or_default();
     let stale_ips: Vec<String> = slot.v.as_ref().map(|v| strs(&v["stale"])).unwrap_or_default();
     let head = format!(
         "{}<p class=\"nd-aux -mt-1 mb-3 px-1\">{}</p>",
         title(l, "ch-byp-t", "Device bypass", "设备绕行"),
-        l.pick("Devices listed here skip CHILL entirely and go straight out to the internet.", "这里列出的设备完全跳过 CHILL，直接连外网。")
+        l.pick(
+            "Devices switched on here skip CHILL and go straight out to the internet, by device, so a new IP address doesn't undo it. A device that asks this router for DNS still reaches sites by name through CHILL; to skip it fully, give the device its own DNS (Surge on a Mac does).",
+            "这里打开的设备跳过 CHILL、直接连外网，按设备认，换了 IP 也照样绕行。设备如果用这台路由器的 DNS，按域名的连接仍会经过 CHILL；要完全绕开，设备得自带 DNS（例如开着 Surge 的 Mac）。"
+        )
     );
     let warn = if stale_ips.is_empty() {
         String::new()
@@ -578,8 +582,8 @@ fn bypass(g: &Got, l: Lang) -> String {
             mark(
                 "warn",
                 &match l {
-                    Lang::En => format!("{n} bypassed device(s) no longer match a known lease — their traffic is silently going through CHILL again."),
-                    Lang::Zh => format!("{n} 台绕行设备已找不到对应的租约 —— 它们的流量正在悄悄地重新经过 CHILL。"),
+                    Lang::En => format!("{n} bypassed IP address(es) belong to no device on the LAN now (no lease, no neighbour). If that device took a new address, its traffic is going through CHILL again: switch it on again below to bypass it by device."),
+                    Lang::Zh => format!("{n} 个绕行 IP 现在在局域网里找不到设备（没有租约，也不在邻居表里）。如果是那台设备换了地址，它的流量已经重新经过 CHILL：在下面重新打开它，改成按设备绕行。"),
                 }
             )
         )
@@ -593,21 +597,35 @@ fn bypass(g: &Got, l: Lang) -> String {
         ),
         (None, None) => "<div class=\"nd-row\"><span class=\"nd-skel\" style=\"width:18ch\"></span></div>".into(),
         (Some(_), _) => {
-            let rows = bypass_rows(g.clients.v.as_ref(), &ips);
+            let rows = bypass_rows(g.clients.v.as_ref(), &ips, &macs);
             if rows.is_empty() {
                 format!("<div class=\"nd-row\"><span class=\"ch-t2\">{}</span></div>", l.pick("No devices seen on the LAN yet.", "局域网里还没见到任何设备。"))
             } else {
                 let mut b = String::new();
-                for (i, ip) in rows.iter().enumerate() {
-                    let on = ips.contains(ip);
-                    let name = g.clients.v.as_ref().map_or_else(|| ip.clone(), |c| client_name(c, ip));
-                    let stale_row = stale_ips.contains(ip);
+                for (i, r) in rows.iter().enumerate() {
+                    let by_mac = !r.mac.is_empty() && macs.contains(&r.mac);
+                    let by_ip = !r.ip.is_empty() && ips.contains(&r.ip);
+                    let on = by_mac || by_ip;
+                    let name = row_name(g.clients.v.as_ref(), r);
+                    let mut tags = String::new();
+                    if by_ip && !by_mac {
+                        tags += &format!(" · {}", l.pick("by IP", "按 IP"));
+                    }
+                    if stale_ips.contains(&r.ip) {
+                        tags += &format!(" · {}", l.pick("stale", "已失效"));
+                    }
+                    let usable = ipv4(&r.ip) || mac_ok(&r.mac);
                     b += &format!(
                         "<div class=\"nd-row\"><span class=\"nd-row__text\"><span class=\"nd-row__label\" id=\"ch-bn-{i}\" data-data>{}</span><span class=\"nd-row__sub block nd-mono\"><span data-data>{}</span>{}</span></span>{}</div>",
                         esc(&name),
-                        esc(ip),
-                        if stale_row { format!(" · {}", l.pick("stale", "已失效")) } else { String::new() },
-                        switch(&format!("ch-bn-{i}"), on, !ipv4(ip), &format!("@post('/services/chill/byp/ask?ip={ip}&on={}')", u8::from(!on))),
+                        esc(if r.ip.is_empty() { &r.mac } else { &r.ip }),
+                        tags,
+                        switch(
+                            &format!("ch-bn-{i}"),
+                            on,
+                            !usable,
+                            &format!("@post('/services/chill/byp/ask?ip={}&mac={}&on={}')", if ipv4(&r.ip) { r.ip.as_str() } else { "" }, if mac_ok(&r.mac) { r.mac.as_str() } else { "" }, u8::from(!on))
+                        ),
                     );
                 }
                 b

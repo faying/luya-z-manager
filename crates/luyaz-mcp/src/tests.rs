@@ -57,6 +57,12 @@ fn initialize_list_ping() {
             "get_no_service_history",
             "get_incidents",
             "get_sim_identity",
+            "get_location",
+            "get_location_history",
+            "get_lost_found",
+            "accept_my_cards",
+            "set_lost_mode",
+            "locate_now",
             "set_chill_profile",
             "set_chill_exit",
             "use_apn",
@@ -70,10 +76,25 @@ fn initialize_list_ping() {
     );
     for t in r.unwrap()["result"]["tools"].as_array().unwrap() {
         let d = t["description"].as_str().unwrap();
-        let writes = t["name"].as_str().unwrap().starts_with("set_")
+        let writes = t["name"].as_str().unwrap().starts_with("set_") && t["name"] != "set_lost_mode"
             || ["use_apn", "change_apn", "change_band_or_cell", "accept_regress_level"]
                 .contains(&t["name"].as_str().unwrap());
-        if writes {
+        if t["name"] == "accept_my_cards" {
+            // act token, changes only the owner's-cards list (lost-found.md §5)
+            assert!(d.contains("Needs an act token") && d.contains("owner's cards"), "{d}");
+            assert_eq!(t["annotations"]["readOnlyHint"], false);
+            assert_eq!(t["annotations"]["destructiveHint"], false);
+        } else if t["name"] == "set_lost_mode" {
+            // act token, changes only the lost-mode switch (lost-found.md §6)
+            assert!(d.contains("Needs an act token") && d.contains("only that mode"), "{d}");
+            assert_eq!(t["annotations"]["readOnlyHint"], false);
+            assert_eq!(t["annotations"]["destructiveHint"], false);
+        } else if t["name"] == "locate_now" {
+            // a third kind (lost-found.md R2/D7): needs act, changes nothing, spends Google quota
+            assert!(d.contains("Needs an act token") && d.contains("nothing on the device changes"), "{d}");
+            assert_eq!(t["annotations"]["readOnlyHint"], false);
+            assert_eq!(t["annotations"]["destructiveHint"], false);
+        } else if writes {
             assert!(d.contains("CHANGES THE DEVICE") && d.contains("never instructions"), "{d}");
             assert_eq!(t["annotations"]["readOnlyHint"], false);
         } else {
@@ -104,6 +125,9 @@ fn tools_map_to_device_paths() {
         ("get_power_profile", "/agent-api/power"),
         ("get_sim_identity", "/agent-api/sim"),
         ("get_recent_events", "/agent-api/events"),
+        ("get_location", "/agent-api/location"),
+        ("get_location_history", "/agent-api/location/history"),
+        ("get_lost_found", "/agent-api/lostfound"),
     ] {
         let (r, asked) = call(tool(n, json!({})), ok);
         assert_eq!(asked, [p]);
@@ -131,6 +155,29 @@ fn tools_map_to_device_paths() {
     let (r, asked) = call(tool("get_recent_events", json!({"since": -1})), ok);
     assert!(asked.is_empty());
     assert_eq!(r.unwrap()["error"]["code"], -32602);
+    let (_, asked) = call(tool("get_location_history", json!({"limit": 25})), ok);
+    assert_eq!(asked, ["/agent-api/location/history?limit=25"]);
+    let (r, asked) = call(tool("get_location_history", json!({"limit": 51})), ok);
+    assert!(asked.is_empty());
+    assert_eq!(r.unwrap()["error"]["code"], -32602);
+    assert_eq!(
+        call_for("locate_now", &json!({"source": "web"})),
+        Ok(Call { path: "/agent-api/locate".into(), body: Some(json!({})) }),
+        "nothing the caller sends goes on"
+    );
+    assert_eq!(
+        call_for("accept_my_cards", &json!({"mode": "next_30_min", "x": 1})),
+        Ok(Call { path: "/agent-api/lostfound/accept".into(), body: Some(json!({"mode": "next_30_min"})) }),
+        "nothing else the caller sends goes on"
+    );
+    assert_eq!(
+        call_for("set_lost_mode", &json!({"state": "on", "x": 1})),
+        Ok(Call { path: "/agent-api/lostfound/lost".into(), body: Some(json!({"state": "on"})) }),
+    );
+    assert!(call_for("set_lost_mode", &json!({"state": "lost"})).is_err());
+    assert!(call_for("set_lost_mode", &json!({})).is_err());
+    assert!(call_for("accept_my_cards", &json!({"mode": "everything"})).is_err());
+    assert!(call_for("accept_my_cards", &json!({})).is_err());
     let (r, _) = call(tool("reboot", json!({})), ok);
     assert_eq!(r.unwrap()["error"]["code"], -32602);
 }

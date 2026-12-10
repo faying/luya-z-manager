@@ -43,6 +43,7 @@ pub mod logic;
 pub mod lv;
 pub mod net_view;
 pub mod op_view;
+pub mod radio_mode;
 pub mod render;
 pub mod source;
 #[cfg(test)]

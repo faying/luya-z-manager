@@ -37,6 +37,7 @@
 pub mod activity;
 pub mod boot;
 pub mod energy;
+pub mod passport;
 pub mod places;
 pub mod power;
 pub mod regress;
@@ -118,6 +119,13 @@ struct Seen {
     /// The signal block's radio type (`SA`, `ENDC`, `LTE`, …), for the hour's `rat`.
     #[serde(default)]
     rat: Option<String>,
+    /// The serving network's name (`signal.operator`), for the passport.
+    #[serde(default)]
+    op_name: Option<String>,
+    /// The primary serving cell's band, short (`B3`, `n78`; SA → NR, else LTE/WCDMA), for the
+    /// passport (E5: not `band` above, which takes NSA's NR leg).
+    #[serde(default)]
+    main_band: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -404,6 +412,19 @@ impl Fold {
         }
     }
 
+    /// What the passport needs: (serving MCC-MNC, its name, primary band), while the signal
+    /// block is fresh.
+    pub fn passport_now(&self) -> Option<(String, Option<String>, Option<String>)> {
+        if self.stale.get("signal").copied().unwrap_or(true) {
+            return None;
+        }
+        Some((
+            self.seen.net.clone()?,
+            self.seen.op_name.clone(),
+            self.seen.main_band.clone(),
+        ))
+    }
+
     /// The periodic check: what the IO side saw of the sources since the last one. Call when
     /// [`Fold::check_due`]; probe the crash watcher right after.
     pub fn cover(&mut self, c: &Clock, rep: &Report, out: &mut Out) {
@@ -488,6 +509,21 @@ impl Fold {
                     .as_str()
                     .filter(|x| !x.is_empty())
                     .map(|x| x.chars().take(24).collect());
+                s.op_name = data["operator"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.chars().take(32).collect());
+                let text = |v: &Value| match v {
+                    Value::String(x) => x.clone(),
+                    Value::Number(x) => x.to_string(),
+                    _ => String::new(),
+                };
+                s.main_band = crate::project::screen::serving_band(
+                    &text(&data["type"]),
+                    &text(&data["band"]),
+                    &text(&data["nr_band"]),
+                );
                 let nr = data["nr_band"].as_str().is_some_and(|b| !b.is_empty())
                     || data["nr_band"].is_number();
                 let sinr = num_of(&data[if nr { "nr_snr" } else { "lte_snr" }])
@@ -1427,6 +1463,11 @@ pub fn start(dir: PathBuf) -> std::sync::mpsc::Sender<Msg> {
                     eprintln!("[longterm] places: {e}");
                 }
                 places::set_advice(places.advice(&now));
+                // the passport: every message, heartbeats too, so "last here" moves on with an
+                // unchanged signal (CX11); a few map lookups, a write only when something changed
+                if let Some((net, name, band)) = fold.passport_now() {
+                    passport::observe(&net, name.as_deref(), band.as_deref(), c.wall, c.wall_ok);
+                }
                 // the lines first: a kill in between leaves at worst a line written twice,
                 // never a saved state that thinks a line is on disk when it is not
                 let written = store.write(&out);

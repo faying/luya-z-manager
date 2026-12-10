@@ -76,6 +76,12 @@ async fn u60d_runs_the_scenario_engine() {
     let (status, body) = call(addr, "GET", "/api/services/chill", None, "").await;
     assert_eq!(status, 200);
     assert_eq!(body["data"]["state"], "stopped");
+    // the AI gate's mode is always there (strict until set), for a scenario to save and put back
+    assert_eq!(body["data"]["ai_gate_mode"], "strict", "{body}");
+    fs::create_dir_all(root.join("data/chill")).unwrap();
+    fs::write(root.join("data/chill/ai-gate-mode"), "floor\n").unwrap();
+    let (_, body) = call(addr, "GET", "/api/services/chill", None, "").await;
+    assert_eq!(body["data"]["ai_gate_mode"], "floor", "{body}");
     let _ = fs::remove_dir_all(&root);
 }
 

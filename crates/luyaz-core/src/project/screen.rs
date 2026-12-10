@@ -336,7 +336,7 @@ fn parse(state: &Value) -> Data {
 // ---- screen decisions (luyaz-ui: touch-ui/rs/ui/src/logic.rs) ---------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Rat {
+pub(crate) enum Rat {
     None,
     G2,
     G3,
@@ -366,7 +366,7 @@ pub(crate) fn data_core(network_type: &str) -> crate::qos::Core {
     }
 }
 
-fn rat_of(raw: &str) -> Rat {
+pub(crate) fn rat_of(raw: &str) -> Rat {
     if raw.is_empty() {
         return Rat::None;
     }
@@ -498,6 +498,23 @@ fn band_short(raw: &str, nr: bool) -> String {
     }
 }
 
+/// The primary serving cell's band, short (`B3`, `n78`): SA → the NR band, anything else (LTE,
+/// NSA's LTE anchor, WCDMA) → the `band` field; NSA's NR leg and carrier aggregation are not it.
+/// `None` when there is no service or the band does not read as one.
+pub(crate) fn serving_band(rat: &str, band: &str, nr_band: &str) -> Option<String> {
+    let (raw, nr) = match rat_of(rat) {
+        Rat::None => return None,
+        Rat::Sa => (nr_band, true),
+        _ => (band, false),
+    };
+    let b = band_short(raw.trim(), nr);
+    let digits = b.get(1..).unwrap_or("");
+    let ok = !digits.is_empty()
+        && digits.bytes().all(|c| c.is_ascii_digit())
+        && digits.parse::<u32>().is_ok_and(|n| n > 0);
+    ok.then_some(b)
+}
+
 fn bars_tier(bars: i64) -> i64 {
     if bars <= 0 {
         -1
@@ -584,6 +601,18 @@ fn operator_logo(mcc: i64, mnc: i64) -> Option<&'static str> {
         (310, 260, "t-mobile-us"),
         (310, 410, "att"),
         (311, 480, "verizon"),
+        (334, 50, "att"),
+        (334, 90, "att"),
+        (334, 20, "telcel"),
+        // Movistar MX broadcasts the 2-digit MNC "03", not ITU's 030.
+        (334, 3, "movistar"),
+        (334, 30, "movistar"),
+        (302, 720, "rogers"),
+        (302, 610, "bell"),
+        (302, 640, "bell"),
+        (302, 220, "telus"),
+        (302, 221, "telus"),
+        (222, 1, "tim"),
     ];
     K.iter().find(|k| k.0 == mcc && k.1 == mnc).map(|k| k.2)
 }

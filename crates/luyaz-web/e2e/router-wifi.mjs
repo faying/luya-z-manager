@@ -204,6 +204,35 @@ async function own(p) {
   await post("/mock/wifi", { ms: 0 });
   await noKey("after the writes");
   await reset();
+
+  // radio mode: ten choices, MLO not pickable, tier 3, the page then names the new bands
+  await until(p, () => /2\.4G\+5G 分频独立名称/.test(document.querySelector("#wf-mode")?.textContent ?? ""));
+  const opts = p.locator("#wf-mode select option");
+  ok((await opts.count()) === 10 && (await p.locator("#wf-mode select option[disabled]").count()) === 2, "radio mode: ten, two disabled");
+  const sent = (await ops()).length;
+  await p.click("#wf-mode button:has-text('切换模式')");
+  await until(p, () => /就是这个模式/.test(document.querySelector("#wf-radio-op")?.textContent ?? ""));
+  ok((await ops()).length === sent && /就是这个模式/.test(await txt(p, "#wf-radio-op")), "the current mode: not sent");
+  await p.selectOption("#wf-mode select", "2g_6g");
+  await p.click("#wf-mode button:has-text('切换模式')");
+  const rdlg = p.locator("dialog#wf-radio-confirm[open]");
+  await rdlg.waitFor({ timeout: 8000 }).catch(() => {});
+  const said = await txt(p, "dialog#wf-radio-confirm");
+  ok(/切换射频工作模式/.test(said) && /断开约 20–60 秒/.test(said) && /WPA3/.test(said), `radio dialog: ${said.slice(0, 160)}`);
+  await p.click("dialog#wf-radio-confirm .nd-btn--confirm");
+  await until(p, () => /射频模式已切换/.test(document.querySelector("#wf-radio-op")?.textContent ?? ""), null, 25000);
+  ok(/射频模式已切换/.test(await txt(p, "#wf-radio-op")), `radio done: ${await txt(p, "#wf-radio-op")}`);
+  ok((await lastOp()).action === "wifi.radio_mode" && same((await lastOp()).params, { mode: "2g_6g" }), "radio body");
+  await until(p, () => /6 GHz/.test(document.querySelector("#wf-bands")?.textContent ?? ""));
+  ok(/6 GHz/.test(await txt(p, "#wf-bands")) && !/5 GHz/.test(await txt(p, "#wf-bands")), "band titles follow the radios");
+  await p.screenshot({ path: `${OUT}/radio-2g6g.png`, fullPage: true });
+  await p.click("#wf-editbtn");
+  await p.waitForSelector("select[data-bind=_fh5]", { timeout: 8000 });
+  const widths = await p.locator("select[data-bind=_fh5] option").allTextContents();
+  const secs = await p.locator("select[data-bind=_fe5] option").allTextContents();
+  ok(widths.includes("320 MHz") && secs.some((s) => s === "WPA3"), `6 GHz form: ${widths} / ${secs}`);
+  await p.click("#wf-editbtn");
+  await reset();
 }
 
 // O3: from off the LAN (a Host without a dot) the change asks for a receipt; the page sends it by

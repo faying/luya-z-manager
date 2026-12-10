@@ -21,6 +21,10 @@ pub const NET_BTN_H: i32 = 52;
 pub const NET_NBR_HDR: i32 = 40;
 pub const NET_NBR_H: i32 = 28;
 pub const NET_SC_NOTE_H: i32 = 44;
+/// 被拒记录: the empty line's header, one row, the note under the rows
+pub const NET_REJ_HDR: i32 = 40;
+pub const NET_REJ_H: i32 = 46;
+pub const NET_REJ_NOTE_H: i32 = 48;
 /// a 情景 pin waits this long for the agent to read back
 pub const SC_PEND_MS: u32 = 45000;
 
@@ -28,6 +32,7 @@ pub const SC_PEND_MS: u32 = 45000;
 pub const NI_MAX_SCENES: usize = 6;
 pub const NI_MAX_OPS: usize = 8;
 pub const NI_MAX_CELLS: usize = 8;
+pub const NI_MAX_REJS: usize = 6;
 /// 自动 + 各情景 + CHILL 出口
 pub const NET_SCENE_ROWS: usize = 1 + NI_MAX_SCENES + 1;
 
@@ -38,7 +43,7 @@ pub const NH_OPER: usize = 2;
 pub const NH_CELL: usize = 3;
 pub const NH_WIFI: usize = 4;
 pub const NH_N: usize = 5;
-const NET_HOST: [usize; 5] = [NH_SCENE, NH_EXIT, NH_OPER, NH_OPER, NH_CELL];
+const NET_HOST: [usize; 6] = [NH_SCENE, NH_EXIT, NH_OPER, NH_OPER, NH_CELL, NH_OPER];
 
 /// A line that goes away after a few seconds.
 #[derive(Default, Clone)]
@@ -68,8 +73,8 @@ pub struct Net {
     pub err: Obj,
     pub nh_scroll: [Obj; NH_N],
     pub nh_base: [i32; NH_N],
-    pub sec: [Obj; 5],
-    pub card: [Obj; 5],
+    pub sec: [Obj; 6],
+    pub card: [Obj; 6],
     pub sc_row: [Obj; NET_SCENE_ROWS],
     pub sc_name: [Obj; NET_SCENE_ROWS],
     pub sc_tag: [Obj; NET_SCENE_ROWS],
@@ -96,6 +101,11 @@ pub struct Net {
     pub nbr_row: [Obj; NI_MAX_CELLS],
     pub nbr_l: [Obj; NI_MAX_CELLS],
     pub nbr_r: [Obj; NI_MAX_CELLS],
+    pub rej_state: Obj,
+    pub rej_row: [Obj; NI_MAX_REJS],
+    pub rej_name: [Obj; NI_MAX_REJS],
+    pub rej_det: [Obj; NI_MAX_REJS],
+    pub rej_note: Obj,
     // two-tap arms
     pub arm_scan: u32,
     pub arm_auto: u32,
@@ -113,7 +123,7 @@ pub struct Net {
     pub sc_flash: NetFlash,
     pub ms_flash: NetFlash,
     /// net_reflow's last arguments (net_relayout)
-    pub nr_last: [i32; 5],
+    pub nr_last: [i32; 6],
     /// the exit tab's › card (moves with 出口 IP)
     pub exit_nav_sec: Obj,
     pub exit_nav_card: Obj,
@@ -129,8 +139,8 @@ impl Default for Net {
             err: n,
             nh_scroll: [n; NH_N],
             nh_base: [0; NH_N],
-            sec: [n; 5],
-            card: [n; 5],
+            sec: [n; 6],
+            card: [n; 6],
             sc_row: [n; NET_SCENE_ROWS],
             sc_name: [n; NET_SCENE_ROWS],
             sc_tag: [n; NET_SCENE_ROWS],
@@ -157,6 +167,11 @@ impl Default for Net {
             nbr_row: [n; NI_MAX_CELLS],
             nbr_l: [n; NI_MAX_CELLS],
             nbr_r: [n; NI_MAX_CELLS],
+            rej_state: n,
+            rej_row: [n; NI_MAX_REJS],
+            rej_name: [n; NI_MAX_REJS],
+            rej_det: [n; NI_MAX_REJS],
+            rej_note: n,
             arm_scan: 0,
             arm_auto: 0,
             arm_op: 0,
@@ -171,7 +186,7 @@ impl Default for Net {
             sc_pend_wifi_off: false,
             sc_flash: NetFlash::default(),
             ms_flash: NetFlash::default(),
-            nr_last: [0, ROW_H, 1, 0, 0],
+            nr_last: [0, ROW_H, 1, 0, 0, 0],
             exit_nav_sec: n,
             exit_nav_card: n,
             last_mode: -1,
@@ -282,7 +297,7 @@ impl Ui {
     /// the 情景 page and hangs cards on 小区信息 / 出口.
     #[allow(clippy::needless_range_loop)]
     pub(super) fn build_sub_net(&mut self, t0: Obj) {
-        const SEC: [&str; 5] = [n_("选择"), n_("出口 IP"), n_("运营商"), n_("手动选网"), n_("邻小区")];
+        const SEC: [&str; 6] = [n_("选择"), n_("出口 IP"), n_("运营商"), n_("手动选网"), n_("邻小区"), n_("被拒记录")];
         const OP_CAP: [&str; 4] = [n_("原始运营商"), n_("注册运营商"), n_("漫游"), n_("选网")];
         let th = t();
         let f = uf();
@@ -293,9 +308,9 @@ impl Ui {
         net.nh_scroll[NH_SCENE] = kit::scroll(self.sub_page[Sub::Scene as usize], 0, SUB_VIEW, 600);
         net.nh_base[NH_SCENE] = 4;
         net.nh_base[NH_OPER] = 4;
-        let host: [Obj; 5] = NET_HOST.map(|h| net.nh_scroll[h]);
+        let host: [Obj; 6] = NET_HOST.map(|h| net.nh_scroll[h]);
         net.err = kit::label_w(sc, f.cj13, th.bad_t, MARGIN + 6, 4, CARD_W - 12, true, "");
-        for i in 0..5 {
+        for i in 0..6 {
             net.sec[i] = kit::section(host[i], 0, tr(SEC[i]));
         }
 
@@ -382,7 +397,27 @@ impl Ui {
             net.nbr_row[i] = r;
         }
 
-        self.net_reflow(0, ROW_H, 1, 0, 0);
+        // 被拒记录: the SIM in now's registration rejects (core's ledger), read only; the section
+        // stays out on a core without them (net_paint)
+        let c = kit::card(host[5], MARGIN, 0, CARD_W, NET_REJ_HDR + NET_REJ_NOTE_H);
+        net.card[5] = c;
+        net.rej_state = kit::label_w(c, f.cj13, th.t2, PAD, 12, CARD_W - 2 * PAD, false, "");
+        for i in 0..NI_MAX_REJS {
+            let r = kit::bx(c, 0, i as i32 * NET_REJ_H, CARD_W, NET_REJ_H, th.card, 0);
+            r.set_style_bg_opa(lv::OPA_TRANSP, 0);
+            if i > 0 {
+                kit::sep(r, 0);
+            }
+            net.rej_name[i] = kit::label_w(r, f.cj14, th.t1, PAD, 5, CARD_W - 2 * PAD, false, "");
+            net.rej_det[i] = kit::label_w(r, f.cj12, th.t3, PAD, 26, CARD_W - 2 * PAD, false, "");
+            kit::show(r, false);
+            net.rej_row[i] = r;
+        }
+        net.rej_note = kit::label_w(c, f.cj12, th.t3, PAD, NET_REJ_HDR, CARD_W - 2 * PAD, true, tr("网络拒绝这张卡注册的记录，来自基带日志。只记录，不会因此自动换网。"));
+        kit::show(net.sec[5], false);
+        kit::show(c, false);
+
+        self.net_reflow(0, ROW_H, 1, 0, 0, 0);
         sc.scroll_to_y(0);
     }
 
@@ -514,6 +549,16 @@ impl Ui {
             self.net_paint(true);
             return;
         }
+        // a manual scenario (纯出国) can only be chosen while abroad; the core says no too
+        if i > 0 && scene(i - 1).manual != 0 && n.scene_pin != scene(i - 1).id {
+            let abroad_now = n.scenes.iter().any(|s| s.id == n.scene_current && s.abroad != 0);
+            if !abroad_now {
+                self.net_clear_arms();
+                self.net.sc_flash.set(th.t2, 4000, tr("只在国外才能选，换回国内卡会自动退出").into());
+                self.net_paint(true);
+                return;
+            }
+        }
         let already = if i == 0 { n.scene_pin.is_empty() } else { n.scene_pin == scene(i - 1).id };
         if already {
             self.net_clear_arms();
@@ -562,9 +607,9 @@ impl Ui {
 
     /// Cards move with the lists above them: lay each page out from its base.
     #[allow(clippy::needless_range_loop)]
-    pub(super) fn net_reflow(&mut self, err_h: i32, scene_rows: i32, exits: i32, ops: i32, cells: i32) {
+    pub(super) fn net_reflow(&mut self, err_h: i32, scene_rows: i32, exits: i32, ops: i32, cells: i32, rejs: i32) {
         let net = &mut self.net;
-        net.nr_last = [err_h, scene_rows, exits, ops, cells];
+        net.nr_last = [err_h, scene_rows, exits, ops, cells, rejs];
         let mut y = net.nh_base;
         y[NH_OPER] += err_h;
         let h = [
@@ -573,8 +618,9 @@ impl Ui {
             4 * ROW_H,
             NET_STAT_H + ops * NET_OP_H + NET_BTN_H,
             NET_NBR_HDR + cells * NET_NBR_H + if cells != 0 { 6 } else { 0 },
+            (if rejs == 0 { NET_REJ_HDR } else { rejs * NET_REJ_H }) + NET_REJ_NOTE_H,
         ];
-        for i in 0..5 {
+        for i in 0..6 {
             if net.card[i].hidden() {
                 continue;
             }
@@ -586,6 +632,7 @@ impl Ui {
         }
         net.btns.set_y(NET_STAT_H + ops * NET_OP_H);
         net.sc_note.set_y(scene_rows + 8);
+        net.rej_note.set_y(if rejs == 0 { NET_REJ_HDR } else { rejs * NET_REJ_H } + 2);
         // the exit tab: 出口 IP, then the CHILL card, then the › rows
         for c in [self.ex.chill_card] {
             if c.hidden() {
@@ -610,6 +657,6 @@ impl Ui {
             return; // not built yet
         }
         let a = self.net.nr_last;
-        self.net_reflow(a[0], a[1], a[2], a[3], a[4]);
+        self.net_reflow(a[0], a[1], a[2], a[3], a[4], a[5]);
     }
 }

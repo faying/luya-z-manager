@@ -425,7 +425,13 @@ function switchProfile(ctx: Ctx): Reply {
     lastSwitchAttempt = now;
     return started(id);
   }
+  // 1117-E4: the profile the screen saw enabled ("" = none); another one on the card → nothing sent
+  const expect = typeof ctx.body.expect_enabled === "string" ? ctx.body.expect_enabled.trim() : null;
   const id = startJob(ctx, "switch", iccid, () => {
+    if (expect !== null && (profiles.find((p) => p.profileState === "enabled")?.iccid ?? "") !== expect) {
+      return { ok: false, reason: "state_changed",
+        message: "the card's enabled profile changed since this screen was read: nothing was sent to the card; refresh and try again" };
+    }
     const target = profiles.find((p) => p.iccid === iccid);
     if (!target) return { ok: false, message: "lpac: es10c_enable_profile: iccidOrAidNotFound (code -1)" };
     if (target.profileState === "enabled") {

@@ -391,6 +391,8 @@ impl Esim {
             "done" if job.reason == "inactive_slot" => Some(trunc(tr("卡上已切换，重启设备后生效"), 160)),
             "done" => Some(switched()),
             "error" if job.reason == "cancelled" => Some(trunc(tr("已停止重试"), 160)),
+            // the card's profiles changed elsewhere after this list was read: nothing was sent
+            "error" if job.reason == "state_changed" => Some(trunc(tr("配置已在别处换过，没有切换"), 160)),
             "error" if job.reason == "card_busy" || job.message.contains("card is busy") => {
                 // catBusy: waiting is no use, the card needs power cycling (its row says so)
                 self.busy_slot = self.target_slot;
@@ -684,6 +686,8 @@ impl Esim {
         let Some(c) = self.cards.get(card) else { return ESIM_SEL_FAIL };
         let Some(p) = c.prof.get(i).cloned() else { return ESIM_SEL_FAIL };
         let (slot, settling) = (c.slot, c.settling);
+        // what this screen saw enabled: the core sends nothing when the card has moved since
+        let seen = c.prof.iter().find(|x| x.enabled).map_or("", |x| x.iccid.as_str()).to_owned();
         if self.busy || settling || self.my_job != 0 {
             return ESIM_SEL_BUSY;
         }
@@ -701,8 +705,8 @@ impl Esim {
         }
         self.arm_iccid.clear();
         let ask = match self.card_slot(card) {
-            Some(slot) => trunc(&format!(r#"{{"iccid":"{}","slot":{slot}}}"#, p.iccid), 80),
-            None => trunc(&format!(r#"{{"iccid":"{}"}}"#, p.iccid), 64),
+            Some(slot) => trunc(&format!(r#"{{"iccid":"{}","slot":{slot},"expect_enabled":"{seen}"}}"#, p.iccid), 160),
+            None => trunc(&format!(r#"{{"iccid":"{}","expect_enabled":"{seen}"}}"#, p.iccid), 160),
         };
         let (code, body) = agent.api("POST", "/api/esim/switch", Some(&ask), ES_RESP_MAX);
         match code {
@@ -783,7 +787,7 @@ mod tests {
         assert!(e.switching() && e.profiles()[1].going == 1 && e.state().starts_with("切换中"));
         assert_eq!(e.select(&mut a, 0, 0), ESIM_SEL_BUSY);
         h.join().unwrap();
-        assert!(seen.lock().unwrap()[1].ends_with(r#"{"iccid":"89852000000000004567"}"#));
+        assert!(seen.lock().unwrap()[1].ends_with(r#"{"iccid":"89852000000000004567","expect_enabled":"89860000000000000001"}"#));
     }
 
     #[test]
@@ -822,6 +826,7 @@ mod tests {
         assert_eq!(e.switch_outcome(&j("error", "card_busy", "自动恢复未成功")).unwrap(), "自动恢复未成功");
         assert_eq!(e.busy_iccid, e.target_iccid, "card busy still marks the row");
         assert_eq!(e.switch_outcome(&j("error", "", "")).unwrap(), "切换失败：lpac: x", "older core: our words");
+        assert_eq!(e.switch_outcome(&j("error", "state_changed", "")).unwrap(), "配置已在别处换过，没有切换");
         assert_eq!(e.switch_outcome(&j("running", "", "安全重试中")), None);
     }
 
@@ -853,7 +858,7 @@ mod tests {
         h.join().unwrap();
         let seen = seen.lock().unwrap();
         assert!(seen[0].starts_with("GET /api/esim/profiles HTTP") || seen[0].contains("/api/esim/profiles HTTP"), "{}", seen[0]);
-        assert!(seen[1].ends_with(r#"{"iccid":"89852000000000000022"}"#), "{}", seen[1]);
+        assert!(seen[1].ends_with(r#"{"iccid":"89852000000000000022","expect_enabled":"89852000000000000011"}"#), "{}", seen[1]);
     }
 
     /// Two eUICCs: each list and switch names its card by slot; the one in use is told by its
@@ -882,7 +887,7 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert!(seen[0].contains("/api/esim/profiles?slot=1 "), "{}", seen[0]);
         assert!(seen[1].contains("/api/esim/profiles?slot=2 "), "{}", seen[1]);
-        assert!(seen[2].ends_with(r#"{"iccid":"89852000000000000022","slot":2}"#), "{}", seen[2]);
+        assert!(seen[2].ends_with(r#"{"iccid":"89852000000000000022","slot":2,"expect_enabled":"89852000000000000011"}"#), "{}", seen[2]);
     }
 
     /// A plain card and one eUICC: the eUICC is named by its slot too; 503 = still identifying,
@@ -914,7 +919,7 @@ mod tests {
         h.join().unwrap();
         let seen = seen.lock().unwrap();
         assert!(seen[0].contains("/api/esim/profiles?slot=2 ") && seen[1].contains("/api/esim/profiles?slot=2 "), "{}", seen[1]);
-        assert!(seen[2].ends_with(r#"{"iccid":"89852000000000000022","slot":2}"#), "{}", seen[2]);
+        assert!(seen[2].ends_with(r#"{"iccid":"89852000000000000022","slot":2,"expect_enabled":"89852000000000000011"}"#), "{}", seen[2]);
     }
 
     /// A slot whose card the core says is no eSIM card (404) gets the plain wording; a standby

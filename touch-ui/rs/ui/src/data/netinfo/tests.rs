@@ -159,3 +159,17 @@ fn english_twins() {
     p(&mut n, eb);
     assert!(n.direct.geo == "日本 东京都" && n.direct.isp == "电信");
 }
+
+#[test]
+fn rejects_mine_only_newest_first() {
+    lang::set_en(false);
+    let mut n = empty();
+    let body = r#"{"rows":[{"plmn":"44020","radio":"4G","cause":11,"text":"不允许","text_en":"PLMN not allowed","kind":"area","count":3,"last":1790250000,"this_boot":true,"mine":true},{"plmn":"46000","radio":"","cause":7,"text":"x","kind":"permanent","count":1,"last":5,"this_boot":false,"mine":false},{"plmn":"310-260","radio":"5G","cause":15,"text":"无服务","text_en":"No suitable cells","count":1,"last":1790000000,"this_boot":false,"mine":true}],"scanning":true}"#;
+    parse_rejs(&mut n, body.as_bytes());
+    assert!(n.rej_known == 1 && n.nrej == 2);
+    assert_eq!((n.rejs[0].plmn.as_str(), n.rejs[0].radio.as_str(), n.rejs[0].cause, n.rejs[0].count), ("44020", "4G", 11, 3));
+    assert!(n.rejs[0].this_boot == 1 && n.rejs[1].this_boot == 0);
+    assert_eq!(n.rejs[1].plmn, "310260", "dash dropped");
+    parse_rejs(&mut n, br#"{"rows":[],"scanning":false}"#);
+    assert!(n.rej_known == 1 && n.nrej == 0);
+}

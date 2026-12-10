@@ -133,6 +133,7 @@ fn resolve(path: &str) -> Option<Obj> {
         "sys" => Obj(unsafe { sys::lv_display_get_layer_sys(std::ptr::null_mut()) }),
         // Stable overlay roots for motion replays; children are panel (0), cancel (1).
         "power" => ui::with(|u| u.pw.sheet.scrim),
+        "lost" => ui::with(|u| u.lo.root),
         "usb" => ui::with(|u| u.um.sheet.scrim),
         "exit" => ui::with(|u| u.ex.xm.scrim),
         _ => return None,
@@ -221,6 +222,7 @@ impl Source for Replay {
             today: false,
             usage: false,
             alerts: true,
+            lost: false,
             diagnose: a.diag,
         }
     }
@@ -330,9 +332,6 @@ impl Source for Replay {
     fn sms_delete_id(&mut self, _id: i64) {
         self.acted();
     }
-    fn sms_delete_arm(&mut self, _i: usize) {
-        self.acted();
-    }
     fn sms_delete_tap(&mut self, _i: usize) -> bool {
         self.acted();
         false
@@ -359,6 +358,26 @@ impl Source for Replay {
             Ok(e) if !e.is_empty() => (409, e),
             _ => (200, String::new()),
         })
+    }
+    /// 扫码连接 in the harness: SHARE_FIX's answers (none set: no worker)
+    fn wifi_share_ask(&mut self, ap: Option<&str>) -> Option<u32> {
+        SHARE_FIX.with(|f| {
+            let mut f = f.borrow_mut();
+            let r = if ap.is_some() { f.key.clone() } else { f.list.clone() }?;
+            f.n += 1;
+            f.out = (!f.hold).then_some((f.n, r));
+            Some(f.n)
+        })
+    }
+    fn wifi_share_take(&mut self) -> Option<(u32, crate::data::wifi_share::Share)> {
+        SHARE_FIX.with(|f| f.borrow_mut().out.take())
+    }
+    fn wifi_share_drop(&mut self) {
+        SHARE_FIX.with(|f| f.borrow_mut().out = None);
+    }
+    fn sms_delete_arm(&mut self, _i: usize) {
+        SMS_ARMS.with(|c| c.set(c.get() + 1));
+        self.acted();
     }
     fn speedtest_start(&mut self, _chill: bool, _roaming_ok: bool) -> bool {
         self.acted();
@@ -479,6 +498,23 @@ impl Source for Replay {
             _ => None,
         }
     }
+}
+
+/// 扫码连接 in the harness: what the core answers to a list read and a key read.
+#[derive(Default)]
+struct ShareFix {
+    list: Option<crate::data::wifi_share::Share>,
+    key: Option<crate::data::wifi_share::Share>,
+    n: u32,
+    out: Option<(u32, crate::data::wifi_share::Share)>,
+    /// answers held back (the drawer stays at 正在读取…)
+    hold: bool,
+}
+
+thread_local! {
+    static SHARE_FIX: RefCell<ShareFix> = RefCell::new(ShareFix::default());
+    /// SMS rows armed by a long press, in the harness
+    static SMS_ARMS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -851,6 +887,11 @@ pub fn hitcheck(args: &[String]) -> i32 {
         bad += check(&format!("{s:?}"));
     }
     println!("HITCHECK {} pages, {bad} under the ▲", TABS + SUBS.len());
+    // a long press and its drawer (D22): the fake finger through LVGL's real input
+    bad += presscheck();
+    if let Some(dir) = arg(args, "--shareshots=") {
+        shareshots(&dir, dark);
+    }
     if let Some(dir) = arg(args, "--incshots=") {
         incshots(&dir, dark);
     }
@@ -933,6 +974,295 @@ fn incshots(dir: &str, dark: bool) {
             println!("SHOT {path}");
         }
     }
+}
+
+/// The 扫码连接 fixtures: Fake-Net on 2.4G and 5G (one QR), the guest network off.
+fn share_fixture(on: bool) -> crate::data::wifi_share::ShareList {
+    use crate::data::wifi_share::{ShareAp, ShareList};
+    let ap = |id: &str, kind: &str, band: &str, ssid: &str, share: bool, why: &str, qr: &str| ShareAp {
+        id: id.into(),
+        kind: kind.into(),
+        band: band.into(),
+        ssid: ssid.into(),
+        share,
+        why: why.into(),
+        qr: qr.into(),
+        running: if share { "yes".into() } else { "no".into() },
+        rev: format!("r-{id}"),
+        ..Default::default()
+    };
+    let why = |w: &str| if on { w.to_string() } else { "wifi_off".into() };
+    ShareList {
+        on,
+        applying: false,
+        aps: vec![
+            ap("main_2g", "main", "2.4G", "Fake-Net", on, &why(""), if on { "q1" } else { "" }),
+            ap("main_5g", "main", "5G", "Fake-Net", on, &why(""), if on { "q1" } else { "" }),
+            ap("guest_2g", "guest", "2.4G", "Fake_Guest", false, &why("off"), ""),
+            ap("guest_5g", "guest", "5G", "Fake_Guest", false, &why("off"), ""),
+        ],
+    }
+}
+
+fn share_key(ssid: &str, pw: &str) -> crate::data::wifi_share::ShareKey {
+    crate::data::wifi_share::ShareKey {
+        uri: format!("WIFI:T:{};S:{ssid};{}", if pw.is_empty() { "nopass" } else { "WPA" }, if pw.is_empty() { ";".into() } else { format!("P:{pw};;") }),
+        ssid: ssid.into(),
+        password: pw.into(),
+        hidden: false,
+        rev: "r-main_2g".into(),
+    }
+}
+
+fn share_fix(list: Option<Result<crate::data::wifi_share::ShareList, crate::data::wifi_share::Fail>>, key: Option<Result<crate::data::wifi_share::ShareKey, crate::data::wifi_share::Fail>>, hold: bool) {
+    use crate::data::wifi_share::Share;
+    SHARE_FIX.with(|f| {
+        let mut f = f.borrow_mut();
+        f.list = list.map(Share::List);
+        f.key = key.map(Share::Key);
+        f.hold = hold;
+        f.out = None;
+    });
+}
+
+/// A lit screen, now (the replay source reads these from the model); SMS rows when asked.
+fn lit_model(sms: usize) -> Rc<Model> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let inbox: Vec<ui_model::sms_entry_t> = (0..sms)
+        .map(|k| ui_model::sms_entry_t { id: 100 + k as i64, num: "10086".into(), date: "12-05 10:00".into(), text: "fake".into(), unread: 0 })
+        .collect();
+    Rc::new(Model {
+        data_ok: 1,
+        data: ui_model::core_snapshot_t { populated: 1, inbox_n: sms as i32, inbox, ..Default::default() },
+        bl_is_on: 1,
+        bl_panel_lit: 1,
+        now,
+        ..Default::default()
+    })
+}
+
+/// The finger: down at x, y for ms (moved by dx after 100 ms when dx != 0), then up.
+fn press(x: i32, y: i32, ms: u32, dx: i32) {
+    FX.store(x, Ordering::Relaxed);
+    FY.store(y, Ordering::Relaxed);
+    FDOWN.store(true, Ordering::Relaxed);
+    if dx != 0 {
+        settle(100);
+        FX.store(x + dx, Ordering::Relaxed);
+        settle(ms.saturating_sub(100));
+    } else {
+        settle(ms);
+    }
+    FDOWN.store(false, Ordering::Relaxed);
+    settle(200);
+}
+
+fn center(o: Obj) -> (i32, i32) {
+    let a = o.coords();
+    ((a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2)
+}
+
+/// Home with the Wi-Fi cell on screen.
+fn home_with_cell() -> Obj {
+    ui::with(|u| u.to_tab(ui::TAB_HOME));
+    settle(300);
+    let cell = ui::with(|u| u.wifi_cell());
+    // SAFETY: a live object, on the render thread
+    unsafe { sys::lv_obj_scroll_to_view_recursive(cell.0, false) };
+    settle(300);
+    cell
+}
+
+/// `--hitcheck`'s press checks (eng review D22, RG-TAP): the Wi-Fi cell and an SMS row pressed by
+/// the fake finger, and the drawer's confirm and close (D27 included). PRESS ok/FAIL lines.
+fn presscheck() -> usize {
+    // SAFETY: LVGL is set up; the finger lives for the process
+    unsafe {
+        let finger = sys::lv_indev_create();
+        sys::lv_indev_set_type(finger, sys::lv_indev_type_t::LV_INDEV_TYPE_POINTER);
+        sys::lv_indev_set_read_cb(finger, Some(finger_cb));
+        crate::kit::long_press_time(finger);
+    }
+    ui::set_model(lit_model(3));
+    settle(1200);
+    let mut bad = 0;
+    let mut check = |ok: bool, what: &str| {
+        println!("PRESS {} {what}", if ok { "ok" } else { "FAIL" });
+        bad += usize::from(!ok);
+    };
+    share_fix(Some(Ok(share_fixture(true))), Some(Ok(share_key("Fake-Net", "fake-secret-1"))), false);
+    let open = || ui::with(|u| u.share_open_now());
+    let tab = || ui::with(|u| u.cur_tab());
+
+    // a tap: the Wi-Fi tab, no drawer
+    let (x, y) = center(home_with_cell());
+    press(x, y, 120, 0);
+    check(tab() == ui::TAB_WIFI && !open(), "Wi-Fi cell tapped: the Wi-Fi tab");
+
+    // held 0.4 s: still a tap (the long press is 0.5 s for the whole screen)
+    let (x, y) = center(home_with_cell());
+    press(x, y, 400, 0);
+    check(tab() == ui::TAB_WIFI && !open(), "Wi-Fi cell held 0.4 s: a tap");
+
+    // held 0.7 s: the drawer, and letting go neither taps the cell nor closes it
+    let (x, y) = center(home_with_cell());
+    press(x, y, 700, 0);
+    check(open() && tab() == ui::TAB_HOME, "Wi-Fi cell held 0.7 s: 扫码连接 up, still on Home");
+
+    // a tap outside the drawer closes it
+    press(160, 12, 100, 0);
+    check(!open(), "a tap outside closes the drawer");
+
+    // moved 11 px while held: neither
+    let (x, y) = center(home_with_cell());
+    press(x, y, 700, 11);
+    check(!open() && tab() == ui::TAB_HOME, "Wi-Fi cell held and moved 11 px: nothing");
+
+    // the confirm: once arms, twice shows; the password never reaches --texts, the fb dump waits
+    let (x, y) = center(home_with_cell());
+    press(x, y, 700, 0);
+    settle(1100);
+    let (btn, t1, _) = ui::with(|u| u.share_probe());
+    let (bx, by) = center(btn);
+    press(bx, by, 100, 0);
+    let (_, t2, qr0) = ui::with(|u| u.share_probe());
+    check(t1 == crate::lang::tr("显示二维码").as_bytes() && t2 == crate::lang::tr("再按一次显示").as_bytes() && !qr0, "first tap arms, nothing read");
+    press(bx, by, 100, 0);
+    settle(1100);
+    let (_, _, qr) = ui::with(|u| u.share_probe());
+    let mut t = Vec::new();
+    crate::device::texts(Obj::layer_top(), &mut t);
+    let leaked = t.iter().any(|s| s.contains("fake-secret-1"));
+    check(qr && ui::secret_shown() && !crate::device::capture_allowed() && !leaked, "second tap: QR up, --texts and the fb dump skip it");
+    crate::device::before_capture();
+    let mut t = Vec::new();
+    crate::device::texts(Obj::layer_top(), &mut t);
+    let (_, _, qr) = ui::with(|u| u.share_probe());
+    check(!open() && !qr && !ui::secret_shown() && !t.iter().any(|s| s.contains("fake-secret-1")), "before a capture: closed, QR and password gone");
+
+    // the settings changed while shown: the 5 s recheck closes it
+    let (x, y) = center(home_with_cell());
+    press(x, y, 700, 0);
+    settle(1100);
+    press(bx, by, 100, 0);
+    press(bx, by, 100, 0);
+    settle(1100);
+    let up = ui::with(|u| u.sh.stage == crate::ui::ShareStage::Shown);
+    let mut changed = share_fixture(true);
+    changed.aps[0].rev = "r-new".into();
+    share_fix(Some(Ok(changed)), None, false);
+    settle(6500);
+    check(up && !open(), "settings changed while shown: closed within 5 s");
+
+    // the countdown closes it
+    share_fix(Some(Ok(share_fixture(true))), Some(Ok(share_key("Fake-Net", "fake-secret-1"))), false);
+    let (x, y) = center(home_with_cell());
+    press(x, y, 700, 0);
+    settle(1100);
+    press(bx, by, 100, 0);
+    press(bx, by, 100, 0);
+    settle(31_000);
+    check(!open(), "30 s: closed by itself");
+
+    // an answer to an ask the drawer no longer waits for is dropped (CX10)
+    share_fix(Some(Ok(share_fixture(true))), None, true);
+    let (x, y) = center(home_with_cell());
+    press(x, y, 700, 0);
+    SHARE_FIX.with(|f| {
+        let mut f = f.borrow_mut();
+        let stale = f.n.wrapping_sub(1);
+        f.out = f.list.clone().map(|l| (stale, l));
+    });
+    settle(1100);
+    let st = ui::with(|u| u.sh.stage);
+    check(st == crate::ui::ShareStage::Loading, "an answer to an older ask is not read");
+    ui::with(|u| u.share_close());
+    share_fix(None, None, false);
+
+    // SMS: a tap opens the message; held, the row arms and its release does not open it
+    ui::with(|u| {
+        u.sub_close();
+        u.sub_open(Sub::Sms);
+    });
+    settle(1200);
+    let (x, y) = center(ui::with(|u| u.sms_row(0)));
+    let arms = SMS_ARMS.with(|c| c.get());
+    press(x, y, 700, 0);
+    let held = SMS_ARMS.with(|c| c.get()) == arms + 1 && ui::with(|u| u.sub_cur) == Some(Sub::Sms);
+    check(held, "SMS row held 0.7 s: armed, not opened");
+    press(x, y, 120, 0);
+    check(ui::with(|u| u.sub_cur) == Some(Sub::SmsDetail), "SMS row tapped: the message opens");
+    ui::with(|u| u.sub_close());
+    settle(300);
+    println!("PRESSCHECK {bad} failures");
+    bad
+}
+
+/// `--hitcheck --shareshots=DIR [--dark]`: the 扫码连接 drawer in each state over Home, one PNG
+/// each: share-<state>-<light|dark>.png (fake names and passwords only).
+fn shareshots(dir: &str, dark: bool) {
+    use crate::data::wifi_share::{Fail, ShareKey, ShareList};
+    ui::set_model(lit_model(0));
+    let long_ssid = "长长长长长长长长长网"; // 30 bytes
+    let long_pw = "Fake-63-chars-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJK";
+    let mut stopped = share_fixture(true);
+    stopped.aps[1].share = false;
+    stopped.aps[1].why = "not_running".into();
+    stopped.aps[1].qr.clear();
+    let mut unknown = share_fixture(true);
+    unknown.aps[2].share = true;
+    unknown.aps[2].why.clear();
+    unknown.aps[2].qr = "q2".into();
+    unknown.aps[2].running = "unknown".into();
+    unknown.aps[2].open = true;
+    type Shot<'a> = (&'a str, Option<Result<ShareList, Fail>>, Option<Result<ShareKey, Fail>>, bool, u8);
+    let states: Vec<Shot> = vec![
+        // (name, list, key, hold, taps on the button)
+        ("loading", Some(Ok(share_fixture(true))), None, true, 0),
+        ("list", Some(Ok(share_fixture(true))), None, false, 0),
+        ("guest-unknown", Some(Ok(unknown)), None, false, 0),
+        ("armed", Some(Ok(share_fixture(true))), None, false, 1),
+        ("off", Some(Ok(share_fixture(false))), None, false, 0),
+        ("stopped", Some(Ok(stopped.clone())), Some(Err(Fail::Code("not_running".into()))), false, 2),
+        ("readfail", Some(Ok(share_fixture(true))), Some(Err(Fail::Unreachable)), false, 2),
+        ("nosettings", Some(Err(Fail::Code("no_settings".into()))), None, false, 0),
+        ("oldcore", Some(Err(Fail::Old)), None, false, 0),
+        ("shown", Some(Ok(share_fixture(true))), Some(Ok(share_key("Fake-Net", "fake-secret-1"))), false, 2),
+        ("shown-long", Some(Ok(share_fixture(true))), Some(Ok(share_key(long_ssid, long_pw))), false, 2),
+        ("shown-open", Some(Ok(share_fixture(true))), Some(Ok(share_key("Fake_Guest", ""))), false, 2),
+        ("toolong", Some(Ok(share_fixture(true))), Some(Ok(share_key(&"x".repeat(32), &"y".repeat(3000)))), false, 2),
+    ];
+    for (name, list, key, hold, taps) in states {
+        ui::with(|u| u.share_close());
+        // the stopped AP reads as stopped on the re-read
+        let relist = if name == "stopped" { Some(Ok(stopped.clone())) } else { list.clone() };
+        share_fix(list, key, hold);
+        ui::with(|u| u.to_tab(ui::TAB_HOME));
+        ui::with(|u| u.share_open());
+        settle(1100);
+        for _ in 0..taps {
+            ui::with(|u| u.share_button());
+            settle(100);
+        }
+        if taps == 2 {
+            SHARE_FIX.with(|f| f.borrow_mut().list = relist.map(crate::data::wifi_share::Share::List));
+        }
+        settle(2500);
+        Obj::screen_active().invalidate();
+        Obj::layer_top().invalidate();
+        // SAFETY: the default display, created above
+        unsafe { sys::lv_refr_now(std::ptr::null_mut()) };
+        // SAFETY: rendering is done; FB is not touched until the next lv call
+        let fb = unsafe { std::slice::from_raw_parts((&raw const FB).cast::<u16>(), W * H) };
+        let path = format!("{dir}/share-{name}-{}.png", if dark { "dark" } else { "light" });
+        if let Err(e) = std::fs::write(&path, plat::png_rgb565(W as u32, H as u32, fb)) {
+            eprintln!("shareshots: {path}: {e}");
+        } else {
+            println!("SHOT {path}");
+        }
+    }
+    ui::with(|u| u.share_close());
+    share_fix(None, None, false);
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -1021,6 +1351,7 @@ pub fn run(args: &[String]) -> i32 {
         let finger = sys::lv_indev_create();
         sys::lv_indev_set_type(finger, sys::lv_indev_type_t::LV_INDEV_TYPE_POINTER);
         sys::lv_indev_set_read_cb(finger, Some(finger_cb));
+        crate::kit::long_press_time(finger);
         disp
     };
 
@@ -1212,6 +1543,19 @@ pub fn run(args: &[String]) -> i32 {
                 }
                 (Some("power_menu_set"), Some(v)) => {
                     ui::with(|u| u.power_menu_set(v != 0));
+                    true
+                }
+                // 射频模式: the sheets, as taps on the 热点 row, a mode and 确认 would
+                (Some("radio_open()"), _) => {
+                    ui::with(|u| u.radio_open());
+                    true
+                }
+                (Some("radio_pick"), Some(v)) if (0..10).contains(&v) => {
+                    ui::with(|u| u.radio_pick(v as usize));
+                    true
+                }
+                (Some("radio_send()"), _) => {
+                    ui::with(|u| u.radio_send());
                     true
                 }
                 (Some("exit_menu_set"), Some(v)) => {

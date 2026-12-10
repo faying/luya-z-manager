@@ -1166,6 +1166,9 @@ pub struct Req {
     /// Switch: the card's slot is not the data slot (a dual-slot unit's standby / voice / off
     /// card): only the card changes, mobile data is not touched (dual-slot design §2).
     pub standby: bool,
+    /// Switch: the profile enabled when asked (`""` = none), sent as `expect_enabled` so the core
+    /// switches only from the state this confirm showed (1117-E4).
+    pub seen_enabled: String,
 }
 
 type Stash = Mutex<HashMap<String, (Instant, Act, Req)>>;
@@ -1415,6 +1418,10 @@ pub fn refusal(code: u16, v: &Value, l: Lang) -> write::Outcome {
 fn reason_note(reason: &str, l: Lang) -> Option<&'static str> {
     match reason {
         "card_busy" => Some(card_busy_note(l)),
+        "state_changed" => Some(l.pick(
+            "The card's profile was changed elsewhere after this list was read; nothing was switched. Look at the list again.",
+            "这份列表读出后，卡上的配置已在别处被换过，这次没有切换。请重新看一下列表。",
+        )),
         "cancelled" => Some(l.pick(
             "The retries were stopped; the card still has the old profile.",
             "已停止重试，卡上还是原来的配置。",
@@ -1931,7 +1938,8 @@ async fn run(
     }
     // a dual-slot card is always written with its slot (`r.aim`, bound at the ask)
     let body = r.aim.body(match act {
-        Act::Switch | Act::Delete => json!({"iccid": r.iccid}),
+        Act::Switch => json!({"iccid": r.iccid, "expect_enabled": r.seen_enabled}),
+        Act::Delete => json!({"iccid": r.iccid}),
         Act::Nick => match &r.was {
             Some(was) => json!({"iccid": r.iccid, "nickname": r.nick, "expect": was}),
             None => json!({"iccid": r.iccid, "nickname": r.nick}),
@@ -2334,6 +2342,11 @@ async fn row_ask(app: Shared, act: Act, key: String, n: u8, req: axum::extract::
             word: (act == Act::Delete).then(|| delete_word(l).into()),
             aim,
             standby,
+            seen_enabled: ps
+                .iter()
+                .find(|x| x.enabled)
+                .map(|x| x.iccid.clone())
+                .unwrap_or_default(),
             ..Req::default()
         };
         Ok((confirm(act, &req, from.as_deref(), 0, l), req))

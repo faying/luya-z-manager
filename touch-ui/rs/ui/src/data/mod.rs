@@ -15,6 +15,7 @@ pub mod http;
 pub mod landing;
 pub mod latency;
 pub mod live;
+pub mod lost;
 pub mod netinfo;
 pub mod scenario;
 pub mod screen_feed;
@@ -26,3 +27,4 @@ pub mod usage;
 #[cfg(test)]
 pub mod testsrv;
 pub mod util;
+pub mod wifi_share;

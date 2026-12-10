@@ -13,8 +13,10 @@
 //!   日志只在第一次失败和退避到顶时各写一行，不刷屏。
 //! - `LUYAZ_SMS_LISTEN=0` 关掉整个监听（默认开；名字是只有短信事件时起的）：短信退回按节拍读，
 //!   `typec`、`powerbank` 退回 60 秒兜底轮询。
-//! - 子进程不能比核心活得久：spawn 时设 `PR_SET_PDEATHSIG=SIGKILL`（核心被 SIGKILL 也跟着死），
-//!   核心收到 SIGTERM/SIGINT 时先 [`shutdown`]（kill + wait 子进程）再退出。
+//! - 子进程不能比核心活得久：spawn 时设 `PR_SET_PDEATHSIG=SIGKILL`，核心收到 SIGTERM/SIGINT 时
+//!   先 [`shutdown`]（kill + wait 子进程）再退出。但 `ubus` exec 时 SELinux 换域（`sys.subj` →
+//!   `ubus.subj`，u60g 2026-12-09 实测），换域一律清掉 pdeathsig：核心被 SIGKILL 或 panic=abort 后
+//!   这个子进程过继给 init 一直挂着。所以核心起来时先 [`reap_orphans`] 收掉上一个核心留下的。
 
 use super::backend::cli_bin;
 use std::{process::Stdio, sync::Arc, time::Duration};
@@ -158,6 +160,65 @@ pub fn spawn_if_enabled(
         old.abort();
     }
     true
+}
+
+/// `<proc>/<pid>` 是上一个核心留下的监听：父进程是 init（1），argv 是 `…/ubus listen … luyaz_listen_probe`。
+/// 探针事件名只有核心用，原厂或别人的 `ubus listen` 不会以它结尾。
+fn orphan_listener(dir: &std::path::Path) -> bool {
+    let Ok(stat) = std::fs::read_to_string(dir.join("stat")) else {
+        return false;
+    };
+    // `pid (comm) state ppid …`：comm 里可以有空格和括号，从最后一个 `)` 往后数
+    let ppid = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+        .and_then(|p| p.parse::<i32>().ok());
+    if ppid != Some(1) {
+        return false;
+    }
+    let Ok(raw) = std::fs::read(dir.join("cmdline")) else {
+        return false;
+    };
+    let argv: Vec<&[u8]> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
+    argv.len() >= 3
+        && (argv[0] == b"ubus" || argv[0].ends_with(b"/ubus"))
+        && argv[1] == b"listen"
+        && argv.last() == Some(&PROBE_EVENT.as_bytes())
+}
+
+/// 上一个核心留下的 `ubus listen` 的 pid（见模块说明）。读不了 `proc_root` 就是空的。
+pub fn orphan_listeners(proc_root: &std::path::Path) -> Vec<i32> {
+    let Ok(rd) = std::fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut pids: Vec<i32> = rd
+        .flatten()
+        .filter_map(|e| {
+            let pid = e.file_name().to_str()?.parse::<i32>().ok()?;
+            orphan_listener(&e.path()).then_some(pid)
+        })
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+/// 核心起来、起自己的监听之前调一次：给上一个核心留下的监听发 SIGTERM。返回收掉了几个。
+pub fn reap_orphans(proc_root: &std::path::Path) -> usize {
+    let pids = orphan_listeners(proc_root);
+    let mut n = 0;
+    for pid in &pids {
+        // SAFETY: 只是发信号；pid 来自刚读的 /proc，认法见 orphan_listener
+        if unsafe { libc::kill(*pid, libc::SIGTERM) } == 0 {
+            n += 1;
+        }
+    }
+    if !pids.is_empty() {
+        eprintln!(
+            "luyaz-core: 收掉上一个核心留下的 ubus listen {n}/{} 个（{pids:?}）",
+            pids.len()
+        );
+    }
+    n
 }
 
 /// 去抖：收到第一个事件后等 `window`，期间再来的都并进这一次，然后调一次 `fire`；
@@ -394,6 +455,54 @@ async fn bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn only_init_adopted_listeners_ending_in_the_probe_are_orphans() {
+        let root = std::env::temp_dir().join(format!("core-orphans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |pid: u32, comm: &str, ppid: u32, argv: &[&str]| {
+            let d = root.join(pid.to_string());
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(
+                d.join("stat"),
+                format!("{pid} ({comm}) S {ppid} {pid} {pid} 0 -1"),
+            )
+            .unwrap();
+            std::fs::write(
+                d.join("cmdline"),
+                argv.iter().map(|a| format!("{a}\0")).collect::<String>(),
+            )
+            .unwrap();
+        };
+        let ours = ["/bin/ubus", "listen", EVENT, TYPEC_EVENT, PROBE_EVENT];
+        mk(101, "ubus", 1, &ours); // left behind by a dead core
+        mk(102, "ubus", 6256, &ours); // the live core's own
+        mk(
+            103,
+            "ubus",
+            1,
+            &["/bin/ubus", "listen", "zwrt_wms_status_event"],
+        ); // someone else's
+        mk(104, "ubus", 1, &["ubus", "listen", PROBE_EVENT]); // bare argv[0]
+        mk(
+            105,
+            "weird) name",
+            1,
+            &["/bin/ubus", "listen", "x", PROBE_EVENT],
+        ); // ")" inside comm
+        mk(
+            106,
+            "sh",
+            1,
+            &["/bin/sh", "-c", "ubus listen luyaz_listen_probe"],
+        ); // not ubus itself
+        mk(107, "notubus", 1, &["/bin/notubus", "listen", PROBE_EVENT]);
+        std::fs::create_dir_all(root.join("self")).unwrap(); // not a pid
+        std::fs::create_dir_all(root.join("108")).unwrap(); // gone mid-scan: no files
+        assert_eq!(orphan_listeners(&root), [101, 104, 105]);
+        assert!(orphan_listeners(&root.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[tokio::test]
     async fn bounded_event_lines_reject_loss_and_oversize() {

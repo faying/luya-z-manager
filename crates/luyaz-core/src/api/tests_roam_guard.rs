@@ -267,6 +267,11 @@ fn the_switch_is_on_unless_saved_off_or_unreadable() {
     assert!(f.enabled());
     std::fs::write(&f.config, "{ not json").unwrap();
     assert!(!f.enabled());
+    // the registration recovery's switch in the same file survives this one
+    std::fs::write(&f.config, r#"{"auto": true, "reg": false}"#).unwrap();
+    f.set_enabled(false).unwrap();
+    let v: Value = serde_json::from_slice(&std::fs::read(&f.config).unwrap()).unwrap();
+    assert_eq!(v, json!({"auto": false, "reg": false}));
 }
 
 #[tokio::test(flavor = "current_thread")]

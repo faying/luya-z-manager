@@ -37,12 +37,15 @@
 # until rename F5/6 this hung on /data/luyaz/core/.migrated, deleted then).
 # Promoted builds still under watch (watch/<txn>): this boot counts against them, every
 # third unasked one sends the newest back (docs/SHIP.md「转正后自动退回」).
-# Anything else (no log, terminal phase, same boot) returns at once without
-# writing a byte. A log it does not understand (version, no final "end=1"
+# Anything else (no log, terminal phase, same boot) leaves the transaction
+# files alone (safe mode below still adds its one line per boot). A log it does not understand (version, no final "end=1"
 # line, fields, paths outside /data, a v=2 feature in a v=1 log) is left
 # alone, with one line in recover.log.
 # Exit status: 0, or 10 when it put /etc/rc.local back (the rc.local the
 # sentinel component writes re-runs itself then: `exec /bin/sh /etc/rc.local`).
+# Global safe mode (1209X-J1, safe_check below): every boot appends one line to
+# /data/luyaz/safe/boots and leaves a background `sleep 600` that marks it ok;
+# 3 short unasked boots in a row → /data/luyaz/SAFE.
 # No arithmetic, no `.`, no network: a bad file must not stop the boot.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # ─────────────────────────────────────────────────────────────────────────────
@@ -57,6 +60,12 @@ BOOT_ID_FILE=${U60R_BOOT_ID:-/proc/sys/kernel/random/boot_id}
 SYNC=${U60R_SYNC:-sync}
 WATCH_DIR=$DIR/watch
 WATCH_MAX=3
+# 1209X-J1 global safe mode: boots file + the owner's SAFE switch (see safe_check)
+SAFE_DIR=$ROOT/data/luyaz/safe
+SAFE_BOOTS=$SAFE_DIR/boots
+SAFE_FILE=$ROOT/data/luyaz/SAFE
+SAFE_MAX=3
+SAFE_STABLE_SECS=${U60R_STABLE_SECS:-600}
 REASON_FILE=${U60R_REASON:-$ROOT/etc/config/zwrt_zte_mc_tmp}
 NL='
 '
@@ -287,16 +296,22 @@ restore_dir() {
 # boot_exempt: this boot was asked for (planned mark from an earlier boot) or is a manual or
 # the weekly reboot; the same rule as the core's regress-reboot.
 boot_exempt() {
+    # decided once per boot: the planned mark excuses one boot only (it is remembered in
+    # watch-planned), so boot_watch and safe_check must share one answer
+    [ -n "$EXEMPT_DONE" ] && return "$EXEMPT_RC"
+    EXEMPT_DONE=1
+    EXEMPT_RC=1
     # the core clears the mark; a core that keeps dying never does, so one mark excuses one boot
     _pm=$(cat "$ROOT/data/luyaz/core/planned-reboot" 2>/dev/null)
     if [ -n "$_pm" ] && [ "${_pm%% *}" != "$_now" ] && [ "$_pm" != "$(cat "$DIR/watch-planned" 2>/dev/null)" ]; then
         printf '%s\n' "$_pm" >"$DIR/watch-planned"
+        EXEMPT_RC=0
         return 0
     fi
     case "$(sed -n "s/.*option reboot_reason_code '\([0-9]*\)'.*/\1/p" "$REASON_FILE" 2>/dev/null | head -n 1)" in
-        1150 | 1152 | 1112) return 0 ;;
+        1150 | 1152 | 1112) EXEMPT_RC=0 ;;
     esac
-    return 1
+    return "$EXEMPT_RC"
 }
 
 # boot_watch: count this boot against the promoted builds that have not proved themselves
@@ -326,6 +341,7 @@ boot_watch() {
     esac
     if [ "$(grep -c . "$DIR/watch-rolled" 2>/dev/null)" -ge "$WATCH_MAX" ] 2>/dev/null; then
         log "已自动退回 $WATCH_MAX 个版本还在循环：不再退，要人处理"
+        BW_EXHAUSTED=1
         rm -rf "$WATCH_DIR" "$_w" "$DIR/watch-rolled"
         $SYNC
         auto_alert "reboot loop goes on after $WATCH_MAX rollbacks: needs a person"
@@ -373,8 +389,102 @@ boot_watch() {
     [ "$_cur" = "$TXN" ] && set_phase rolledback "自动退回：转正后连续 $_n 次非预期开机"
     rm -f "$WATCH_DIR/$_entry" "$_w"
     $SYNC
+    BW_ROLLED=1
     log "自动退回：$TXN（$COMP）"
     auto_alert "reboot loop after $COMP ship: back to the old version"
+}
+
+# ── 1209X-J1 global safe mode ────────────────────────────────────────────────
+# boot_watch only covers a promoted build under watch. This is the breaker for everything else
+# (core/lweb/phone/audio/CHILL dragging the device into a boot loop): 3 short-lived unasked
+# boots in a row → /data/luyaz/SAFE, and the luyaz-core/web/phone/audio/chill inits then start
+# nothing (their start_service returns at once while SAFE exists). dropbear, Tailscale and the
+# sentinel (screen owner, its own cross-boot count) are not touched; rc.local is not touched.
+# $SAFE_BOOTS: last 8 lines "<boot_id> <state>", state p = this boot has not proved itself (a
+# background `sleep` writes ok after SAFE_STABLE_SECS), ok = lived long enough, s = ended short
+# and counts, x = ended short but the next boot was asked for (planned mark, 1150/1152/1112,
+# 1155 cut-off protect, 1185 screen), w = ended short, boot_watch rolled a build back that boot.
+# Trailing run of s (x/w skipped, ok resets) ≥ SAFE_MAX → SAFE. The owner leaves SAFE by deleting
+# the file (tools/luyaz safe off). Malformed lines in $SAFE_BOOTS are ignored.
+
+# safe_write: stdin → $SAFE_BOOTS (temp → sync → mv → sync)
+safe_write() {
+    _st=$SAFE_BOOTS.rec-tmp
+    cat >"$_st" 2>/dev/null || {
+        rm -f "$_st"
+        log "！！写不上 $SAFE_BOOTS"
+        return 1
+    }
+    $SYNC
+    mv -f "$_st" "$SAFE_BOOTS" || return 1
+    $SYNC
+}
+
+# safe_enter <why>: write the SAFE mark (one line: time + why), forget the count
+safe_enter() {
+    _st=$SAFE_FILE.rec-tmp
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$1" >"$_st" 2>/dev/null || {
+        rm -f "$_st"
+        log "！！SAFE 标记写不上"
+        return 1
+    }
+    $SYNC
+    mv -f "$_st" "$SAFE_FILE" || return 1
+    $SYNC
+    rm -f "$SAFE_BOOTS"
+    log "进入 SAFE：$1（luyaz-core/web/phone/audio/chill 不起；删 $SAFE_FILE 退出）"
+}
+
+# safe_stable_mark <boot_id>: this boot lived long enough (called by the background sleeper)
+safe_stable_mark() {
+    case "$1" in '' | *[!0-9a-f-]*) return 0 ;; esac
+    [ -e "$SAFE_FILE" ] && return 0
+    grep -q "^$1 p\$" "$SAFE_BOOTS" 2>/dev/null || return 0
+    sed "s/^$1 p\$/$1 ok/" "$SAFE_BOOTS" 2>/dev/null | safe_write
+}
+
+safe_reason_exempt() {
+    case "$(sed -n "s/.*option reboot_reason_code '\([0-9]*\)'.*/\1/p" "$REASON_FILE" 2>/dev/null | head -n 1)" in
+        1155 | 1185) return 0 ;;
+    esac
+    return 1
+}
+
+safe_check() {
+    if [ -e "$SAFE_FILE" ]; then
+        log "SAFE 开着（$(head -n 1 "$SAFE_FILE" 2>/dev/null | cut -c1-120)）：Luya-Z 的服务不起"
+        rm -f "$SAFE_BOOTS"
+        return 0
+    fi
+    _now=$(tr -dc '0-9a-f-' <"$BOOT_ID_FILE" 2>/dev/null)
+    [ -n "$_now" ] || return 0
+    if [ -n "$BW_EXHAUSTED" ]; then
+        safe_enter "自动退回 $WATCH_MAX 个版本后开机循环还在"
+        return 0
+    fi
+    grep -qE "^$_now (p|s|x|w|ok)\$" "$SAFE_BOOTS" 2>/dev/null && return 0 # rc.local ran us twice in one boot
+    mkdir -p "$SAFE_DIR" 2>/dev/null || return 0
+    _sx=s
+    if [ -n "$BW_ROLLED" ]; then
+        _sx=w
+    elif boot_exempt || safe_reason_exempt; then
+        _sx=x
+    fi
+    # the last boot: still p = it never proved itself = short-lived; settle it with this boot's verdict
+    _sn=$(grep -E '^[0-9a-f-]+ (p|s|x|w|ok)$' "$SAFE_BOOTS" 2>/dev/null | tail -n 8 |
+        awk -v ex="$_sx" 'NF { l[++n] = $0 } END { for (i = 1; i <= n; i++) { if (i == n && l[i] ~ / p$/) sub(/ p$/, " " ex, l[i]); print l[i] } }')
+    _sc=$(printf '%s\n' "$_sn" |
+        awk 'NF { if ($2 == "ok") c = 0; else if ($2 == "s") c++ } END { print c + 0 }')
+    if [ "$_sc" -ge "$SAFE_MAX" ] 2>/dev/null; then
+        safe_enter "连续 $_sc 次开机不到 10 分钟就又重启（不是计划的）"
+        return 0
+    fi
+    { [ -n "$_sn" ] && printf '%s\n' "$_sn"; printf '%s p\n' "$_now"; } | tail -n 8 | safe_write || return 0
+    # tests (a fake root) do not start the sleeper unless they ask: U60R_BG=1
+    [ -n "$ROOT" ] && [ -z "$U60R_BG" ] && return 0
+    case "$SAFE_STABLE_SECS" in '' | *[!0-9]*) return 0 ;; esac
+    ( sleep "$SAFE_STABLE_SECS"; sh "$0" stable-mark "$_now" ) </dev/null >/dev/null 2>&1 &
+    return 0
 }
 
 # auto_records <why>: the quarantine line, then a manifest line saying what is live again, or
@@ -779,6 +889,46 @@ selftest() {
     t4 "v=3 的日志里有 luyaz-web 的 init → 一律不动" 3 check new
     t4 "v=5 检查中断电 → 新装的 luyaz-core init 删掉" 5 rolledback gone luyaz-core
     t4 "v=4 的日志里有 luyaz-core 的 init → 一律不动" 4 check new luyaz-core
+    # 1209X-J1: boots (id state) and SAFE
+    ts() { # ts <case> <boots file content or -> <reason code or -> <expect: SAFE|norm> <expect last state>
+        rm -rf "$_sb/root"
+        mkdir -p "$_sb/root/data/luyaz/safe" "$_sb/root/etc/config"
+        [ "$2" = - ] || printf '%s' "$2" >"$_sb/root/data/luyaz/safe/boots"
+        [ "$3" = - ] || printf "\toption reboot_reason_code '%s'\n" "$3" >"$_sb/root/etc/config/zwrt_zte_mc_tmp"
+        echo bbbb-cccc >"$_sb/boot"
+        (
+            export U60R_ROOT="$_sb/root" U60R_BOOT_ID="$_sb/boot"
+            unset U60R_DIR
+            sh "$SELF"
+        ) >/dev/null 2>&1
+        _got=norm
+        [ -e "$_sb/root/data/luyaz/SAFE" ] && _got=SAFE
+        _last=$(tail -n 1 "$_sb/root/data/luyaz/safe/boots" 2>/dev/null)
+        if [ "$_got" = "$4" ] && { [ "$5" = - ] || [ "$_last" = "bbbb-cccc $5" ]; }; then
+            _p=$((_p + 1))
+            echo "  ok   $1"
+        else
+            _f=$((_f + 1))
+            echo "  FAIL $1（$_got，最后一行 “$_last”）"
+        fi
+    }
+    ts "J1 前三次都短命 → SAFE" "a1 s${NL}a2 s${NL}a3 p${NL}" - SAFE -
+    ts "J1 前两次短命 → 不进，本次记 p" "a1 ok${NL}a2 s${NL}a3 p${NL}" - norm p
+    ts "J1 上次稳定过 → 计数清零" "a1 s${NL}a2 s${NL}a3 ok${NL}" - norm p
+    ts "J1 原因码 1150 → 上一次不计" "a1 s${NL}a2 s${NL}a3 p${NL}" 1150 norm p
+    ts "J1 原因码 1155 → 上一次不计" "a1 s${NL}a2 s${NL}a3 p${NL}" 1155 norm p
+    ts "J1 坏的 boots 文件 → 忽略、照常开机" "zzz!!${NL}  ${NL}a b c d${NL}" - norm p
+    ts "J1 没有 boots 文件 → 记第一行" - - norm p
+    rm -rf "$_sb/root"
+    mkdir -p "$_sb/root/data/luyaz"
+    echo "manual" >"$_sb/root/data/luyaz/SAFE"
+    echo bbbb-cccc >"$_sb/boot"
+    ( export U60R_ROOT="$_sb/root" U60R_BOOT_ID="$_sb/boot"; unset U60R_DIR; sh "$SELF" ) >/dev/null 2>&1
+    if [ -e "$_sb/root/data/luyaz/SAFE" ] && [ ! -e "$_sb/root/data/luyaz/safe/boots" ]; then
+        _p=$((_p + 1)); echo "  ok   J1 机主放的 SAFE → 保留，不记 boots"
+    else
+        _f=$((_f + 1)); echo "  FAIL J1 机主放的 SAFE"
+    fi
     rm -rf "$_sb"
     if [ $_f = 0 ]; then
         echo "selftest: PASS（$_p 项）"
@@ -792,18 +942,21 @@ case "$1" in
     selftest) selftest ;;
     formats) echo "1 2 3 4 5" ;;
     auto-watch) echo 1 ;;
+    safe-mode) echo 1 ;;
     tree-fp) tree_fp "$2" ;;
+    stable-mark) safe_stable_mark "$2" ;;
     '')
         RC_CHANGED=
         recover
         boot_watch
+        safe_check
         if [ -n "$RC_CHANGED" ]; then
             log "rc.local 已换回：返回 10，让正在跑的 rc.local 重新执行换回的那一份"
             exit 10
         fi
         ;;
     *)
-        echo "usage: $0 [selftest|formats|tree-fp <dir>]" >&2
+        echo "usage: $0 [selftest|formats|tree-fp <dir>|stable-mark <boot_id>]" >&2
         exit 2
         ;;
 esac

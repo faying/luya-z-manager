@@ -38,6 +38,7 @@ fn every_entry_kind_reads_as_a_sentence() {
                "params": {"set": {"wireless.main_2g.disabled": "1", "wireless.main_5g.disabled": "1"}, "reload": true},
                "result": "failed", "status": 502}),
         json!({"action": "usb.attach_mode", "source": "screen", "params": {"mode": "share"}, "result": "ok", "status": 200}),
+        json!({"action": "sms.send_raw", "source": "web", "params": {}, "result": "unknown"}),
     ];
     decorate(&mut e);
     // 「知道了」只记账，不单独成行
@@ -105,6 +106,15 @@ fn every_entry_kind_reads_as_a_sentence() {
             get(&e[9], "change_en")
         ),
         ("插线用法", "充电 + 上网", "charge + internet")
+    );
+    // 1207-S1: an SMS that may have gone out is not 「已改」
+    assert_eq!(
+        (
+            get(&e[10], "what_zh"),
+            get(&e[10], "result_zh"),
+            get(&e[10], "mark")
+        ),
+        ("短信", "结果未知", "warn")
     );
     for x in &e {
         for k in ["what_en", "change_en", "result_en", "source_en"] {

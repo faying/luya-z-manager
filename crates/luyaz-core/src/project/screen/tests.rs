@@ -841,6 +841,7 @@ fn logos_and_imsi() {
     assert_eq!(imsi_plmn("460131234567802"), Some((460, 13)));
     assert_eq!(operator_logo(460, 11), Some("china-telecom"));
     assert_eq!(operator_logo(311, 480), Some("verizon"));
+    assert_eq!(operator_logo(334, 3), Some("movistar"));
     assert_eq!(sim_logo(454, 12, "CMLink"), Some("cmlink"));
     assert_eq!(sim_logo(454, 12, ""), Some("cmhk"));
     assert_eq!(operator_logo(455, 1), Some("ctm"));

@@ -64,6 +64,11 @@ impl Clock {
         self.origin_unix + (self.origin.elapsed().as_secs_f64() * self.scale as f64) as i64
     }
 
+    /// Seconds that only go forward (never the wall clock), scaled like [`Clock::now`].
+    pub fn mono(&self) -> u64 {
+        (self.origin.elapsed().as_secs_f64() * self.scale as f64) as u64
+    }
+
     /// How many times faster than real time (1 on the device).
     pub fn scale(&self) -> u64 {
         self.scale
@@ -159,7 +164,7 @@ impl Compat {
         self.gate.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn ops(&self) -> std::sync::MutexGuard<'_, ni::Ops> {
+    pub(super) fn ops(&self) -> std::sync::MutexGuard<'_, ni::Ops> {
         self.net.ops.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -251,6 +256,8 @@ pub async fn register(State(c): State<Compat>, body: Bytes) -> Response {
     let c2 = c.clone();
     tokio::spawn(async move {
         let w = sess.writer();
+        // the owner's mode preference, before the manual search narrows it (C1)
+        super::manual_watch::record_real(&c2, &target).await;
         let before = ni::register_result_str(
             &c2.ubus("zte_nwinfo_api", "nwinfo_m_netselect_result", json!({}))
                 .await,
@@ -260,20 +267,22 @@ pub async fn register(State(c): State<Compat>, body: Bytes) -> Response {
             eprintln!("[compat] manual register call: {e} (guarding anyway)");
             c2.ops().guard.last_result = ni::clip(format!("调用出错：{e}"));
         }
-        guard_run(&c2, &w, &target, started, &before).await;
+        let kept = guard_run(&c2, &w, &target, started, &before).await;
         sess.close().await;
+        super::manual_watch::after(&c2, kept).await;
     });
     reply(202, json!({"ok": true, "guard": snapshot}))
 }
 
 /// Watch a manual register until the modem is on the target with data (keep it), or it clearly is
 /// not going to be (back to automatic). A "back to automatic" request is honoured at every step.
-async fn guard_run(c: &Compat, w: &Writer, target: &str, started: i64, before: &str) {
+async fn guard_run(c: &Compat, w: &Writer, target: &str, started: i64, before: &str) -> bool {
     loop {
         c.clock.sleep(GUARD_POLL).await;
         let cancel = std::mem::take(&mut c.ops().cancel);
         if cancel {
-            return revert_until_auto(c, w, "手动恢复自动").await;
+            revert_until_auto(c, w, "手动恢复自动").await;
+            return false;
         }
         let result = ni::register_result_str(
             &c.ubus("zte_nwinfo_api", "nwinfo_m_netselect_result", json!({}))
@@ -292,11 +301,15 @@ async fn guard_run(c: &Compat, w: &Writer, target: &str, started: i64, before: &
         };
         match ni::decide(target, &obs, c.clock.now() - started) {
             ni::Verdict::Wait => {}
-            ni::Verdict::Revert(why) => return revert_until_auto(c, w, why).await,
+            ni::Verdict::Revert(why) => {
+                revert_until_auto(c, w, why).await;
+                return false;
+            }
             ni::Verdict::Ok => {
                 // keep it only if the data call holds
                 if !ensure_data_up(c, w).await {
-                    return revert_until_auto(c, w, "已注册但数据没通").await;
+                    revert_until_auto(c, w, "已注册但数据没通").await;
+                    return false;
                 }
                 let cancelled = {
                     let mut o = c.ops();
@@ -312,10 +325,11 @@ async fn guard_run(c: &Compat, w: &Writer, target: &str, started: i64, before: &
                     cancel
                 };
                 if cancelled {
-                    return revert_until_auto(c, w, "手动恢复自动").await;
+                    revert_until_auto(c, w, "手动恢复自动").await;
+                    return false;
                 }
                 c.net.selected("manual", c.clock.now());
-                return;
+                return true;
             }
         }
     }
@@ -327,7 +341,7 @@ async fn selection_now(c: &Compat) -> Option<&'static str> {
 
 /// `AT+COPS=0` (through `/control`) until the modem reports automatic selection, then the data call
 /// back. Never gives up: every miss backs off 30 s … 5 min; the marker stays until it is confirmed.
-async fn revert_until_auto(c: &Compat, w: &Writer, why: &'static str) {
+pub(super) async fn revert_until_auto(c: &Compat, w: &Writer, why: &'static str) {
     {
         let mut o = c.ops();
         o.kind = ni::OpKind::Reverting;
@@ -456,7 +470,7 @@ async fn ensure_data_up(c: &Compat, w: &Writer) -> bool {
 }
 
 /// A session for a revert, best effort: back to automatic and redial go ahead without one.
-async fn revert_writer(c: &Compat, source: &'static str) -> (Writer, Option<Session>) {
+pub(super) async fn revert_writer(c: &Compat, source: &'static str) -> (Writer, Option<Session>) {
     match c.session(source).await {
         Ok(s) => (s.writer(), Some(s)),
         Err(r) => {
@@ -466,7 +480,7 @@ async fn revert_writer(c: &Compat, source: &'static str) -> (Writer, Option<Sess
     }
 }
 
-async fn close(s: Option<Session>) {
+pub(super) async fn close(s: Option<Session>) {
     if let Some(s) = s {
         s.close().await;
     }
@@ -511,6 +525,7 @@ pub async fn select_auto(State(c): State<Compat>) -> Response {
         let (w, s) = revert_writer(&c2, "screen").await;
         revert_until_auto(&c2, &w, "手动恢复自动").await;
         close(s).await;
+        super::manual_watch::after(&c2, false).await;
     });
     reply(202, json!({"ok": true, "data": snapshot}))
 }
@@ -520,7 +535,9 @@ pub async fn select_auto(State(c): State<Compat>) -> Response {
 pub async fn resume(c: Compat) {
     let text = match std::fs::read(c.path(GUARD_MARKER)) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return super::manual_watch::boot(&c).await;
+        }
         Err(e) => {
             eprintln!("[compat] marker unreadable ({e}), going back to automatic");
             String::new()
@@ -540,8 +557,9 @@ pub async fn resume(c: Compat) {
                 };
             }
             let (w, s) = revert_writer(&c, "guard").await;
-            guard_run(&c, &w, &target, started, "").await;
+            let kept = guard_run(&c, &w, &target, started, "").await;
             close(s).await;
+            super::manual_watch::after(&c, kept).await;
         }
         Some(ni::Marker::Redial) => {
             eprintln!("[compat] resuming the redial after back-to-automatic");
@@ -558,13 +576,16 @@ pub async fn resume(c: Compat) {
             let (w, s) = revert_writer(&c, "guard").await;
             let up = redial_until_up(&c, &w).await;
             close(s).await;
-            let mut o = c.ops();
-            o.guard.phase = "reverted";
-            if !up {
-                o.guard.set_reason(ni::Reason::auto_no_data(""));
+            {
+                let mut o = c.ops();
+                o.guard.phase = "reverted";
+                if !up {
+                    o.guard.set_reason(ni::Reason::auto_no_data(""));
+                }
+                o.guard.finished_at = c.clock.now();
+                o.kind = ni::OpKind::Idle;
             }
-            o.guard.finished_at = c.clock.now();
-            o.kind = ni::OpKind::Idle;
+            super::manual_watch::after(&c, false).await;
         }
         _ => {
             eprintln!("[compat] resuming back-to-automatic");
@@ -572,6 +593,7 @@ pub async fn resume(c: Compat) {
             let (w, s) = revert_writer(&c, "guard").await;
             revert_until_auto(&c, &w, "重启前没做完").await;
             close(s).await;
+            super::manual_watch::after(&c, false).await;
         }
     }
 }

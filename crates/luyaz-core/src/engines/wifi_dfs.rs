@@ -74,6 +74,7 @@ pub fn report() -> Value {
     json!({
         "want_5g": o.want_5g,
         "up": o.up,
+        "cac": o.cac,
         "channel": o.up.then_some(o.chan).flatten(),
         "width": o.up.then_some(o.width).flatten(),
         "on_dfs": on_dfs,
@@ -136,16 +137,45 @@ fn exists(p: &str) -> bool {
     std::path::Path::new(&crate::state::host_path(p)).exists()
 }
 
+/// The second radio as uci has it. A radio mode can put 6 or 2.4 GHz there.
+fn second_radio_is_5g() -> bool {
+    let mut m = luyaz_wifi::modes::Uci::new();
+    for o in ["hwmode", "band"] {
+        let key = format!("wireless.wifi1.{o}");
+        if let Some(v) = uci(&key) {
+            m.insert(key, v);
+        }
+    }
+    luyaz_wifi::modes::slot_band(&m, luyaz_wifi::modes::SLOT1) == luyaz_wifi::modes::Band::G5
+}
+
 fn look() {
+    if !second_radio_is_5g() {
+        let dropped = state().lock().is_ok_and(|mut s| {
+            s.obs = Obs::default();
+            s.auto = !exists(OFF_FLAG);
+            s.last = None;
+            let dropped = s.guard.stand_down();
+            if dropped {
+                save(&s.guard);
+            }
+            dropped
+        });
+        if dropped {
+            eprintln!("[wifi-dfs] the second radio is not on 5 GHz: dropped the remembered channel");
+        }
+        return;
+    }
     let get = |k: &str| uci(k).unwrap_or_default();
     let want_5g = get(luyaz_wifi::AP_5G) != "1"
         && get("wireless.wifi1.disabled") != "1"
         && get(luyaz_wifi::VENDOR_ONOFF) != "0";
-    let (up, chan, width) = if want_5g { dfs::observe_5g() } else { (false, None, None) };
+    let (up, cac, chan, width) = if want_5g { dfs::observe_5g() } else { (false, false, None, None) };
     let overridden = state().lock().is_ok_and(|s| s.guard.ov.is_some());
     let obs = Obs {
         want_5g,
         up,
+        cac,
         chan,
         width,
         // only needed to put an override back; `iw station dump` per AP otherwise is waste
@@ -198,6 +228,10 @@ fn act(a: Action, now: u64) {
             return;
         }
     };
+    // the radio mode may have changed while we waited for the lock
+    if !second_radio_is_5g() {
+        return;
+    }
     match a {
         Action::Fallback { htmode } => match dfs::fall_back(&host, &lk, &htmode, now) {
             Ok((ov, up)) => {

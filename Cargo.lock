@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "luyaz-core"
-version = "1.110.1"
+version = "1.135.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "luyaz-ui"
-version = "1.35.0"
+version = "1.42.5"
 dependencies = [
  "libc",
  "lvgl-sys",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "luyaz-web"
-version = "1.64.0"
+version = "1.77.6"
 dependencies = [
  "askama",
  "axum",
@@ -2121,9 +2121,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

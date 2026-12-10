@@ -14,7 +14,7 @@ setup() {
     printf 'sync    ALL        zte_topsw_devui\nsync    ALL        zte_topsw_wlan\n' >"$T/daemon.conf"
     echo "+8612300000000" >"$T/alerts/sms-to"
     # anonymous RPC tightened: session access says false for every factory/ADB method
-    for f in fac_open fac_close fac_reset fac_reboot fac_query_key adb_switch; do printf '{\n\t"access": false\n}\n' >"$T/acl-$f"; done
+    for f in fac_open fac_close fac_reset fac_reboot fac_query_key adb_switch adb_switch_no_login device_reset set_device_info device_restore_proc device_resest_backuprestore_proc; do printf '{\n\t"access": false\n}\n' >"$T/acl-$f"; done
     cat >"$T/bin/ubus" <<X
 #!/bin/sh
 case "\$2 \$3" in
@@ -48,10 +48,10 @@ X
     echo 0123456789abcdef0123456789abcdef >"$T/devid"
     chmod +x "$T"/bin/*
     export DOC_UBUS=$T/bin/ubus DOC_UCI=$T/bin/uci DOC_PS=$T/bin/ps DOC_WGET=$T/bin/wget DOC_RC=$T/rc \
-        DOC_INITD=$T/initd DOC_UPTIME=$T/uptime DOC_HEARTBEAT=$T/hb DOC_MARKER=$T/marker DOC_ALERTS=$T/alerts DOC_REGRESS_SMS_OFF=$T/regress-sms-off \
+        DOC_INITD=$T/initd DOC_UPTIME=$T/uptime DOC_HEARTBEAT=$T/hb DOC_MARKER=$T/marker DOC_ALERTS=$T/alerts DOC_REGRESS_SMS_OFF=$T/regress-sms-off DOC_SAFE=$T/safe \
         DOC_CRASH=$T/crash DOC_UID_STATE=$T/uid DOC_OVERLAY_RCD=$T/rcd DOC_HOSTS=$T/hosts DOC_CLOUD_DIR=$T/cloud DOC_CACHE_DIR=$T/cache DOC_FOTA_BUSY=$T/fota-busy DOC_DAEMON_CONF=$T/daemon.conf DOC_DATA=/ DOC_PROC=$T/proc \
         DOC_DATE=$T/bin/date DOC_DF=$T/bin/df DOC_UID_WANT=$T/uid.want DOC_CLOCK_OK=$T/clock-ok DOC_WALL_LAST=$T/wall.last \
         DOC_FP=$T/fp DOC_FP_CHANGED=$T/fp-changed DOC_TS_TUNING=$T/tuning.env DOC_DEVICE_ID=$T/devid \
         DOC_ESIM_DIR=$T/esim
-    export DOC_CHILL_TEMPLATE=$T/tpl DOC_CHILL_ENV=$T/chill.env
+    export DOC_CHILL_TEMPLATE=$T/tpl DOC_CHILL_ENV=$T/chill.env DOC_LAN_V6_FLAG=$T/lan-ipv6-off DOC_LAN_V6_SYS=$T/lanv6
 }

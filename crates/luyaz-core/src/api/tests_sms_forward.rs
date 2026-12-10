@@ -93,6 +93,10 @@ async fn u60d_forwards_with_writes_on() {
                         Ok(json!({"messages": []}))
                     }
                 }
+                // the firmware's answer to "did the send go out": done
+                ("zwrt_wms", "zwrt_wms_get_cmd_status") => {
+                    Ok(json!({"sms_cmd_status_result": 3}))
+                }
                 _ => Err("not faked".to_string()),
             };
             Box::pin(async move { r })
@@ -134,6 +138,33 @@ async fn u60d_forwards_with_writes_on() {
     .await;
     assert_eq!(st, 200, "{b}");
     assert_eq!(sends(&d)[1], ("web".to_string(), "+300".to_string()));
+
+    // roaming (the alert sender's flag): a phone rule does not send unless it says so
+    let flags = root.join("data/alerts");
+    fs::create_dir_all(&flags).unwrap();
+    fs::write(flags.join("roaming"), "").unwrap();
+    let (st, b) = call(
+        addr,
+        "POST",
+        "/api/sms/forward/test",
+        "X-U60-Source: web\r\n",
+        r#"{"destination":{"type":"sms","forward_number":"+400"}}"#,
+    )
+    .await;
+    assert_eq!(st, 502, "{b}");
+    assert!(b.to_string().contains("漫游中未转发"), "{b}");
+    assert_eq!(sends(&d).len(), 2, "nothing sent while roaming");
+    let (st, b) = call(
+        addr,
+        "POST",
+        "/api/sms/forward/test",
+        "X-U60-Source: web\r\n",
+        r#"{"destination":{"type":"sms","forward_number":"+500","allow_abroad":true}}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "{b}");
+    assert_eq!(sends(&d)[2], ("web".to_string(), "+500".to_string()));
+    fs::remove_file(flags.join("roaming")).unwrap();
 
     let _ = fs::remove_dir_all(&root);
 }

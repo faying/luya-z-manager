@@ -12,6 +12,8 @@
 //!   最近一次重载的确认结果（重载中为否；结果是「没法判断」时看重载报没报错）；没有在跟的重载（u60d 重启过、
 //!   或上一次没确认上）时当场看一眼（`luyaz_wifi::settled`）。不看蜂窝、不探测 DNS，SIM 记空（换卡不影响 Wi-Fi）。
 
+pub mod radio;
+
 use super::{
     apn::Vault,
     engine::WriteError,
@@ -47,6 +49,8 @@ pub struct WifiDev {
     handoff: Mutex<Option<(u64, luyaz_wifi::WifiLock)>>,
     next: AtomicU64,
     verify: Arc<Mutex<Verify>>,
+    /// A radio mode switch is running, or one was cut short and still has to be rolled back.
+    radio_busy: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn lock_path() -> String {
@@ -134,6 +138,7 @@ impl WifiDev {
             handoff: Mutex::new(None),
             next: AtomicU64::new(0),
             verify: Arc::new(Mutex::new(Verify::Idle)),
+            radio_busy: Arc::new(std::sync::atomic::AtomicBool::new(radio::unfinished())),
         }
     }
 

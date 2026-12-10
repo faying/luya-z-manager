@@ -810,12 +810,30 @@ struct FakeHost {
     frozen_summary: Mutex<Option<(u64, u64)>>,
     /// Direct `zwrt_wms` SMS reads answer from `rows` (NV store; SIM store empty).
     ubus_sms: AtomicBool,
-    /// Numbers whose send fails transiently (no hand-over).
+    /// Numbers the firmware refuses on the spot (`result` 2).
     down_numbers: Mutex<Vec<String>>,
+    /// Numbers whose ubus call errors out (a timeout: the SMS may have gone out), no hand-over.
+    timeout_numbers: Mutex<Vec<String>>,
+    /// Every `zte_libwms_send_sms` call, accepted or not.
+    vendor_calls: AtomicUsize,
+    /// What `zwrt_wms_get_cmd_status` answers, one per poll (the last repeats); none = 3.
+    cmd_status: Mutex<Option<Vec<i64>>>,
+    status_polls: AtomicUsize,
+    /// The card is roaming.
+    roaming: AtomicBool,
     alerts: Mutex<Vec<String>>,
+    /// `Host::screen` replaces every row's content with this when set.
+    screen_to: Mutex<Option<String>>,
 }
 
 impl Host for FakeHost {
+    fn screen(&self, items: &mut [Value]) {
+        if let Some(t) = self.screen_to.lock().unwrap().as_ref() {
+            for it in items {
+                it["content"] = json!(t);
+            }
+        }
+    }
     fn sms_summary(&self) -> Option<(u64, u64)> {
         if let Some(frozen) = *self.frozen_summary.lock().unwrap() {
             return Some(frozen);
@@ -831,6 +849,13 @@ impl Host for FakeHost {
         Ok(Page { items: v, has_more })
     }
     fn ubus_read(&self, obj: &str, method: &str, params: Option<&str>, _: bool) -> Result<Value, String> {
+        if (obj, method) == ("zwrt_wms", "zwrt_wms_get_cmd_status") {
+            assert_eq!(params, Some(r#"{"sms_cmd":4}"#));
+            let n = self.status_polls.fetch_add(1, Ordering::SeqCst);
+            let script = self.cmd_status.lock().unwrap();
+            let status = script.as_ref().map_or(3, |v| v[n.min(v.len() - 1)]);
+            return Ok(json!({"sms_cmd_status_result": status}));
+        }
         if self.ubus_sms.load(Ordering::SeqCst) && method == "zte_libwms_get_sms_data" {
             let q: Value = serde_json::from_str(params.unwrap()).unwrap();
             if q["mem_store"] != 1 {
@@ -847,7 +872,11 @@ impl Host for FakeHost {
     fn vendor(&self, _: &str, _: &str, params: Option<&str>) -> Result<Value, String> {
         let p: Value = serde_json::from_str(params.unwrap()).unwrap();
         let number = p["number"].as_str().unwrap().to_string();
+        self.vendor_calls.fetch_add(1, Ordering::SeqCst);
         if self.down_numbers.lock().unwrap().contains(&number) {
+            return Ok(json!({"result": 2}));
+        }
+        if self.timeout_numbers.lock().unwrap().contains(&number) {
             return Err("io: timed out".into());
         }
         if self.fail_numbers.lock().unwrap().contains(&number) {
@@ -880,6 +909,9 @@ impl Host for FakeHost {
     }
     fn hold(&self) -> bool {
         self.hold.load(Ordering::SeqCst)
+    }
+    fn roaming(&self) -> bool {
+        self.roaming.load(Ordering::SeqCst)
     }
 }
 
@@ -1268,4 +1300,300 @@ fn the_firmware_mms_placeholder_is_forwarded_as_a_notice() {
     assert_eq!(sms.unwrap().content, MMS_NOTICE);
     let (_, sms) = decode_item(&json!({"id": 6, "number": "99", "content": "multimedia information", "tag": 1}));
     assert_eq!(sms.unwrap().content, "multimedia information");
+}
+
+// ── 1204: S1 real HTTP status, S2 SMS-to-phone failures, S3 roaming, S4 sender decode ──
+
+/// A listener on 127.0.0.1 that answers every request with the next status of `codes` (the
+/// last repeats) and counts the requests. Real sockets, so the HTTP client really sees the code.
+fn http_server(codes: &[u16]) -> (String, Arc<AtomicUsize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (codes, counter) = (codes.to_vec(), hits.clone());
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { return };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            // headers, then as many body bytes as Content-Length says
+            loop {
+                let n = conn.read(&mut chunk).unwrap_or(0);
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_lowercase();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let want = text[..end]
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + want {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let i = counter.fetch_add(1, Ordering::SeqCst);
+            let code = codes[i.min(codes.len() - 1)];
+            let _ = write!(conn, "HTTP/1.1 {code} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    (url, hits)
+}
+
+fn one_rule(destination: Value) -> Value {
+    json!({"enabled": true, "rules": [{"id": 1, "name": "r1", "enabled": true,
+        "filter": {"type": "all"}, "destination": destination}]})
+}
+
+/// One SMS through one rule whose target answers `code`: the job as the queue saved it, and the
+/// requests the server saw after the first check and after a second one.
+fn http_job(name: &str, destination: impl Fn(&str) -> Value, code: u16) -> (queue::Job, usize, usize) {
+    let (url, hits) = http_server(&[code]);
+    let (fwd, host, d) = forwarder(name, Some(one_rule(destination(&url))), Some(json!({"last_forwarded_id": 10})));
+    host.rows.lock().unwrap().push(sms_row(11));
+    fwd.check(host.sms_summary());
+    let first = hits.load(Ordering::SeqCst);
+    fwd.check(host.sms_summary());
+    let job = queue_of(&d).jobs[0].clone();
+    let out = (job, first, hits.load(Ordering::SeqCst));
+    let _ = fs::remove_dir_all(&d);
+    out
+}
+
+fn webhook_to(url: &str) -> Value {
+    json!({"type": "webhook", "url": url})
+}
+
+/// 4xx is permanent: one request, `Failed`, tagged; the second check does not ask again.
+#[test]
+fn http_4xx_is_permanent_after_one_request() {
+    for code in [401u16, 404] {
+        let (job, first, total) = http_job(&format!("h{code}"), webhook_to, code);
+        assert_eq!(job.state, JobState::Failed, "{code}");
+        assert!(job.last_error.as_deref().unwrap().contains(send::PERMANENT), "{code}: {:?}", job.last_error);
+        assert!(job.last_error.as_deref().unwrap().contains(&code.to_string()));
+        assert_eq!((first, total), (1, 1), "{code}: requests");
+    }
+}
+
+/// 429 and 5xx are worth another go: `Pending`, one attempt, due in 30 s.
+#[test]
+fn http_429_and_5xx_retry_in_30_seconds() {
+    for code in [429u16, 500] {
+        let before = text::now_ts();
+        let (job, _, total) = http_job(&format!("h{code}"), webhook_to, code);
+        assert_eq!(job.state, JobState::Pending, "{code}");
+        assert_eq!(job.attempts, 1, "{code}");
+        assert!((before + 30..=before + 32).contains(&job.next_at), "{code}: next_at {} vs {before}", job.next_at);
+        assert!(!job.last_error.as_deref().unwrap().contains(send::PERMANENT), "{code}");
+        assert_eq!(total, 1, "{code}: backing off, not asked again at once");
+    }
+}
+
+#[test]
+fn http_200_is_sent() {
+    let (job, _, total) = http_job("h200", webhook_to, 200);
+    assert_eq!((job.state, total), (JobState::Sent, 1));
+}
+
+/// Every destination that talks HTTP reads the status the same way (Telegram's URL is fixed
+/// to the Bot API, but it goes through the same `post_json`).
+#[test]
+fn every_http_destination_sees_a_4xx_as_permanent() {
+    type Make = fn(&str) -> Value;
+    let dests: [(&str, Make); 4] = [
+        ("slack", |u| json!({"type": "slack", "webhook_url": u})),
+        ("discord", |u| json!({"type": "discord", "webhook_url": u})),
+        ("ntfy", |u| json!({"type": "ntfy", "url": u, "topic": "t"})),
+        ("put", |u| json!({"type": "webhook", "url": u, "method": "PUT"})),
+    ];
+    for (name, dest) in dests {
+        let (job, _, total) = http_job(&format!("hd-{name}"), dest, 403);
+        assert_eq!(job.state, JobState::Failed, "{name}");
+        assert!(job.last_error.as_deref().unwrap().contains(send::PERMANENT), "{name}: {:?}", job.last_error);
+        assert_eq!(total, 1, "{name}");
+    }
+}
+
+// S2
+
+fn sms_job(name: &str, setup: impl Fn(&FakeHost)) -> (Arc<SmsForwarder>, Arc<FakeHost>, PathBuf) {
+    let (fwd, host, d) = forwarder(name, Some(sms_rules(&["222"])), Some(json!({"last_forwarded_id": 10})));
+    setup(&host);
+    host.rows.lock().unwrap().push(sms_row(11));
+    fwd.check(host.sms_summary());
+    (fwd, host, d)
+}
+
+fn calls(host: &FakeHost) -> usize {
+    host.vendor_calls.load(Ordering::SeqCst)
+}
+
+/// A ubus error (timeout, broken link) may mean the SMS went out: one send, then Failed.
+#[test]
+fn vendor_error_is_permanent_and_never_resent() {
+    let (fwd, host, d) = sms_job("s2-timeout", |h| h.timeout_numbers.lock().unwrap().push("222".into()));
+    let job = queue_of(&d).jobs[0].clone();
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.last_error.unwrap();
+    assert!(err.contains("可能已发出") && err.contains(send::PERMANENT), "{err}");
+    fwd.queue.lock().unwrap().jobs[0].next_at = 0;
+    fwd.check(host.sms_summary());
+    assert_eq!(calls(&host), 1);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// The firmware refuses on the spot: one more try later, then Failed; two sends at most.
+#[test]
+fn firmware_refusal_is_tried_twice_at_most() {
+    let (fwd, host, d) = sms_job("s2-reject", |h| h.down_numbers.lock().unwrap().push("222".into()));
+    let job = queue_of(&d).jobs[0].clone();
+    assert_eq!((job.state, job.attempts), (JobState::Pending, 1));
+    assert!(!job.last_error.unwrap().contains(send::PERMANENT));
+    for _ in 0..3 {
+        fwd.queue.lock().unwrap().jobs[0].next_at = 0;
+        fwd.check(host.sms_summary());
+    }
+    let job = queue_of(&d).jobs[0].clone();
+    assert_eq!(job.state, JobState::Failed);
+    assert!(job.last_error.unwrap().contains(send::PERMANENT));
+    assert_eq!(calls(&host), 2);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Taken, then the command status says what became of it.
+#[test]
+fn accepted_send_is_judged_by_the_command_status() {
+    // 1 (working) a while, then 3
+    let (_, host, d) = sms_job("s2-done", |h| *h.cmd_status.lock().unwrap() = Some(vec![1, 1, 3]));
+    assert_eq!(queue_of(&d).jobs[0].state, JobState::Sent);
+    assert_eq!(host.status_polls.load(Ordering::SeqCst), 3);
+    let _ = fs::remove_dir_all(&d);
+
+    // 2 = failed: not sent again
+    let (fwd, host, d) = sms_job("s2-failed", |h| *h.cmd_status.lock().unwrap() = Some(vec![1, 2]));
+    let job = queue_of(&d).jobs[0].clone();
+    assert_eq!(job.state, JobState::Failed);
+    assert!(job.last_error.unwrap().contains(send::PERMANENT));
+    fwd.queue.lock().unwrap().jobs[0].next_at = 0;
+    fwd.check(host.sms_summary());
+    assert_eq!(calls(&host), 1);
+    let _ = fs::remove_dir_all(&d);
+
+    // never an answer: 20 looks, 500 ms apart, then "result unknown", still not sent again
+    let (fwd, host, d) = sms_job("s2-unknown", |h| *h.cmd_status.lock().unwrap() = Some(vec![1]));
+    assert_eq!(host.status_polls.load(Ordering::SeqCst), 20);
+    let job = queue_of(&d).jobs[0].clone();
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.last_error.unwrap();
+    assert!(err.contains("已交给固件，结果未知") && err.contains(send::PERMANENT), "{err}");
+    fwd.queue.lock().unwrap().jobs[0].next_at = 0;
+    fwd.check(host.sms_summary());
+    assert_eq!(calls(&host), 1);
+    let _ = fs::remove_dir_all(&d);
+}
+
+// S3
+
+fn roaming_rules(allow: bool) -> Value {
+    one_rule(json!({"type": "sms", "forward_number": "222", "allow_abroad": allow}))
+}
+
+fn roaming_run(allow: bool, roaming: bool) -> (queue::Job, usize, PathBuf) {
+    let (fwd, host, d) = forwarder(&format!("s3-{allow}-{roaming}"), Some(roaming_rules(allow)), Some(json!({"last_forwarded_id": 10})));
+    host.roaming.store(roaming, Ordering::SeqCst);
+    host.rows.lock().unwrap().push(sms_row(11));
+    fwd.check(host.sms_summary());
+    fwd.check(host.sms_summary());
+    (queue_of(&d).jobs[0].clone(), calls(&host), d)
+}
+
+#[test]
+fn roaming_without_the_switch_ends_the_job_unsent() {
+    let (job, vendor, d) = roaming_run(false, true);
+    assert_eq!(vendor, 0, "no send call at all");
+    assert_eq!((job.state, job.attempts), (JobState::Failed, 0), "ended, not pending");
+    assert!(job.last_error.unwrap().contains("漫游中未转发"));
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn roaming_with_the_switch_or_at_home_sends() {
+    for (allow, roaming) in [(true, true), (false, false), (true, false)] {
+        let (job, vendor, d) = roaming_run(allow, roaming);
+        assert_eq!((job.state, vendor), (JobState::Sent, 1), "allow={allow} roaming={roaming}");
+        let _ = fs::remove_dir_all(&d);
+    }
+}
+
+/// The switch is about phones: an HTTP rule behaves the same in all four combinations.
+#[test]
+fn roaming_does_not_touch_http_rules() {
+    for roaming in [false, true] {
+        let (url, hits) = http_server(&[200]);
+        let (fwd, host, d) = forwarder("s3-http", Some(one_rule(webhook_to(&url))), Some(json!({"last_forwarded_id": 10})));
+        host.roaming.store(roaming, Ordering::SeqCst);
+        host.rows.lock().unwrap().push(sms_row(11));
+        fwd.check(host.sms_summary());
+        assert_eq!(queue_of(&d).jobs[0].state, JobState::Sent, "roaming={roaming}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+}
+
+/// Old config files have no switch (off); the switch is only written when on.
+#[test]
+fn allow_abroad_defaults_off_and_round_trips() {
+    let old: model::SmsForwardConfig = serde_json::from_value(roaming_rules(false)).unwrap();
+    let old_json = serde_json::to_value(&old).unwrap();
+    assert!(old_json["rules"][0]["destination"].get("allow_abroad").is_none(), "{old_json}");
+    let bare: model::SmsForwardConfig = serde_json::from_value(one_rule(json!({"type": "sms", "forward_number": "1"}))).unwrap();
+    assert!(matches!(bare.rules[0].destination, ForwardDestination::Sms { allow_abroad: false, .. }));
+    let on: model::SmsForwardConfig = serde_json::from_value(roaming_rules(true)).unwrap();
+    assert_eq!(serde_json::to_value(&on).unwrap()["rules"][0]["destination"]["allow_abroad"], true);
+}
+
+// S4
+
+fn sender_of(raw: &str) -> String {
+    decode_item(&json!({"id": 1, "number": raw, "content": "0041", "tag": 0, "date": ""})).1.unwrap().sender
+}
+
+/// Plain digit numbers that happen to look like UCS-2 stay as they are; real UCS-2 senders
+/// still decode.
+#[test]
+fn digit_senders_are_not_decoded_as_ucs2() {
+    for plain in ["106930588888", "1069032822090182", "106930588888001", "10086", "1008"] {
+        assert_eq!(sender_of(plain), plain);
+    }
+    assert_eq!(sender_of(&text::encode_ucs2_hex("1008")), "1008");
+    assert_eq!(text::encode_ucs2_hex("1008"), "0031003000300038");
+    assert_eq!(sender_of("0031003000300038"), "1008");
+    assert_eq!(sender_of(&text::encode_ucs2_hex("+8613800138000")), "+8613800138000");
+    assert_eq!(sender_of(&text::encode_ucs2_hex("APPLE")), "APPLE");
+    // a non-ASCII name cannot be told from a long digit number: left as the firmware gave it
+    let cjk = text::encode_ucs2_hex("中国移动");
+    assert_eq!(sender_of(&cjk), cjk);
+}
+
+/// The body path does not change: 12 hex digits of body are still text.
+#[test]
+fn body_still_decodes_as_ucs2() {
+    let (_, m) = decode_item(&json!({"id": 1, "number": "10086", "content": "4F60597D", "tag": 0, "date": ""}));
+    assert_eq!(m.unwrap().content, "你好");
+}
+
+#[test]
+fn direct_read_goes_through_host_screen() {
+    let h = FakeHost::default();
+    h.ubus_sms.store(true, Ordering::SeqCst);
+    *h.rows.lock().unwrap() = vec![json!({"id":"5","number":"10086","content":"LZ WHERE 1234","tag":"1","date":"d"})];
+    let raw = list_after_screened(&h, 0, 50).unwrap();
+    assert_eq!(raw.items[0]["content"], "LZ WHERE 1234");
+    *h.screen_to.lock().unwrap() = Some("LZ WHERE [PIN 错误]".into());
+    let masked = list_after_screened(&h, 0, 50).unwrap();
+    assert_eq!(masked.items[0]["content"], "LZ WHERE [PIN 错误]");
 }

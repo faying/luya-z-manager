@@ -14,6 +14,12 @@
 {% if v.retry %}<div class="nd-status__actions"><button type="button" class="nd-btn nd-btn--secondary nd-btn--sm" data-on:click="@post('/router/wifi/refresh')">{{ v.l.pick("Retry", "重试") }}</button></div>{% endif %}
 </section></div>
 <!--leaf-->
+<div id="wf-mode">{% if let Some(r) = v.radio %}<section aria-labelledby="wf-m-t"><h2 id="wf-m-t" class="nd-group-title">{{ v.l.pick("Radio mode", "射频工作模式") }}</h2><div class="nd-group{% if v.stale %} nd-stale{% endif %} grid gap-3 p-4" data-signals="{{ r.sigs }}">
+<label class="grid gap-1"><span class="nd-aux">{{ v.l.pick("Now:", "现在：") }} {{ r.name }}</span><select class="nd-field" data-bind="_rm" aria-label="{{ v.l.pick("Radio mode", "射频工作模式") }}">{% if r.cur == "custom" %}<option value="custom" selected disabled>{{ r.name }}</option>{% endif %}{% for c in r.choices.iter() %}<option value="{{ c.id }}"{% if c.sel %} selected{% endif %}{% if !c.ok %} disabled{% endif %}>{{ c.label }}</option>{% endfor %}</select></label>
+<p class="nd-aux">{{ v.l.pick("MLO modes: not verified on this device yet (one try with the factory Wi-Fi software did not bring the second link up), so they can't be picked.", "MLO 两种模式尚未验证：用原厂 Wi-Fi 软件试过一次，第二条链路没起来，暂时不能选。") }}</p>
+<div><button type="button" class="nd-btn nd-btn--secondary" data-on:click="@post('/router/wifi/radio/ask', {filterSignals: {include: /^_rm$/, exclude: /(?!)/}})">{{ v.l.pick("Switch mode", "切换模式") }}</button></div>
+</div></section>{% endif %}</div>
+<!--leaf-->
 <div id="wf-guest">{% if let Some((ssid, on)) = v.guest %}<div class="nd-group"><a class="nd-row nd-row--two" href="/router/wifi-guest"><span class="nd-row__text"><span class="nd-row__label">{{ v.l.pick("Guest Wi-Fi", "访客 Wi-Fi") }}</span>{% if !ssid.is_empty() %}<span class="nd-row__sub block nd-mono" data-data>{{ ssid }}</span>{% endif %}</span><span class="nd-row__value">{{ on }}</span>{{ crate::shell::icon("CaretRight", false, 16, "nd-row__chev")|safe }}</a></div>{% endif %}</div>
 <!--leaf-->
 <div id="wf-global" class="nd-group{% if v.stale %} nd-stale{% endif %}">{% if v.global.is_empty() %}<div class="nd-row"><span class="nd-row__value">—</span></div>{% else %}{% call rows(v.global, v.stale) %}{% endcall %}{% endif %}</div>

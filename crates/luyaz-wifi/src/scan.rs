@@ -28,6 +28,7 @@
 //! One scan at a time in a process: the engine's
 //! tick and the web's `GET /api/scenario/scan` would otherwise both add and remove `scen-scan0`.
 
+use std::collections::HashSet;
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -294,9 +295,84 @@ pub fn scan() -> Result<Vec<Network>, String> {
     result
 }
 
+/// Only the fields needed for an on-demand location lookup leave the device.
+pub fn location_access_points() -> Result<Vec<Value>, String> {
+    let mut own = interface_addresses()?;
+    let networks = scan()?;
+    own.extend(interface_addresses()?);
+    Ok(location_candidates(networks, &own))
+}
+
+fn interface_addresses() -> Result<HashSet<String>, String> {
+    Ok(run("iw", &["dev"])?
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("addr "))
+        .map(|address| address.trim().to_ascii_lowercase())
+        .collect())
+}
+
+fn location_candidates(mut networks: Vec<Network>, own: &HashSet<String>) -> Vec<Value> {
+    let mut radios = HashSet::new();
+    networks.sort_by(|a, b| b.signal.total_cmp(&a.signal));
+    networks
+        .into_iter()
+        .filter_map(|network| {
+            let mac = network.bssid.to_ascii_lowercase();
+            let valid_mac = mac.len() == 17 && mac.bytes().enumerate().all(|(i, c)| {
+                if i % 3 == 2 { c == b':' } else { c.is_ascii_hexdigit() }
+            });
+            if !valid_mac {
+                return None;
+            }
+            let first = u8::from_str_radix(&mac[..2], 16).ok()?;
+            let name = network.ssid.trim().to_ascii_lowercase();
+            if mac == "00:00:00:00:00:00"
+                || first & 3 != 0
+                || own.contains(&mac)
+                || name.ends_with("_nomap")
+                || name.ends_with("_optout")
+                || name.contains("iphone")
+                || name.contains("inflight")
+                || name.contains("mobile hotspot")
+                || name.contains("personal hotspot")
+                || !(-100.0..=0.0).contains(&network.signal)
+                || !radios.insert(mac[..14].to_owned())
+            {
+                return None;
+            }
+            Some(json!({"macAddress": mac, "signalStrength": network.signal.round() as i32}))
+        })
+        .take(10)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn location_only_keeps_minimized_distinct_public_access_points() {
+        let mk = |bssid: &str, ssid: &str, signal: f64| Network {
+            bssid: bssid.into(),
+            ssid: ssid.into(),
+            signal,
+        };
+        let own = HashSet::from(["14:00:5e:00:53:00".into()]);
+        let candidates = location_candidates(vec![
+            mk("14:00:5e:00:53:00", "This device", -10.0),
+            mk("02:00:00:00:00:01", "Random MAC", -11.0),
+            mk("14:00:5e:00:53:01", "Private_NOMAP", -12.0),
+            mk("24:00:5e:00:53:01", "Phone mobile hotspot", -13.0),
+            mk("00:00:00:00:00:00", "Unknown", -14.0),
+            mk("34:00:5e:00:53:01", "Fixed AP", -64.0),
+            mk("34:00:5E:00:53:02", "Fixed AP other band", -39.0),
+            mk("44:00:5e:00:53:01", "Second AP", -53.0),
+        ], &own);
+        assert_eq!(candidates, vec![
+            json!({"macAddress":"34:00:5e:00:53:02", "signalStrength":-39}),
+            json!({"macAddress":"44:00:5e:00:53:01", "signalStrength":-53}),
+        ]);
+    }
 
     // Shaped like real `iw dev scan` output, including the two shapes that
     // broke naive parsers: a hidden network with an empty SSID, and an SSID

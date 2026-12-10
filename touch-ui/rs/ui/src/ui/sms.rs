@@ -49,8 +49,6 @@ pub struct Sms {
     smsd_del_btn: Obj,
     smsd_del_lbl: Obj,
     smsd_del_arm: u32,
-    /// The current press already fired its long press: its own release click is not a tap.
-    lp_fired: bool,
     // 健康与告警
     al_scroll: Obj,
     al_body: Obj,
@@ -101,23 +99,20 @@ pub fn utf8_prefix(src: &str, cap: usize) -> &str {
     &src[..n]
 }
 
-unsafe extern "C" fn sms_row_click_cb(e: *mut sys::lv_event_t) {
-    // SAFETY: LVGL's event
-    let i = unsafe { lv::event_user(e) };
+impl Ui {
+    /// SMS row i (the render harness presses it).
+    pub fn sms_row(&self, i: usize) -> Obj {
+        self.sms.row[i]
+    }
+}
+
+fn sms_row_tap(i: usize) {
     super::with(|u| u.sms_row_click(i));
 }
 
-unsafe extern "C" fn sms_row_longpress_cb(e: *mut sys::lv_event_t) {
-    // SAFETY: LVGL's event
-    let i = unsafe { lv::event_user(e) };
-    super::with(|u| {
-        u.sms.lp_fired = true;
-        u.sms_delete_arm(i);
-    });
-}
-
-unsafe extern "C" fn sms_row_pressed_cb(_e: *mut sys::lv_event_t) {
-    super::with(|u| u.sms.lp_fired = false);
+/// A long press arms the row (kit::long_press: its release is not a tap).
+fn sms_row_long(i: usize) {
+    super::with(|u| u.sms_delete_arm(i));
 }
 
 unsafe extern "C" fn sms_allread_cb(_e: *mut sys::lv_event_t) {
@@ -201,9 +196,7 @@ impl Ui {
         for i in 0..SMS_MAX_ROWS {
             s.row_id[i] = -1;
             let c = kit::bx(s.list, 0, i as i32 * SMS_ROW_H, CARD_W, SMS_ROW_H, th.card, 0);
-            kit::tappable(c, Some(sms_row_click_cb), i);
-            c.add_event_cb(sms_row_longpress_cb, lv::LV_EVENT_LONG_PRESSED, i);
-            c.add_event_cb(sms_row_pressed_cb, lv::LV_EVENT_PRESSED, i);
+            kit::long_press(c, sms_row_tap, sms_row_long, i);
             s.row[i] = c;
             if i > 0 {
                 kit::sep(c, 0);
@@ -362,11 +355,6 @@ impl Ui {
     }
 
     fn sms_row_click(&mut self, i: usize) {
-        // LVGL still sends CLICKED when a long press is released: holding past the
-        // debounce must not turn the arming press into the delete
-        if std::mem::take(&mut self.sms.lp_fired) {
-            return;
-        }
         if self.sms_delete_tap(i) {
             return; // second tap on an armed row: deleted
         }

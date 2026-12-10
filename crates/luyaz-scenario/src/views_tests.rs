@@ -151,9 +151,9 @@ fn factory_names_get_english_and_renamed_ones_do_not() {
     let list = picker_list_en(&cfg);
     let en: Vec<(&str, &str)> =
         list.iter().map(|s| (s["id"].as_str().unwrap(), s["name_en"].as_str().unwrap_or("-"))).collect();
-    assert_eq!(en, vec![("home", "Home"), (AWAY_ID, "Away"), ("abroad", "Abroad")]);
+    assert_eq!(en, vec![("home", "Home"), (AWAY_ID, "Away"), ("abroad", "Abroad"), ("abroad_direct", "Abroad · all direct")]);
     assert_eq!(picker_list(&cfg)[0]["name"], "在家", "the Chinese name is unchanged");
-    assert_eq!(names_en(&cfg), json!({"home": "Home", "away": "Away", "abroad": "Abroad"}));
+    assert_eq!(names_en(&cfg), json!({"home": "Home", "away": "Away", "abroad": "Abroad", "abroad_direct": "Abroad · all direct"}));
 
     // 2. Renamed by the owner: their name in both languages, no name_en.
     let mut renamed = template();
@@ -162,13 +162,13 @@ fn factory_names_get_english_and_renamed_ones_do_not() {
     let list = picker_list_en(&renamed);
     assert!(list[0]["name_en"].is_null() && list[1]["name_en"].is_null());
     assert_eq!(list[2]["name_en"], "Abroad");
-    assert_eq!(names_en(&renamed), json!({"abroad": "Abroad"}));
+    assert_eq!(names_en(&renamed), json!({"abroad": "Abroad", "abroad_direct": "Abroad · all direct"}));
 
     // 3. A scenario of the owner's that happens to be called 在家 is not
     //    the built-in one.
     let mut own = template();
     own.scenarios.push(Scenario { name: "在家".into(), ..mcc_scenario("office", &["440"]) });
-    assert!(picker_list_en(&own)[3]["name_en"].is_null());
+    assert!(picker_list_en(&own)[4]["name_en"].is_null());
 
     // Never saved: the stored configuration carries no English.
     let saved = serde_json::to_string(&template()).unwrap();
@@ -181,14 +181,19 @@ fn list_before_l2(cfg: &Config) -> Vec<Value> {
     cfg.scenarios
         .iter()
         .map(|s| {
-            json!({
+            let mut o = json!({
                 "id": s.id,
                 "name": s.name,
                 "wifi_off": s.inhibit_sleep,
                 "abroad": is_abroad(s),
                 "when": describe_detect(&s.detect, &cfg.home_mcc),
                 "does": describe_actions(s),
-            })
+            });
+            // added with 纯出国: said only for a manual scenario
+            if matches!(s.detect, Detect::Manual) {
+                o["manual"] = json!(true);
+            }
+            o
         })
         .collect()
 }
@@ -198,7 +203,7 @@ fn scene_list_is_byte_for_byte_what_it_was() {
     let t = template();
     let abroad_does = "开 Wi-Fi · CHILL 改成直连";
     let want = format!(
-        r#"[{{"abroad":false,"does":"关 Wi-Fi · 不休眠，Tailscale 一直连得上","id":"home","name":"在家","when":"还没设家里的 Wi-Fi，不会自动进入","wifi_off":true}},{{"abroad":false,"does":"开 Wi-Fi","id":"away","name":"外出","when":"其他情景都不符合时（默认）","wifi_off":false}},{{"abroad":true,"does":"{abroad_does}","id":"abroad","name":"国外","when":"插的不是中国的卡时（当地卡、境外 eSIM）","wifi_off":false}}]"#
+        r#"[{{"abroad":false,"does":"关 Wi-Fi · 不休眠，Tailscale 一直连得上","id":"home","name":"在家","when":"还没设家里的 Wi-Fi，不会自动进入","wifi_off":true}},{{"abroad":false,"does":"开 Wi-Fi","id":"away","name":"外出","when":"其他情景都不符合时（默认）","wifi_off":false}},{{"abroad":true,"does":"{abroad_does}","id":"abroad","name":"国外","when":"插的不是中国的卡时（当地卡、境外 eSIM）","wifi_off":false}},{{"abroad":true,"does":"开 Wi-Fi · CHILL 改成直连 · AI 只挡不支援地区 · 关 CHILL","id":"abroad_direct","manual":true,"name":"纯出国","when":"手动选，只在国外才能选；回国自动退出","wifi_off":false}}]"#
     );
     assert_eq!(serde_json::to_string(&picker_list(&t)).unwrap(), want);
     let cfg = Config { scenarios: every_kind_scenarios(), ..template() };

@@ -1152,3 +1152,37 @@ fn old_clients_see_the_old_fields_unchanged() {
     assert_eq!(p["connections"], 6);
     assert!(p["stage"].is_null());
 }
+
+/// Idle secondary carriers come up a second into a download: the verdict counts the carriers
+/// seen under load when there are more of them; the admission reading itself stays as read.
+#[test]
+fn carriers_seen_under_load_count_in_the_verdict() {
+    let start = Radio {
+        sinr_db: Some(12.0),
+        band: Some("n78".into()),
+        ca: Some(1),
+    };
+    let mut p = SpeedTestProgress::idle();
+    assert_eq!(p.radio_for_verdict(Some(&start)).unwrap().ca, Some(1));
+    p.note_loaded_ca(Some(3));
+    assert_eq!(p.radio_for_verdict(Some(&start)).unwrap().ca, Some(3));
+    assert_eq!(p.radio_for_verdict(None), None, "no admission reading: no radio row");
+    p.note_loaded_ca(Some(0));
+    assert_eq!(p.ca_loaded, None, "0 is no reading");
+    let more = Radio { ca: Some(4), ..start.clone() };
+    p.note_loaded_ca(Some(2));
+    assert_eq!(p.radio_for_verdict(Some(&more)).unwrap().ca, Some(4), "never lowered");
+    let j = serde_json::to_value(&p).unwrap();
+    assert_eq!(j["ca_loaded"], 2);
+    p.note_loaded_ca(None);
+    assert!(serde_json::to_value(&p).unwrap().get("ca_loaded").is_none());
+}
+
+#[test]
+fn a_loaded_carrier_read_counts_only_when_newer_than_the_download_start() {
+    use crate::runner::loaded_is_new;
+    assert!(!loaded_is_new(Some(7), Some(7)), "the same reading as at the start");
+    assert!(loaded_is_new(Some(7), Some(8)));
+    assert!(!loaded_is_new(Some(7), None), "stale now: wait");
+    assert!(loaded_is_new(None, None), "a host without revisions: first read");
+}

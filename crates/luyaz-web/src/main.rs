@@ -62,6 +62,7 @@ mod home;
 mod home_dual;
 mod dual_switches;
 mod scenario;
+mod location;
 mod settings;
 mod tailscale;
 mod at_term;
@@ -86,11 +87,13 @@ mod status_block;
 mod topbar;
 mod battery_history;
 mod trends;
+mod passport;
 mod usage;
 mod usb;
 mod view;
 mod wifi_guest;
 mod wifi_main;
+mod wifi_radio;
 mod write;
 
 use std::sync::Arc;
@@ -139,7 +142,7 @@ enum Cmd {
         #[arg(
             long,
             env = "LUYAZ_WEB_PAGES",
-            default_value = "/signal,/charts,/functions,/system,/trends,/clients,/tools/speedtest,/tools/speedtest/ladder,/router/signal-detect,/tools/diagnose,/device-info,/router/qci,/tools/cpu,/sms,/sms/compose,/changes,/usb,/bandlock,/router/celllock,/router/apn,/router/network-mode,/router/mobile-network,/router/qos,/router/vpn,/router/telemetry,/router/firewall,/router/lan,/router/wifi,/router/wifi-guest,/alerts,/sms/forward,/scheduler,/router/esim,/health,/settings,/config,/,/services/tailscale,/services/chill,/router/scenario,/router/device,/tools/enable-adb,/tools/agent,/router/sim,/router/dualsim,/router/stc,/router/stk,/tools/at,/tools/processes,/router/dns,/usage"
+            default_value = "/signal,/charts,/functions,/system,/trends,/clients,/tools/speedtest,/tools/speedtest/ladder,/router/signal-detect,/tools/diagnose,/tools/location,/device-info,/router/qci,/tools/cpu,/sms,/sms/compose,/changes,/usb,/bandlock,/router/celllock,/router/apn,/router/network-mode,/router/mobile-network,/router/qos,/router/vpn,/router/telemetry,/router/firewall,/router/lan,/router/wifi,/router/wifi-guest,/alerts,/sms/forward,/scheduler,/router/esim,/health,/settings,/config,/,/services/tailscale,/services/chill,/router/scenario,/router/device,/tools/enable-adb,/tools/agent,/router/sim,/router/dualsim,/router/stc,/router/stk,/tools/at,/tools/processes,/router/dns,/usage,/passport"
         )]
         pages: String,
         /// Operator logo files (`<slug>.svg`/`.png`). Trademarks: read from disk, never embedded.
@@ -245,6 +248,8 @@ pub fn app(
         .route("/roam/set", post(pages::roam_set))
         .route("/trends", get(trends::page))
         .route(usage::PATH, get(usage::page))
+        .route(passport::PATH, get(passport::page))
+        .route("/passport/body", get(passport::body))
         .route("/trends/events", get(trends::events))
         .route("/clients", get(clients::page))
         .route("/clients/events", get(clients::events))
@@ -425,6 +430,7 @@ pub fn app(
         .merge(home::routes())
         .merge(tailscale::routes())
         .merge(scenario::routes())
+        .merge(location::routes())
         .merge(chill_page::routes())
         .merge(chill_proxy::routes())
         .merge(agent_api::routes())

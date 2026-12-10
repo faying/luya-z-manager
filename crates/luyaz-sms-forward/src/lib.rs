@@ -95,6 +95,15 @@ pub trait Host: Send + Sync + 'static {
     fn hold(&self) -> bool {
         false
     }
+    /// The card is roaming (the alert sender's `roaming` / `abroad` flags, the same judgement
+    /// as the alert SMS): an SMS to a phone is billed internationally.
+    fn roaming(&self) -> bool {
+        false
+    }
+    /// Rows read straight from ubus (no core in between) pass through here before anything
+    /// reads them: the host masks what core's `sms.list_after` would mask (Lost & Found
+    /// `LZ <word> <pin>` commands). Default: unchanged.
+    fn screen(&self, _items: &mut [Value]) {}
 }
 /// The state file: how far forwarding got, what it did, and what it is waiting on.
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -709,7 +718,7 @@ impl SmsForwarder {
         };
         let (from, since) = position();
         let mut direct =
-            |after: u64, limit: u64| list_after_direct(after, limit, &mut |store, page| ubus_sms_page(host, store, page));
+            |after: u64, limit: u64| list_after_screened(host, after, limit);
         match recorded_pass(host, "direct", from, since, top, &mut direct, &mut forward, &mut commit) {
             Err(e) => eprintln!("[sms_forward] failed to read SMS after id {from}: {e}"),
             Ok(0) => {}
@@ -832,7 +841,7 @@ impl SmsForwarder {
             let page = if via_core {
                 host.list_after(after, LIST_PAGE)
             } else {
-                list_after_direct(after, LIST_PAGE, &mut |store, page| ubus_sms_page(host, store, page))
+                list_after_screened(host, after, LIST_PAGE)
             };
             let page = match page {
                 Ok(p) => p,
@@ -933,6 +942,8 @@ impl SmsForwarder {
             None => Err(format!("rule {rule_id} removed {}", send::PERMANENT)),
             Some(r) => forward_to(&*self.host, &r.destination, &msg, agent),
         };
+        // the firmware refused on the spot: one more try later (two sends at most), then it ends
+        let result = result.map_err(|e| if e.contains(send::REFUSED) && job.attempts >= 1 { format!("{e} {}", send::PERMANENT) } else { e });
         let dest = rule.map_or("removed", |r| destination_type_name(&r.destination));
         let now = now_ts();
         let finished = {
@@ -1181,7 +1192,7 @@ fn decode_item(item: &Value) -> (u64, Option<DecodedSms>) {
         .or_else(|| item["sms_time"].as_str())
         .unwrap_or("")
         .to_string();
-    let sender = if is_ucs2_hex(sender_raw) { decode_ucs2_hex(sender_raw) } else { sender_raw.to_string() };
+    let sender = text::decode_sender(sender_raw);
     let content = text::readable(if is_ucs2_hex(content_raw) { decode_ucs2_hex(content_raw) } else { content_raw.to_string() });
     (id, Some(DecodedSms { id, sender, content, date, late_secs: None }))
 }
@@ -1368,6 +1379,13 @@ fn list_after_direct(
     }
     let has_more = found.len() as u64 > limit;
     Ok(Page { items: found.into_values().take(limit as usize).collect(), has_more })
+}
+
+/// [`list_after_direct`] with the host's screening applied to the rows (see [`Host::screen`]).
+fn list_after_screened(host: &dyn Host, after: u64, limit: u64) -> Result<Page, String> {
+    let mut page = list_after_direct(after, limit, &mut |store, p| ubus_sms_page(host, store, p))?;
+    host.screen(&mut page.items);
+    Ok(page)
 }
 
 /// One `zte_libwms_get_sms_data` read of one store (NV = 1, SIM = 0); `tags` 10 = every kind,

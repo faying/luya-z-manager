@@ -23,6 +23,8 @@ DIR=/data/chill
 PROG=$DIR/chill.sh
 
 start_service() {
+    # 1209X-J1 global safe mode: the owner's switch (or luyaz-recover.sh's boot breaker) says start nothing of ours
+    [ -e /data/luyaz/SAFE ] && return 0
     [ -x "$PROG" ] || return 1
     [ -x "$DIR/bin/mihomo" ] || return 1
 

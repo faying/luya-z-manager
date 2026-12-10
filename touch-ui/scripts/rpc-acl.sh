@@ -37,7 +37,9 @@ MOUNT=${RPCACL_MOUNT:-mount}
 UMOUNT=${RPCACL_UMOUNT:-umount}
 BOOT_WAIT=${RPCACL_BOOT_WAIT:-60}
 SID=00000000000000000000000000000000
-METHODS="fac_open fac_close fac_reset fac_reboot fac_query_key adb_switch"
+# the first six are anonymous in the stock B31 ACL; the rest are not (2026-12-09) but are as
+# dangerous, so a firmware that opens them is seen (doctor's RPC_ACL_FNS, same list)
+METHODS="fac_open fac_close fac_reset fac_reboot fac_query_key adb_switch adb_switch_no_login device_reset set_device_info device_restore_proc device_resest_backuprestore_proc"
 
 say() { echo "rpc-acl: $*"; }
 

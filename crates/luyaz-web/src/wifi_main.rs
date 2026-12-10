@@ -64,7 +64,7 @@ use crate::write;
 
 pub const PATH: &str = "/router/wifi";
 /// u60d's item for these settings (the guest network is `wifi.guest`, another page).
-const ITEM: &str = "wifi.main";
+pub(crate) const ITEM: &str = "wifi.main";
 const ACTION: &str = "wifi.settings";
 /// u60d confirms a Wi-Fi transaction within 90 s.
 const FOLLOW: Duration = Duration::from_secs(100);
@@ -73,7 +73,6 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const AGENT_POLL: Duration = Duration::from_secs(30);
 const STASH_TTL: Duration = Duration::from_secs(600);
 
-pub const BANDS: [&str; 2] = ["2.4 GHz", "5 GHz"];
 const SUFFIX: [&str; 2] = ["2g", "5g"];
 pub const CHANNELS_2G: [&str; 14] = [
     "auto", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13",
@@ -82,6 +81,11 @@ pub const CHANNELS_5G: [&str; 22] = [
     "auto", "36", "40", "44", "48", "52", "56", "60", "64", "100", "104", "108", "112", "116",
     "132", "136", "140", "149", "153", "157", "161", "165",
 ];
+/// 6 GHz: the preferred scanning channels. Fixed only (automatic was never run on this device).
+pub const CHANNELS_6G: [&str; 15] = [
+    "5", "21", "37", "53", "69", "85", "101", "117", "133", "149", "165", "181", "197", "213", "229",
+];
+pub const ENCS_6G: [&str; 1] = ["sae"];
 pub const HTMODES: [&str; 5] = ["auto", "HT20", "HT40", "VHT80", "VHT160"];
 pub const TXPOWERS: [&str; 3] = ["25", "50", "100"];
 pub const ENCS: [&str; 4] = ["psk2+ccmp", "psk3+ccmp", "psk2+psk3+ccmp", "none"];
@@ -103,6 +107,9 @@ pub fn routes() -> Router<Shared> {
         .route("/router/wifi/main/ask", post(main_ask))
         .route("/router/wifi/main/set", post(main_set))
         .route("/router/wifi/main/cancel", post(main_cancel))
+        .route("/router/wifi/radio/ask", post(crate::wifi_radio::ask))
+        .route("/router/wifi/radio/set", post(crate::wifi_radio::set))
+        .route("/router/wifi/radio/cancel", post(crate::wifi_radio::cancel))
         .route("/router/wifi/psm/set", post(psm_set))
         .route("/router/wifi/psm/cancel", post(psm_cancel))
         .route("/router/wifi/nfc/set", post(nfc_set))
@@ -122,6 +129,8 @@ pub struct Band {
     pub channel: String,
     pub txpower: String,
     pub htmode: String,
+    /// "2g" / "5g" / "6g" the radio is on; "" from a core that does not say (= the stock bands).
+    pub band: String,
 }
 
 impl Band {
@@ -136,6 +145,7 @@ impl Band {
             channel: text(&v["channel"]),
             txpower: text(&v["txpower"]),
             htmode: text(&v["htmode"]),
+            band: text(&v["band"]),
         })
     }
     /// The AP and its radio are both on.
@@ -157,6 +167,39 @@ pub struct Wifi {
     pub country: String,
     pub bands: [Band; 2],
     pub guest: Option<Guest>,
+    /// `wifi.radio_mode`'s id, "custom", or "" from a core without radio modes.
+    pub radio_mode: String,
+}
+
+impl Wifi {
+    /// The band of radio `i` (0 / 1; the form's `2g` / `5g` keys name radios, not bands).
+    pub fn band_id(&self, i: usize) -> &'static str {
+        match self.bands[i].band.as_str() {
+            "2g" => "2g",
+            "5g" => "5g",
+            "6g" => "6g",
+            _ => SUFFIX[i],
+        }
+    }
+    pub fn titles(&self) -> [&'static str; 2] {
+        [band_title(self.band_id(0)), band_title(self.band_id(1))]
+    }
+    /// A single-band mode has no second network to show.
+    pub fn shown(&self) -> usize {
+        if matches!(self.radio_mode.as_str(), "2g" | "5g" | "6g") && !self.bands[1].ap_on {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+pub fn band_title(id: &str) -> &'static str {
+    match id {
+        "5g" => "5 GHz",
+        "6g" => "6 GHz",
+        _ => "2.4 GHz",
+    }
 }
 
 fn text(v: &Value) -> String {
@@ -183,6 +226,7 @@ pub fn wifi_of(d: &Value) -> Option<Wifi> {
         wifi6: d["wifi6"].as_bool().unwrap_or(true),
         country: text(&d["country"]).to_ascii_uppercase(),
         bands: [b2, b5],
+        radio_mode: text(&d["radio_mode"]),
         guest: g.is_object().then(|| Guest {
             ssid: text(&g["ssid"]),
             on: g["on_2g"].as_bool() == Some(true) || g["on_5g"].as_bool() == Some(true),
@@ -192,6 +236,11 @@ pub fn wifi_of(d: &Value) -> Option<Wifi> {
 
 pub fn wifi(st: &St) -> Option<Wifi> {
     wifi_of(block(st)?.0)
+}
+
+/// [`wifi`] only while it can be changed on.
+pub(crate) fn current(st: &St) -> Option<Wifi> {
+    wifi(st).filter(|_| fresh(st))
 }
 
 /// Readable and current (a change needs both), and u60d's executor is not stuck.
@@ -285,13 +334,30 @@ fn norm_ch(s: &str) -> String {
     }
 }
 
-/// The bandwidths offered for band `i` (0 = 2.4 GHz): on a Wi-Fi 6 / 7 radio (HE / EHT) the widths
+fn channels(band: &str) -> &'static [&'static str] {
+    match band {
+        "5g" => &CHANNELS_5G,
+        "6g" => &CHANNELS_6G,
+        _ => &CHANNELS_2G,
+    }
+}
+
+fn encs(band: &str) -> &'static [&'static str] {
+    if band == "6g" { &ENCS_6G } else { &ENCS }
+}
+
+/// The bandwidths offered on `band`: on a Wi-Fi 6 / 7 radio (HE / EHT) the widths
 /// in that same family, so a pick never drops the radio back to Wi-Fi 4 / 5 (11-15: the U60 runs
 /// EHT40 / EHT160 and the list only had HT and VHT); otherwise the old list.
-pub fn ht_choices(i: usize, cur: &str) -> Vec<String> {
+pub fn ht_choices(band: &str, mode: &str, cur: &str) -> Vec<String> {
+    if band == "6g" {
+        // beside 5 GHz the radio only does 160
+        let widths: &[&str] = if mode == "5g_6g" { &["20", "40", "80", "160"] } else { &["20", "40", "80", "160", "320"] };
+        return widths.iter().map(|w| format!("EHT{w}")).collect();
+    }
     let fam = cur.trim_end_matches(|c: char| c.is_ascii_digit());
     if matches!(fam, "HE" | "EHT") && fam.len() < cur.len() {
-        let widths: &[&str] = if i == 0 { &["20", "40"] } else { &["20", "40", "80", "160"] };
+        let widths: &[&str] = if band == "2g" { &["20", "40"] } else { &["20", "40", "80", "160"] };
         std::iter::once("auto".to_string())
             .chain(widths.iter().map(|w| format!("{fam}{w}")))
             .collect()
@@ -376,6 +442,8 @@ pub struct Change {
     pub draft: Fields,
     /// Which bands get a new password.
     pub keys: [bool; 2],
+    /// What the two radios carry ("2.4 GHz", "6 GHz"…).
+    pub titles: [&'static str; 2],
 }
 
 fn flag(b: bool) -> Value {
@@ -460,7 +528,7 @@ fn key_problem(k: &str, l: Lang) -> Option<&'static str> {
     None
 }
 
-fn not_read(l: Lang) -> write::Outcome {
+pub(crate) fn not_read(l: Lang) -> write::Outcome {
     write::Outcome::NotYet(
         l.pick(
             "Wi-Fi settings not read yet (or not current); try again shortly",
@@ -506,8 +574,10 @@ pub fn check(
         }
         p.insert("country".into(), json!(cc));
     }
+    let titles = cur.titles();
     for i in 0..2 {
-        let (s, d, b) = (&seed.b[i], &draft.b[i], BANDS[i]);
+        let (s, d, b) = (&seed.b[i], &draft.b[i], titles[i]);
+        let band = cur.band_id(i);
         let x = SUFFIX[i];
         let err = |e: &str| format!("{b}{}{e}", l.pick(": ", "："));
         if d.radio != s.radio {
@@ -524,7 +594,7 @@ pub fn check(
         }
         let open = d.enc == "none";
         if d.enc != s.enc {
-            if !ENCS.contains(&d.enc.as_str()) {
+            if !encs(band).contains(&d.enc.as_str()) {
                 errs.push(err(l.pick("unknown security", "不认识的加密方式")));
             }
             p.insert(format!("encryption_{x}"), json!(d.enc));
@@ -545,18 +615,13 @@ pub fn check(
             )));
         }
         if d.ch != s.ch {
-            let ok = if i == 0 {
-                CHANNELS_2G.contains(&d.ch.as_str())
-            } else {
-                CHANNELS_5G.contains(&d.ch.as_str())
-            };
-            if !ok {
+            if !channels(band).contains(&d.ch.as_str()) {
                 errs.push(err(l.pick("not a channel of this band", "不是这个频段的信道")));
             }
             p.insert(format!("channel_{x}"), json!(d.ch));
         }
         if d.ht != s.ht {
-            if !ht_choices(i, &s.ht).contains(&d.ht) {
+            if !ht_choices(band, &cur.radio_mode, &s.ht).contains(&d.ht) {
                 errs.push(err(l.pick("unknown bandwidth", "不认识的带宽")));
             }
             p.insert(format!("htmode_{x}"), json!(d.ht));
@@ -573,6 +638,7 @@ pub fn check(
     }
     // US (FCC) has no 2.4 GHz channel 12 / 13
     if draft.cc.eq_ignore_ascii_case("US")
+        && cur.band_id(0) == "2g"
         && matches!(draft.b[0].ch.as_str(), "12" | "13")
         && (p.contains_key("country") || p.contains_key("channel_2g"))
     {
@@ -585,7 +651,8 @@ pub fn check(
     // core refuses it too — said here before the dialog, in the page's language)
     let up = |i: usize| draft.b[i].radio && cur.bands[i].ap_on;
     if draft.on && (draft.b[0].radio != seed.b[0].radio || draft.b[1].radio != seed.b[1].radio) && up(1) && !up(0) {
-        errs.push(l.pick(LAYOUT_WORDS[0].1, LAYOUT_WORDS[0].2).trim_start_matches("Not applied: ").trim_start_matches("没有生效：").to_owned());
+        let w = if (cur.band_id(0), cur.band_id(1)) == ("2g", "5g") { LAYOUT_WORDS[0] } else { LAYOUT_WORDS[3] };
+        errs.push(l.pick(w.1, w.2).trim_start_matches("Not applied: ").trim_start_matches("没有生效：").to_owned());
     }
     if !errs.is_empty() {
         return Err(write::Outcome::NotYet(errs.join(l.pick("; ", "；"))));
@@ -603,6 +670,7 @@ pub fn check(
         params: p,
         draft: draft.clone(),
         keys: new_key,
+        titles,
     })
 }
 
@@ -708,7 +776,7 @@ fn names(c: &Change, l: Lang) -> String {
         return quoted(l, &d.b[0].ssid);
     }
     on.iter()
-        .map(|i| format!("{} ({})", quoted(l, &d.b[*i].ssid), BANDS[*i]))
+        .map(|i| format!("{} ({})", quoted(l, &d.b[*i].ssid), c.titles[*i]))
         .collect::<Vec<_>>()
         .join(l.pick(" and ", " 和 "))
 }
@@ -725,7 +793,7 @@ pub fn what(c: &Change, l: Lang) -> String {
         });
     }
     for i in 0..2 {
-        let (b, x) = (BANDS[i], SUFFIX[i]);
+        let (b, x) = (c.titles[i], SUFFIX[i]);
         let f = &d.b[i];
         if c.has(&format!("radio{}_disabled", &x[..1])) {
             lines.push(match (l, f.radio) {
@@ -871,7 +939,7 @@ pub fn confirm(c: &Change, l: Lang) -> write::Confirm {
 }
 
 /// The core's AP layout refusals (`luyaz_wifi::layout`), matched by their start.
-const LAYOUT_WORDS: [(&str, &str, &str); 3] = [
+const LAYOUT_WORDS: [(&str, &str, &str); 5] = [
     (
         "turning 2.4 GHz off while 5 GHz stays on",
         "Not applied: turning 2.4 GHz off while 5 GHz stays on stops all Wi-Fi on this device; turn both off, or only 5 GHz",
@@ -887,11 +955,22 @@ const LAYOUT_WORDS: [(&str, &str, &str); 3] = [
         "Not applied: this device cannot run exactly three Wi-Fi networks; turn the guest network on for both bands, or off",
         "没有生效：这台设备不能刚好开三个 Wi-Fi 网络；访客网络请两个频段一起开或一起关",
     ),
+    (
+        "turning the first network off while the second",
+        "Not applied: turning the first network off while the second stays on stops all Wi-Fi on this device; turn both off, or only the second",
+        "没有生效：只关第一个网络、第二个还开着，这台设备的 Wi-Fi 会整个断掉；请两个都关，或只关第二个",
+    ),
+    (
+        "the guest network only runs on",
+        "Not applied: the guest network only runs on the 2.4 + 5 GHz layout; change the radio mode first",
+        "没有生效：访客网络只能在 2.4G+5G 下开；请先换射频模式",
+    ),
 ];
 
 /// u60d's English-only messages in the page's language.
 pub(crate) fn u60d_words(m: &str, l: Lang) -> String {
-    if let Some((_, en, zh)) = LAYOUT_WORDS.iter().find(|(p, ..)| m.starts_with(p)) {
+    let mut known = LAYOUT_WORDS.iter().chain(&crate::wifi_radio::WORDS);
+    if let Some((_, en, zh)) = known.find(|(p, ..)| m.starts_with(p)) {
         return l.pick(en, zh).into();
     }
     if m.starts_with("this firmware changes Wi-Fi 6") {
@@ -952,7 +1031,15 @@ pub struct BandView {
     pub rows: Vec<Row>,
 }
 
+pub struct RadioView {
+    pub cur: String,
+    pub name: String,
+    pub choices: Vec<crate::wifi_radio::Choice>,
+    pub sigs: String,
+}
+
 pub struct View {
+    pub radio: Option<RadioView>,
     pub l: Lang,
     pub tone: &'static str,
     pub state: String,
@@ -1079,10 +1166,13 @@ pub fn view(st: &St, live: Option<&Live>, psm: Option<Psm>, l: Lang) -> View {
         Some(w) if !w.bands.iter().any(Band::up) => (
             "neutral",
             l.pick("Both bands off", "两个频段都关着").into(),
-            Some(l.pick(
-                "The 2.4 GHz and 5 GHz radios are both switched off.",
-                "2.4 GHz 和 5 GHz 都关着。",
-            ).into()),
+            Some({
+                let [a, b] = w.titles();
+                match l {
+                    Lang::En => format!("The {a} and {b} radios are both switched off."),
+                    Lang::Zh => format!("{a} 和 {b} 都关着。"),
+                }
+            }),
             false,
         ),
         Some(w) if live.is_some_and(|v| (0..2).all(|i| !w.bands[i].up() || v.ch[i].is_empty())) => (
@@ -1105,8 +1195,8 @@ pub fn view(st: &St, live: Option<&Live>, psm: Option<Psm>, l: Lang) -> View {
         ),
     };
     if let Some(w) = w.as_ref().filter(|w| w.on) {
-        for i in 0..2 {
-            let b = BANDS[i];
+        for i in 0..w.shown() {
+            let b = w.titles()[i];
             let line = if !w.bands[i].up() {
                 format!("{b}{}", l.pick(": off", "：已关"))
             } else {
@@ -1144,7 +1234,7 @@ pub fn view(st: &St, live: Option<&Live>, psm: Option<Psm>, l: Lang) -> View {
             .into(),
         );
     }
-    let op = match crate::follow::running(st, &[ITEM], l) {
+    let op = match crate::follow::running(st, &[ITEM, crate::wifi_radio::ITEM], l) {
         Some(s) => Some((
             match l {
                 Lang::En => format!("Changing Wi-Fi settings: {s}"),
@@ -1154,7 +1244,7 @@ pub fn view(st: &St, live: Option<&Live>, psm: Option<Psm>, l: Lang) -> View {
         )),
         None => st.blocks.get("op").and_then(|b| {
             let last = &b.data["last"];
-            (last["item"].as_str() == Some(ITEM)).then(|| {
+            matches!(last["item"].as_str(), Some(ITEM | crate::wifi_radio::ITEM)).then(|| {
                 let say = crate::changes::pick(last, "say", l);
                 (
                     format!("{}{say}", l.pick("Last change: ", "上次改动：")),
@@ -1177,15 +1267,15 @@ pub fn view(st: &St, live: Option<&Live>, psm: Option<Psm>, l: Lang) -> View {
     };
     let bands = match &w {
         None => Vec::new(),
-        Some(w) => (0..2)
+        Some(w) => (0..w.shown())
             .map(|i| {
                 let b = &w.bands[i];
                 BandView {
-                    title: BANDS[i],
-                    desc: if i == 0 {
-                        l.pick("Longer range and better through walls — slower speeds.", "覆盖更远、穿墙更好，速度较慢。")
-                    } else {
-                        l.pick("Faster speeds and less congestion — shorter range.", "速度更快、干扰更少，覆盖较近。")
+                    title: w.titles()[i],
+                    desc: match w.band_id(i) {
+                        "2g" => l.pick("Longer range and better through walls — slower speeds.", "覆盖更远、穿墙更好，速度较慢。"),
+                        "6g" => l.pick("Fastest and quietest — shortest range; only devices with 6 GHz see it.", "最快、最少干扰，覆盖最近；只有支持 6 GHz 的设备看得到。"),
+                        _ => l.pick("Faster speeds and less congestion — shorter range.", "速度更快、干扰更少，覆盖较近。"),
                     },
                     rows: vec![
                         row(l.pick("Radio", "无线电"), on_off(l, b.radio_on)),
@@ -1211,7 +1301,14 @@ pub fn view(st: &St, live: Option<&Live>, psm: Option<Psm>, l: Lang) -> View {
             })
             .collect(),
     };
+    let radio = w.as_ref().filter(|w| !w.radio_mode.is_empty()).map(|w| RadioView {
+        cur: w.radio_mode.clone(),
+        name: crate::wifi_radio::label(l, &w.radio_mode),
+        choices: crate::wifi_radio::choices(l, &w.radio_mode),
+        sigs: json!({"_rm": w.radio_mode}).to_string(),
+    });
     View {
+        radio,
         l,
         tone,
         state,
@@ -1321,23 +1418,24 @@ fn form_leaves(open: bool, st: &St, l: Lang) -> String {
             sigs.insert(format!("_fv{s}"), json!(false));
         }
         regions = opts(&REGIONS, &seed.cc, |c| region_label(l, c));
-        bands = (0..2)
+        bands = (0..w.shown())
             .map(|i| {
                 let b = &seed.b[i];
+                let band = w.band_id(i);
                 BandForm {
                     s: ["2", "5"][i],
-                    title: BANDS[i],
+                    title: w.titles()[i],
                     has_password: w.bands[i].has_password,
                     radio: b.radio,
                     hidden: b.hidden,
-                    enc: opts(&ENCS, &b.enc, |e| enc_label(l, e)),
+                    enc: opts(encs(band), &b.enc, |e| enc_label(l, e)),
                     ch: opts(
-                        if i == 0 { &CHANNELS_2G[..] } else { &CHANNELS_5G[..] },
+                        channels(band),
                         &b.ch,
                         |c| ch_label(l, c),
                     ),
                     ht: opts(
-                        &ht_choices(i, &b.ht).iter().map(String::as_str).collect::<Vec<_>>(),
+                        &ht_choices(band, &w.radio_mode, &b.ht).iter().map(String::as_str).collect::<Vec<_>>(),
                         &b.ht,
                         |h| ht_label(l, h),
                     ),
@@ -1429,6 +1527,7 @@ struct Page {
     l: Lang,
     leaves: Vec<(String, String)>,
     main_op: String,
+    radio_op: String,
     psm_op: String,
     nfc_op: String,
 }
@@ -1444,7 +1543,7 @@ impl Page {
 
 /// The write areas: `wf-main` (the settings; `op` = the op_id its lost reply follows), `wf-psm`,
 /// `wf-nfc`.
-fn area(id: &str, l: Lang, remote: Via, set: &str, op: &str, phase: &write::Phase) -> String {
+pub(crate) fn area(id: &str, l: Lang, remote: Via, set: &str, op: &str, phase: &write::Phase) -> String {
     let mut cancel = format!("{PATH}/{}/cancel", &id[3..]);
     if !op.is_empty() {
         cancel.push_str("?op=");
@@ -1482,6 +1581,7 @@ pub async fn page(State(app): State<Shared>, req: axum::extract::Request) -> Res
             v
         },
         main_op: area("wf-main", l, ctx.remote, "", "", &idle),
+        radio_op: area("wf-radio", l, ctx.remote, "", "", &idle),
         psm_op: area("wf-psm", l, ctx.remote, "", "", &idle),
         nfc_op: area("wf-nfc", l, ctx.remote, "", "", &idle),
     }
@@ -1517,7 +1617,7 @@ pub async fn refresh(State(app): State<Shared>) -> axum::http::StatusCode {
     axum::http::StatusCode::NO_CONTENT
 }
 
-fn one(html: String) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+pub(crate) fn one(html: String) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     Sse::new(futures_util::stream::once(async move { Ok(patch(&html)) }))
 }
 
@@ -1617,7 +1717,7 @@ pub struct TokenQuery {
 
 /// Post the `/control` body once (never retried), keeping u60d's whole reply: a busy reply's
 /// `doing` is shown (write.rs's shared send folds it into a generic "busy").
-async fn send(app: &Shared, body: &Value, l: Lang) -> Result<(write::Sent, Value), write::Outcome> {
+pub(crate) async fn send(app: &Shared, body: &Value, l: Lang) -> Result<(write::Sent, Value), write::Outcome> {
     let rb = app
         .http
         .post(&app.control_url)
@@ -1752,7 +1852,7 @@ pub struct CancelOp {
     op: String,
 }
 
-fn valid_op(s: &str) -> bool {
+pub(crate) fn valid_op(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -1766,16 +1866,27 @@ pub async fn main_cancel(
     req: axum::extract::Request,
 ) -> impl IntoResponse {
     let ctx = crate::topbar::Ctx::of_request(&req, PATH);
-    let l = ctx.lang;
-    let remote = ctx.remote;
+    follow_lost(app, q, ctx.lang, ctx.remote, "wf-main", FOLLOW, applied(ctx.lang))
+}
+
+/// [`main_cancel`] for the write area `id`, whose transaction takes up to `window`.
+pub(crate) fn follow_lost(
+    app: Shared,
+    q: CancelOp,
+    l: Lang,
+    remote: Via,
+    id: &'static str,
+    window: Duration,
+    applied: String,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     Sse::new(async_stream(move |tx| async move {
         if !q.lost || !valid_op(&q.op) {
             let ph = write::cancel_phase(&write::CancelQuery { lost: q.lost });
-            let _ = tx.send(patch(&area("wf-main", l, remote, "", "", &ph))).await;
+            let _ = tx.send(patch(&area(id, l, remote, "", "", &ph))).await;
             return;
         }
         let op = q.op.clone();
-        let pending = |t: String| area("wf-main", l, Via::Local, "", &op, &write::Phase::Pending(t));
+        let pending = |t: String| area(id, l, Via::Local, "", &op, &write::Phase::Pending(t));
         let first = app.hub.read(|st| crate::changes::seen(st, &op));
         let quiet = matches!(first, crate::changes::Seen::Nothing);
         if tx
@@ -1789,7 +1900,7 @@ pub async fn main_cancel(
         }
         let changes = app.hub.watch();
         // nothing seen: give the hub a few seconds to catch up, then it is unknown
-        let window = if quiet { Duration::from_secs(8) } else { FOLLOW };
+        let window = if quiet { Duration::from_secs(8) } else { window };
         let Some(f) = crate::follow::follow(
             &app, &tx, &op, changes, window, Duration::from_secs(3600), l, pending, |_| false,
         )
@@ -1799,9 +1910,14 @@ pub async fn main_cancel(
         };
         let o = match f.seen {
             crate::changes::Seen::Nothing => write::Outcome::Unknown,
-            _ => crate::follow::outcome(&f, write::Sent::NoReply, applied(l), l),
+            _ => crate::follow::outcome(&f, write::Sent::NoReply, applied, l),
         };
-        let _ = tx.send(patch(&done_html(&app, o, &op, l))).await;
+        let html = if id == "wf-main" {
+            done_html(&app, o, &op, l)
+        } else {
+            area(id, l, Via::Local, "", &op, &write::Phase::Done(o))
+        };
+        let _ = tx.send(patch(&html)).await;
     }))
 }
 

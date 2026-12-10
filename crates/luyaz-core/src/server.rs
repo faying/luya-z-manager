@@ -219,6 +219,8 @@ impl App {
         if std::env::var("LUYAZ_CHILL_PROBE").map_or(true, |v| v != "0") {
             crate::engines::chill_probe::spawn(app.inner.exec.hub().clone());
         }
+        // 1204-N1: once at start, give dnsmasq's upstream back if it points at a CHILL that will not start
+        crate::engines::chill_dns_orphan::spawn();
         // the AI gate: AI only out through 🤖 AI's region; off unless CHILL_AI_STRICT=1 in chill.env
         crate::engines::chill_ai_gate::spawn(app.inner.exec.hub().clone());
         // the plugin's card: published as soon as it changes, not at the next round
@@ -277,6 +279,8 @@ impl App {
         crate::stock_anomaly::spawn_wifi_watch();
         // the regress layer's cellular detector reads the sim / signal / interfaces / op blocks
         crate::longterm::regress::io::set_hub(context_hub.clone());
+        // 1209-U1：上一个核心被 SIGKILL / abort 时留下的 ubus listen（SELinux 换域清掉了 pdeathsig）
+        listen::reap_orphans(std::path::Path::new("/proc"));
         listen::spawn_if_enabled(
             std::env::var(listen::ENV_ENABLE).ok().as_deref(),
             listen::Options::from_env(),
@@ -366,12 +370,18 @@ impl App {
     /// The blocks (u60d's touch compatibility layer reads the signal block's roaming fields).
     /// The decision loop's attempts the last core left open (§4.10): follow them to their end.
     pub fn resume_loop(&self) {
+        let ops = self.inner.ops.clone();
+        tokio::spawn(async move { ops.device().radio_recover().await });
         crate::api::approve::resume(self.inner.ops.clone(), self.hub());
         crate::verified::install(self.inner.ops.clone(), self.hub());
     }
 
-    /// The roaming data guard (`api::roam_guard`) runs on this engine.
+    /// The roaming data guard (`api::roam_guard`) runs on this engine; the registration
+    /// rejects ledger (`api::reg_rejects`, read only) and the registration recovery
+    /// (`api::reg_recovery`) start with it.
     pub fn start_roam_guard(&self, c: crate::api::Compat) {
+        tokio::spawn(crate::api::reg_rejects::run(c.clone()));
+        tokio::spawn(crate::api::reg_recovery::run(c.clone()));
         tokio::spawn(crate::api::roam_guard::run(
             c,
             self.inner.ops.clone(),
@@ -531,6 +541,7 @@ impl App {
             .route("/v2/dual/switches", get(dual_switches))
             .route("/v2/usage/days", get(usage_days))
             .route("/v2/usage/landing", get(usage_landing))
+            .route("/v2/passport", get(passport))
             .route("/v2/netrec/sessions", get(netrec_sessions))
             .route("/v2/netrec/summary", get(netrec_summary))
             .route("/v2/netrec/ring", get(netrec_ring))
@@ -1096,6 +1107,14 @@ async fn netrec_ring(uri: axum::http::Uri) -> Json<Value> {
 /// `GET /v2/usage/landing` (usage_log.rs): the last arrival in a country and the bytes used
 /// since: `{ok, data: {mcc, from, at, rx, tx} | null}` (`from` null: the first record, not a
 /// landing). Reads memory or a file only.
+/// GET /v2/passport: the cellular passport (`longterm::passport::read`).
+async fn passport() -> Json<Value> {
+    let v = tokio::task::spawn_blocking(crate::longterm::passport::read)
+        .await
+        .unwrap_or(Value::Null);
+    Json(json!({"ok": true, "data": v}))
+}
+
 async fn usage_landing() -> Json<Value> {
     let v = tokio::task::spawn_blocking(|| {
         crate::usage_log::landing(std::path::Path::new(crate::usage_log::DIR))

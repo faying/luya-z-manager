@@ -289,7 +289,7 @@ pub(crate) fn uci_bin() -> String {
 }
 
 /// `/etc/config`（`LUYAZ_UCI_CONFIG_DIR` 可改，测试用）。
-fn uci_config_dir() -> std::path::PathBuf {
+pub(crate) fn uci_config_dir() -> std::path::PathBuf {
     std::env::var("LUYAZ_UCI_CONFIG_DIR")
         .ok()
         .filter(|v| !v.is_empty())
@@ -297,7 +297,7 @@ fn uci_config_dir() -> std::path::PathBuf {
         .into()
 }
 /// uci 的 savedir `/tmp/.uci`（未保存改动；`LUYAZ_UCI_SAVEDIR` 可改，测试用）。
-fn uci_save_dir() -> std::path::PathBuf {
+pub(crate) fn uci_save_dir() -> std::path::PathBuf {
     std::env::var("LUYAZ_UCI_SAVEDIR")
         .ok()
         .filter(|v| !v.is_empty())
@@ -1019,6 +1019,7 @@ pub async fn collect(sample_interval_ms: u64, hub: &crate::block::Hub) -> Snapsh
         mut fields,
         blocks,
         mu5252,
+        traffic_ok,
     } = projection;
     if let Some(ctx) = mu5252 {
         mu5252_extras(ctx, &mut fields).await;
@@ -1039,7 +1040,7 @@ pub async fn collect(sample_interval_ms: u64, hub: &crate::block::Hub) -> Snapsh
     // dual-SIM passive log (dsds_log.rs): keeps the latest dual-mode fields, writes every 30 s
     crate::dsds_log::offer(&fields);
     // per-day per-card usage (usage_log.rs): diffs the session counters every 60 s
-    crate::usage_log::offer(&fields);
+    crate::usage_log::offer(&fields, traffic_ok);
     let now = tokio::time::Instant::now();
     for (name, data) in blocks {
         hub.record(name, data, now);

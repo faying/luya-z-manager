@@ -41,6 +41,7 @@
 - **二·远程三**（本地第二档，远程访问时第三档）：Wi-Fi 开关、Wi-Fi 名称/密码、LAN/DHCP 地址、关 Tailscale、防火墙规则增删改、VPN 直通开关。
 - **始终第二档**：情景固定/取消固定。
   CHILL 部分也始终第二档：出口「全部直连」、关 CHILL。
+  AI 闸门（首页 CHILL 卡，2026-12-05 加）：「这条连线手动放行」第二档（行内确认写明代价，只在 AI 被挡在蜂窝直连上时出现）；「取消放行」第一档（收紧，回到查询结果）。
 - 纯页面内的操作（展开/收起、筛选、切标签、只改表单草稿、复制到剪贴板、跳转链接）不写设备，档位写「—（本地）」。
 
 **改版后的标记（2026-09-24，E9 自动核对）**：`tests/e2e/inventory.spec.ts` 逐页按「可访问名称」一列去页面上找控件（`getByRole` 按角色 + 名称精确匹配，表单控件也认 `<label>`；1440 和 390 两种宽度任一处找到就算）。改版后名字变了、控件还在的行，**原文不删**，在可访问名称一格末尾加标记：
@@ -1147,15 +1148,15 @@
 | 订阅列表：名称 · 类型 · N 个节点 · 更新于（xm ago，英文写死） | `/api/services/chill/providers` | `providers[].name/vehicle_type/node_count/updated_at` | 15000 | 是：chill.rs:160-169 mihomo 不通时回空列表 ok，显示「没有找到订阅。」 |
 | 订阅用量条 + 「已用 / 总量」+「到期 日期」 | `/api/services/chill/providers` | `providers[].subscription.Upload/Download/Total/Expire` | 15000 | 同上 |
 | 订阅是否可改链接（铅笔图标出现） | `/api/services/chill/providers` | `providers[].editable`（只有 `sub` 为 true） | 15000 | 同上 |
-| 设备绕行列表：设备名（租约主机名 → hosts → IP）+ IP +「已失效」 | `/api/services/chill/bypass` + `/api/network/clients` | `ips[]`、`stale[]`；`dhcp_leases[].ipaddr/hostname/macaddr`、`hosts` | bypass 8000；clients 15000 | bypass 否；clients 是（见 /clients） |
-| 失效绕行警告（N 台…正在悄悄地重新经过 CHILL） | `/api/services/chill/bypass` | `stale[]`（来自 chill.state 的 `bypass_stale`） | 8000 | 否 |
+| 设备绕行列表：设备名（租约主机名 → hosts → IP / MAC）+ IP（没有租约的按设备名单显示 MAC）+「按 IP」「已失效」 | `/api/services/chill/bypass` + `/api/network/clients` | `ips[]`、`macs[]`、`stale[]`；`dhcp_leases[].ipaddr/hostname/macaddr`、`hosts` | bypass 8000；clients 15000 | bypass 否；clients 是（见 /clients） |
+| 失效绕行警告（N 个绕行 IP 现在在局域网里找不到设备…） | `/api/services/chill/bypass` | `stale[]`（core 现算：在 br-lan 网段内、没有租约、邻居表里也没有的绕行 IP；网段外的永不算） | 8000 | 否 |
 | 「局域网里还没见到任何设备。」 | 同上 | 两者都为空 | — | — |
 | 服务日志（末 200 行） | `/api/services/chill/log?lines=200` | `lines[]` | 4000（可暂停） | 否 |
 | 面板 iframe（zashboard） | `/api/services/chill/dashboard`（取地址，**首次调用会在设备上生成 secret 文件**） | `secret`、`ui`（`/chill-ui/`）、`api`（`/chill-api`），拼成 `…/chill-ui/#/setup?hostname=&port=&secondaryPath=&secret=&label=CHILL` | 无（`revalidateOnFocus:false`） | 否 |
 | 各类加载错误（加载失败 / 订阅加载失败 / 绕行列表加载失败） | 各接口 | SWR `error` | — | — |
 | 任务结果提示（完成 / 失败原因） | `/api/services/chill/job` | `id`、`status`（done/error）、`message` | 1500（仅有任务时） | 否（chill.rs:553-613） |
 
-接口里有、页面没显示：`/api/services/chill` 的 `updated_at`、`rules_drift`、`mode`、`bypass_stale`（绕行卡从 bypass 接口拿）。
+接口里有、页面没显示：`/api/services/chill` 的 `updated_at`、`rules_drift`、`mode`、`bypass_stale`（chill.state 里这个字段一直是 `[]`，已不用；绕行卡的 `stale` 由 core 在 bypass 接口里现算）。
 
 #### 控件
 
@@ -1177,8 +1178,8 @@
 | 订阅链接输入框（回车保存） | textbox「编辑订阅链接」（与铅笔按钮同名） | 无（草稿；页面校验 http(s)://） | — | — | 无 | —（本地） |
 | 订阅编辑「保存」 | button「保存」 〔交互后：点 button「编辑订阅链接」〕 | PUT `/api/services/chill/providers` `{name, url}`（改 chill.env 的 `SUB_URL`，再后台 `chill.sh reload`）→ `job_id` | 1，之后轮询 job | `/api/services/chill/job` `status=done`（链接本身没有读回接口） | 无 | 二 |
 | 订阅编辑「取消」 | button「取消」 〔交互后：点 button「编辑订阅链接」〕 | 无 | — | — | 无 | —（本地） |
-| 失效绕行 IP 小按钮（× + IP，点了移除） | button「{IP}」（只有 × 图标 + IP；建议 `aria-label`「移除绕行 {IP}」） | PUT `/api/services/chill/bypass` `{ips: 去掉该 IP}`（整表覆盖；agent 删光再逐条 `ip rule add`，再写 chill.env） | 1 | `/api/services/chill/bypass` `ips` | 无 | 二 |
-| 设备行「绕行」开关（每台设备一个） | switch「绕行」（每行同名；建议 switch「{设备名} 绕行」） 〔现名：switch「{设备名} 绕过 CHILL」〕 | PUT `/api/services/chill/bypass` `{ips: 加上/去掉该 IP}` | 1 | `/api/services/chill/bypass` `ips` | 无 | 二 |
+| 失效绕行 IP 小按钮（× + IP，点了移除） | button「{IP}」（只有 × 图标 + IP；建议 `aria-label`「移除绕行 {IP}」） | PUT `/api/services/chill/bypass` `{ips: 去掉该 IP, macs: 原样}`（整表覆盖；agent 删光 8999 再逐条 `ip rule add`，再写 chill.env） | 1 | `/api/services/chill/bypass` `ips` | 无 | 二 |
+| 设备行「绕行」开关（每台设备一个） | switch「绕行」（每行同名；建议 switch「{设备名} 绕行」） 〔现名：switch「{设备名} 绕过 CHILL」〕 | PUT `/api/services/chill/bypass` `{ips, macs}`：有 MAC 的设备按 MAC 加/去（它的 IP 同时移出 `ips`，旧的按 IP 条目就此迁走）；只有 IP 的行按 IP。core 一次换掉 `inet chillbyp` 集合的元素（CHILL 没在跑就只写 chill.env） | 1 | `/api/services/chill/bypass` `ips`、`macs` | 无 | 二 |
 | 服务日志「暂停」/「继续」 | button「暂停」/「继续」 | 无（停/恢复 4 秒轮询） | — | — | 无 | —（本地） |
 | 服务日志「刷新」 | button「刷新」 | GET `/api/services/chill/log?lines=200` | — | — | 无 | —（本地，只读） |
 | 面板「展开」/「收起」 | button「展开」/「收起」 〔现名：button「在这里展开」/「收起」〕 | 无（改 iframe 高度） | — | — | 无 | —（本地） |
@@ -1347,6 +1348,8 @@
 
 写接口假成功风险：否·透传（sms.rs:49-58）——固件发送失败但 ubus 退出码为 0 时页面照样跳回收件箱，没有任何失败提示。
 
+（12-07 现况，上表是旧网页）发送走 core `sms.send_raw`（二档确认，40 s）：固件拒收 / 命令状态 2 → 「没有生效：…」、表单留着；成功 → 「设备已接受：发给 X 的短信」、清空；core 回 `status:"unknown"`（ubus 逾时、10 s 没最终状态）或 40 s 没回 → 「结果未知：…可能已经发出…」（琥珀）、清空，改动记录记「结果未知」（1207-S1）。
+
 ---
 
 ## /sms/forward 短信转发
@@ -1393,7 +1396,7 @@
 | 规则表单·筛选条件下拉（全部短信 / 按发件人（模式）/ 按内容（关键词） / 发件人 + 内容） | 无；建议 combobox「筛选条件」 〔交互后：规则表单；点 tab「规则」，点 button「添加规则」〕 | 无（草稿；切换类型会清空模式/关键词，不填就保存会因缺字段被 agent 拒绝） | — | — | 无 | —（本地） |
 | 规则表单·匹配的发件人 / 匹配的词 | 无；建议 textbox「发件人模式」「关键词」 〔现名：textbox「匹配的发件人，用逗号隔开」「匹配的词，用逗号隔开」〕〔交互后：规则表单里、筛选条件选了发件人/内容时（未自动验证）〕 | 无（草稿） | — | — | 无 | —（本地） |
 | 规则表单·转发目标下拉（Telegram / Webhook / 短信转发 / Ntfy / Discord / Slack） | 无；建议 combobox「转发目标」 〔交互后：规则表单；点 tab「规则」，点 button「添加规则」〕 | 无（草稿；切换会清空目标字段） | — | — | 无 | —（本地） |
-| 规则表单·目标字段：Bot Token、Chat ID、「静默通知」开关（Telegram）；URL、方法下拉 POST/PUT/GET（Webhook）；转发到号码（短信）；服务器地址、主题、令牌(可选)（Ntfy）；Webhook 地址（Discord/Slack） | 输入框均无名称（label 未关联）；开关为 switch「静默通知」 〔交互后：规则表单、目标选 Telegram 时；点 tab「规则」，点 button「添加规则」〕 | 无（草稿） | — | — | 无 | —（本地） |
+| 规则表单·目标字段：Bot Token、Chat ID、「静默通知」开关（Telegram）；URL、方法下拉 POST/PUT/GET（Webhook）；转发到号码、「出国也转发到手机号」开关（短信，写进 `destination.allow_abroad`，默认关：漫游时不发、记「漫游中未转发」）；服务器地址、主题、令牌(可选)（Ntfy）；Webhook 地址（Discord/Slack） | 输入框均无名称（label 未关联）；开关为 switch「静默通知」 〔交互后：规则表单、目标选 Telegram 时；点 tab「规则」，点 button「添加规则」〕 | 无（草稿） | — | — | 无 | —（本地） |
 | 规则表单「创建」（新建时） | button「创建」 〔交互后：规则表单；点 tab「规则」，点 button「添加规则」〕 | POST `/api/sms/forward/rules` `{name, enabled, filter:{type, patterns?, keywords?}, destination:{type, …}}` | 1 | `/api/sms/forward/config` 出现新规则 | 无 | 二 |
 | 规则表单「更新」（编辑时） | button「更新」 〔交互后：编辑规则时；点 tab「规则」，点 button「编辑规则{规则名}」〕 | PUT `/api/sms/forward/rules` `{id, name, enabled, filter, destination}` | 1 | `/api/sms/forward/config` 该规则字段 | 无 | 二 |
 | 规则表单「取消」 | button「取消」 〔交互后：规则表单；点 tab「规则」，点 button「添加规则」〕 | 无 | — | — | 无 | —（本地） |
@@ -1556,6 +1559,25 @@ agent 分层检查（Wi-Fi、信号、限速、蜂窝链路、基站负载，开
 写接口假成功风险：否（三个写都只动 agent 内存里的这一次检查，结果就是 GET 读回的那一份）。「恢复…」例外：它改蜂窝设置，结果按每一项事务自己的读回确认；结尾再跑一次绑蜂窝 HTTPS + DNS 检查，只报告通没通，不再改别的。
 
 ---
+
+## /tools/location 设备定位
+
+文件：`crates/luyaz-web/src/location.rs`、`templates/location.html`、`static/location.js`（lost-found.md §4，Design Review 状态表）。定位全在 core（u60d `locate.rs`）：设备扫描、设备问 Google Geolocation 和 Geocoding、历史 200 笔与密钥都存在 core；网页只转发 `/api/locate*`，浏览器只用同一把密钥加载 Maps JavaScript 画地图。进页先显示上一笔，超过 5 分钟才自动重新定位；网页每小时 5 次新查询，60 秒内的结果直接重用。
+
+| 控件 | 写什么 | 确认 | 读回 | 假成功风险 |
+|---|---|---|---|---|
+| 「重新定位」（主按钮；失败后叫「再试一次」） | 无写入：`POST /tools/location/locate` → core 开始或加入一次定位，页面每 2 秒读 `/tools/location/last` 到这一次结束；进行中按钮显示「定位中 · N 秒」并停用，用完每小时次数时写「HH:MM 后可再定位」并停用 | 直接 | 结果按 job 序号对应，失败时显示原因与「显示的是 HH:MM 的结果」 | 否：失败不会把旧结果当新的（转灰 + ▲ 原因） |
+| 「在 Google 地图打开」 | 无（链接；大陆用 GCJ-02 坐标） | — | — | 否 |
+| 「回到最新」 | 无（看历史某笔时出现） | — | — | 否 |
+| 「最近位置」每一列（`<button>`） | 无：结论、地图、「详细」切到那一笔 | — | — | 否 |
+| 「再显示 20 笔」 | 无（最多 50 笔） | — | — | 否 |
+| 「详细」 | 无：坐标、GCJ-02 说明、这次发给 Google 的资料 | — | — | 否 |
+| 「设置密钥 ›」/「更换密钥 ›」 | 无：卷到页底设置并聚焦输入框 | — | — | 否 |
+| 密钥输入框 +「保存」 | `POST /tools/location/key {key}` → core 先用这把密钥问 Google 一次（不计次数），接受才写 `/data/luyaz/core/location.key`（0600，原子替换） | 直接 | 回的是 core 重新读盘的状态（`saved`、末 4 位） | 否：Google 拒绝、连不到 Google 都不保存并说原因 |
+| 「从设备删除」 | `POST /tools/location/key {key:""}`：删 core 的密钥文件，连同 lweb 1.67 留下的 `/data/luyaz/web-location.key` | 直接 | 同上，读盘后 `saved=false` | 否 |
+| 内嵌地图 | 无（Maps JavaScript，两套灰阶样式随深浅色切换，只留缩放） | — | — | 否：载入失败时收成一行「▲ 地图载入不了 · 在 Google 地图打开 ›」 |
+
+lweb 1.67 的旧控件（12-05 Design Review 批准拿掉）：「停止等待」（定位在 core 进行，离开页面不影响，回来接着读同一次）、「记在这台设备上」勾选（改为输入框旁的「保存」，Google 接受才存）、地图的地图类型与全屏按钮（只留缩放；卫星图不再提供）。
 
 ## /usb USB 模式
 

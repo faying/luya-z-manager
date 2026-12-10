@@ -521,7 +521,8 @@ contract! {
 
 contract! {
     /// The 5 GHz channel guard (`engines::wifi_dfs`, design wifi-dfs-guard): 5 GHz wanted on (uci)
-    /// and serving (`up`), on which channel and width (MHz) and whether that touches a DFS channel;
+    /// and serving (`up`) or still in its radar check (`cac`, starting, not down), on which channel
+    /// and width (MHz) and whether that touches a DFS channel;
     /// `auto`: the owner's fallback switch. `down_since`: wanted on but not serving since (device
     /// wall clock). `override_*`: the fallback is in place, what goes back and when (`restore_at`,
     /// no earlier and only with no station and no call). `last_event`: `moved`/`narrowed`/`down`/
@@ -529,6 +530,7 @@ contract! {
     pub struct WifiDfs {
         normal want_5g: bool,
         normal up: bool,
+        normal cac: bool,
         normal channel: Option<i64>,
         normal width: Option<i64>,
         normal on_dfs: Option<bool>,
@@ -1108,6 +1110,8 @@ contract! {
     pub struct WifiBand {
         /// `main_*.disabled` is not "1"
         normal ap_on: bool,
+        /// the band this radio is on: "2g", "5g" or "6g" (a radio mode can move it)
+        normal band: String,
         /// uci as set ("0"/"auto" = automatic)
         normal channel: String,
         normal encryption: String,
@@ -1150,6 +1154,8 @@ contract! {
         nested guest: WifiGuest,
         /// master switch: vendor `wifi_onoff` not "0" and not both main APs disabled
         normal on: bool,
+        /// `luyaz_wifi::modes` id of the layout, "custom" when it is none of them
+        normal radio_mode: String,
         /// `zte_mbb.wifi6_switch` not "0" (missing counts as on, as the stock page does)
         normal wifi6: bool,
     }

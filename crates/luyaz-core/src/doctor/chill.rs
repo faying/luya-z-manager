@@ -10,16 +10,86 @@ pub struct Cfg {
     pub ip: Vec<String>,
     pub template: String,
     pub dir: String,
+    pub dhcp: String,
+    pub pidfile: String,
+    /// the core keeps br-lan's IPv6 off while this flag exists (guard_duties `lanv6`)
+    pub lan_v6_flag: String,
+    pub lan_v6_sys: String,
 }
 
 pub fn rows(c: &super::Cfg) -> Vec<Row> {
     let mut v = Vec::new();
+    v.extend(dns_orphan(c));
     if !std::path::Path::new(&c.chill.env).is_file() {
         return v;
     }
     v.push(api(c));
+    v.extend(lan_v6(c));
     v.extend(home_exit(c));
     v
+}
+
+/// 1209X-R1: CHILL and the AI gate are IPv4 only (chill.sh); while br-lan has IPv6, a client
+/// with its own DNS goes around both over v6. Shown only when br-lan's IPv6 is on; the default
+/// is not flipped here (the owner chooses with the flag).
+fn lan_v6(c: &super::Cfg) -> Option<Row> {
+    let on = std::fs::read_to_string(&c.chill.lan_v6_sys).ok()?.trim() == "0";
+    if !on {
+        return None;
+    }
+    let (z, e) = if std::path::Path::new(&c.chill.lan_v6_flag).exists() {
+        (
+            "设了 lan-ipv6-off，但 br-lan 的 IPv6 还开着（核心没在关它）".to_owned(),
+            "lan-ipv6-off is set, but br-lan still has IPv6 (the core is not turning it off)"
+                .to_owned(),
+        )
+    } else {
+        (
+            format!(
+                "局域网 IPv6 开着：自带 DNS 的设备走 IPv6 时不经过 CHILL 和 AI 闸门（要关就建 {}）",
+                c.chill.lan_v6_flag
+            ),
+            format!(
+                "LAN IPv6 is on: a device with its own DNS goes around CHILL and the AI gate over IPv6 (create {} to turn it off)",
+                c.chill.lan_v6_flag
+            ),
+        )
+    };
+    Some(row("warn", "lan-ipv6", "局域网 IPv6", z, "LAN IPv6", e))
+}
+
+/// 1204-N1: dnsmasq's upstream is CHILL's mihomo and nothing will run it (the core rolls it back
+/// once at start; this row shows what is left: no backup, or the roll-back did not take).
+fn dns_orphan(c: &super::Cfg) -> Option<Row> {
+    use crate::engines::chill_dns_orphan::{Paths, Verdict, check};
+    let v = check(&Paths {
+        dhcp: c.chill.dhcp.clone().into(),
+        dir: c.chill.dir.clone().into(),
+        pidfile: c.chill.pidfile.clone().into(),
+        proc: c.proc_dir.clone().into(),
+    });
+    let tail = match v {
+        Verdict::Fine => return None,
+        Verdict::Rollback => (
+            "；可执行 chill.sh restore-dns-if-orphan 回滚",
+            "; roll back with chill.sh restore-dns-if-orphan",
+        ),
+        Verdict::NoBackup => (
+            "，且没有 dhcp.backup 可回滚",
+            ", and there is no dhcp.backup to roll back to",
+        ),
+    };
+    Some(row(
+        "warn",
+        "chill-dns",
+        "CHILL DNS",
+        format!("DNS 指向代理（127.0.0.1）但代理没在跑{}", tail.0),
+        "CHILL DNS",
+        format!(
+            "DNS points at the proxy (127.0.0.1) but the proxy is not running{}",
+            tail.1
+        ),
+    ))
 }
 
 /// `cat tcp tcp6 | awk '$4 == "0A" && $2 ~ /:270F$/ {…print $2}' | sort -u`

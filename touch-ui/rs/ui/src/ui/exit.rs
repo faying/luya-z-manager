@@ -310,7 +310,11 @@ const XM_GLOBAL: usize = 1;
 const XM_KEEP_AI: usize = 2;
 const XM_ALL: usize = 3;
 const XM_OFF: usize = 4;
-const XM_N: usize = 5;
+/// 纯出国: the scenario that stops CHILL altogether and sends everything direct, AI only
+/// blocked where it is not served (core: pin `abroad_direct`)
+const XM_PURE: usize = 5;
+const XM_N: usize = 6;
+pub const PURE_ID: &str = "abroad_direct";
 pub const XM_ARM_MS: u32 = 4000;
 const XM_TOP: i32 = 62;
 
@@ -600,28 +604,49 @@ impl Ui {
     // so it takes two taps and says the cost.
     #[allow(clippy::needless_range_loop)]
     pub(super) fn exit_menu_refresh(&mut self) {
-        const LBL: [&str; XM_N] =
-            [n_("代理（和在国内一样）"), n_("全局"), n_("直连 · AI 不动"), n_("全部直连（AI 也直连）"), n_("关闭 CHILL（最省电）")];
+        const LBL: [&str; XM_N] = [
+            n_("代理（和在国内一样）"),
+            n_("全局"),
+            n_("直连 · AI 不动"),
+            n_("全部直连（AI 也直连）"),
+            n_("关闭 CHILL（最省电）"),
+            n_("纯出国（CHILL 关，全部直连）"),
+        ];
         let th = t();
         let sc = self.model.scenario.clone();
         let x = self.model.chill_exit_raw.clone().unwrap_or_default();
-        let on = sc.chill_on != 0;
+        let pure = sc.pin == PURE_ID;
+        let on = sc.chill_on != 0 && !pure;
         let e = self.ex.clone();
         for i in 0..XM_N {
-            let cur = on
-                && ((i == XM_PROXY && x == "proxy")
+            let cur = (i == XM_PURE && pure)
+                || on
+                    && ((i == XM_PROXY && x == "proxy")
                     || (i == XM_GLOBAL && x == "global")
                     || (i == XM_KEEP_AI && x == "direct_keep_ai")
-                    || (i == XM_ALL && x == "direct_all"));
+                        || (i == XM_ALL && x == "direct_all"));
             let mut text = tr(LBL[i]);
             // CHILL off: the first four mean nothing
             let mut col = if on { th.acc_t } else { th.t3 };
             let mut bg = 0;
+            if i == XM_PURE {
+                col = th.acc_t;
+                if pure {
+                    text = tr("纯出国 · 当前 · 点一下退出");
+                } else if self.ex.xm_off_arm.at != 0 && self.ex.xm_off_arm.id == XM_PURE as i32 {
+                    text = tr("再点一下：进入纯出国（CHILL 整个关掉）");
+                    col = 0xffffff;
+                    bg = th.fill_orange;
+                }
+            }
             if i == XM_OFF {
-                if !on {
+                if pure {
+                    text = tr("退出纯出国，打开 CHILL");
+                    col = th.t3;
+                } else if !on {
                     text = tr("打开 CHILL");
                     col = th.ok_t;
-                } else if self.ex.xm_off_arm.at != 0 {
+                } else if self.ex.xm_off_arm.at != 0 && self.ex.xm_off_arm.id == XM_OFF as i32 {
                     text = tr("再点一下：关闭（AI、VoWiFi 也直连）");
                     col = 0xffffff;
                     bg = th.fill_orange;
@@ -643,7 +668,9 @@ impl Ui {
                 e.xm_ok[i].set_pos(e.xm_lbl[i].x() - 22, 11);
             }
         }
-        e.xm_foot.set_text(if sc.auto_direct != 0 {
+        e.xm_foot.set_text(if pure {
+            tr("纯出国：CHILL 已关，全部直连；AI 只挡不支援的地区。回国自动退出")
+        } else if sc.auto_direct != 0 {
             tr("换国外卡已自动切到「直连 · AI 不动」，回国自动回到「代理」")
         } else {
             tr("换回国内卡后自动回到「代理」")
@@ -666,9 +693,55 @@ impl Ui {
         kit::text_color(f, t().warn_t);
     }
 
+    /// 纯出国 in (pin) or out (back to automatic). Err = the core refused: its sentence.
+    fn pure_set(&mut self, enter: bool) -> Result<(), String> {
+        self.src.netinfo_pin(if enter { PURE_ID } else { "" });
+        self.sync();
+        let err = self.model.netinfo_action_error.clone().unwrap_or_default();
+        if !err.is_empty() {
+            return Err(err);
+        }
+        // Home's card and the network page follow
+        self.src.scenario_kick();
+        Ok(())
+    }
+
+    /// The sheet's foot says why a 纯出国 tap did not go through.
+    fn pure_refused(&mut self, err: &str) {
+        self.exit_menu_refresh();
+        let f = self.ex.xm_foot;
+        f.set_text(crate::cf!(tr("没成功：%s"), err));
+        kit::text_color(f, t().warn_t);
+    }
+
     fn exit_pick(&mut self, i: usize) {
         const STATE: [&str; 4] = ["proxy", "global", "direct_keep_ai", "direct_all"];
         let sc = self.model.scenario.clone();
+        let pure = sc.pin == PURE_ID;
+        if i == XM_PURE || (pure && i == XM_OFF) {
+            // out: one tap (CHILL comes back). in: two taps, it stops CHILL altogether
+            if pure {
+                match self.pure_set(false) {
+                    Ok(()) => self.exit_menu_set(false),
+                    Err(e) => self.pure_refused(&e),
+                }
+                self.home_sc_force();
+                return;
+            }
+            if self.ex.xm_off_arm.tap(XM_PURE as i32, lv::tick_get(), XM_ARM_MS) {
+                match self.pure_set(true) {
+                    Ok(()) => self.exit_menu_set(false),
+                    Err(e) => self.pure_refused(&e),
+                }
+                self.home_sc_force();
+            } else {
+                self.exit_menu_refresh();
+            }
+            return;
+        }
+        if pure {
+            return;
+        }
         if i == XM_OFF {
             if sc.chill_on == 0 {
                 // 打开

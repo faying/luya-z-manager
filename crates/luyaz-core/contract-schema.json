@@ -3640,6 +3640,11 @@
               "type": "boolean",
               "x-u60-level": "normal"
             },
+            "band": {
+              "description": "the band this radio is on: \"2g\", \"5g\" or \"6g\" (a radio mode can move it)",
+              "type": "string",
+              "x-u60-level": "normal"
+            },
             "channel": {
               "description": "uci as set (\"0\"/\"auto\" = automatic)",
               "type": "string",
@@ -3678,6 +3683,7 @@
           },
           "required": [
             "ap_on",
+            "band",
             "channel",
             "encryption",
             "has_password",
@@ -3774,6 +3780,11 @@
           "type": "boolean",
           "x-u60-level": "normal"
         },
+        "radio_mode": {
+          "description": "`luyaz_wifi::modes` id of the layout, \"custom\" when it is none of them",
+          "type": "string",
+          "x-u60-level": "normal"
+        },
         "wifi6": {
           "description": "`zte_mbb.wifi6_switch` not \"0\" (missing counts as on, as the stock page does)",
           "type": "boolean",
@@ -3786,6 +3797,7 @@
         "country",
         "guest",
         "on",
+        "radio_mode",
         "wifi6"
       ],
       "title": "Wifi",
@@ -3793,9 +3805,13 @@
     },
     "wifi_dfs": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "The 5 GHz channel guard (`engines::wifi_dfs`, design wifi-dfs-guard): 5 GHz wanted on (uci)\nand serving (`up`), on which channel and width (MHz) and whether that touches a DFS channel;\n`auto`: the owner's fallback switch. `down_since`: wanted on but not serving since (device\nwall clock). `override_*`: the fallback is in place, what goes back and when (`restore_at`,\nno earlier and only with no station and no call). `last_event`: `moved`/`narrowed`/`down`/\n`back`/`fallback`/`restored`, or `\"\"`.",
+      "description": "The 5 GHz channel guard (`engines::wifi_dfs`, design wifi-dfs-guard): 5 GHz wanted on (uci)\nand serving (`up`) or still in its radar check (`cac`, starting, not down), on which channel\nand width (MHz) and whether that touches a DFS channel;\n`auto`: the owner's fallback switch. `down_since`: wanted on but not serving since (device\nwall clock). `override_*`: the fallback is in place, what goes back and when (`restore_at`,\nno earlier and only with no station and no call). `last_event`: `moved`/`narrowed`/`down`/\n`back`/`fallback`/`restored`, or `\"\"`.",
       "properties": {
         "auto": {
+          "type": "boolean",
+          "x-u60-level": "normal"
+        },
+        "cac": {
           "type": "boolean",
           "x-u60-level": "normal"
         },
@@ -3884,6 +3900,7 @@
       "required": [
         "want_5g",
         "up",
+        "cac",
         "auto",
         "last_event"
       ],

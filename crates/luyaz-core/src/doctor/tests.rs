@@ -330,6 +330,44 @@ fn scenarios() {
 }
 
 #[test]
+fn chill_dns_orphan_row() {
+    let base = r#"mkdir -p "$T/chilldir/bin" "$T/proc"
+export DOC_CHILL_DIR=$T/chilldir DOC_CHILL_DHCP=$T/dhcp DOC_CHILL_PID=$T/chill.pid
+printf "config dnsmasq 'lan_dns'\n\toption noresolv '1'\n\tlist server '127.0.0.1'\n" >"$T/dhcp"
+"#;
+    let row = |extra: &str| {
+        let t = rust(&fixture(&format!("{base}{extra}")), Mode::Tsv).0;
+        t.lines()
+            .find(|l| l.contains("\tchill-dns\t"))
+            .map(str::to_owned)
+    };
+    // disabled + a backup: warn, naming the roll-back command
+    let r = row(r#": >"$T/chilldir/disabled"; : >"$T/chilldir/dhcp.backup""#).unwrap();
+    assert!(r.starts_with("warn\t") && r.contains("DNS 指向代理"), "{r}");
+    assert!(r.contains("restore-dns-if-orphan"), "{r}");
+    // no backup: says so
+    let r = row(r#": >"$T/chilldir/disabled""#).unwrap();
+    assert!(r.contains("dhcp.backup"), "{r}");
+    // CHILL will be started by rc.local (programs executable, not disabled): no row
+    assert_eq!(
+        row(
+            r#"printf '#!/bin/sh\n' >"$T/chilldir/chill.sh"; cp "$T/chilldir/chill.sh" "$T/chilldir/bin/mihomo"; chmod +x "$T/chilldir/chill.sh" "$T/chilldir/bin/mihomo""#
+        ),
+        None
+    );
+    // mihomo alive: no row
+    assert_eq!(
+        row(r#": >"$T/chilldir/disabled"; mkdir "$T/proc/4242"; echo 4242 >"$T/chill.pid""#),
+        None
+    );
+    // DNS normal: no row
+    assert_eq!(
+        row(r#": >"$T/chilldir/disabled"; printf "config dnsmasq 'lan_dns'\n" >"$T/dhcp""#),
+        None
+    );
+}
+
+#[test]
 fn chill_rows() {
     let base = r#"mkdir -p "$T/proc/net"
 printf '#!/bin/sh\ncase "$*" in *public/status*) cat %s/public 2>/dev/null ;; *%%E9%%87%%8C) cat %s/proxy 2>/dev/null ;; esac\nexit 0\n' "$T" "$T" >"$T/bin/wget"
@@ -354,6 +392,10 @@ export DOC_IP=$T/bin/ip DOC_CHILL_STATE=$T/chill.state
         r#"printf "CHILL_HOME_EXIT='192.0.2.10:1080'\n" >"$T/chill.env"; echo '{"state":"direct","reason":"idle"}' >"$T/chill.state""#,
         r#"printf "CHILL_HOME_EXIT='192.0.2.10:1080'\n" >"$T/chill.env"; echo '{"state":"running","reason":null}' >"$T/chill.state"; echo "192.0.2.10 via 10.1.2.4 dev rmnet_data0" >"$T/iproute""#,
         run_ts,
+        // 1209X-R1 LAN IPv6: on without the flag, on with the flag, off with the flag (no row)
+        r#": >"$T/chill.env"; echo 0 >"$T/lanv6""#,
+        r#": >"$T/chill.env"; echo 0 >"$T/lanv6"; : >"$T/lan-ipv6-off""#,
+        r#": >"$T/chill.env"; echo 1 >"$T/lanv6"; : >"$T/lan-ipv6-off""#,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -929,4 +971,50 @@ fn a_card_not_recognised_gets_a_row_otherwise_none() {
     let (lv, zh, en) = cards_text(&bad).unwrap();
     assert_eq!(lv, "warn");
     assert!(zh.contains("卡槽 2") && en.contains("slot 2"), "{zh} / {en}");
+}
+
+#[test]
+fn safe_mode_row_only_while_the_mark_exists() {
+    let dir = std::env::temp_dir().join(format!("doctor-safe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mark = dir.join("SAFE");
+    let p = mark.to_string_lossy().into_owned();
+    let cfg = Cfg::from(&|k| (k == "DOC_SAFE").then(|| p.clone()));
+    assert!(safe_mode(&cfg).is_none(), "no mark, no row");
+    std::fs::write(&mark, "2026-12-09 10:00:00 连续 3 次开机不到 10 分钟就又重启\nsecond line\n").unwrap();
+    let r = safe_mode(&cfg).expect("row");
+    assert_eq!(r.level, "warn");
+    assert_eq!(r.id, "safe");
+    assert!(r.detail.contains("连续 3 次开机"), "{}", r.detail);
+    assert!(!r.detail.contains("second line"));
+    assert!(r.detail_en.contains("SAFE is on"));
+    // a mark that is not UTF-8 or empty still gives a row
+    std::fs::write(&mark, b"\xff\xfe").unwrap();
+    assert!(safe_mode(&cfg).is_some());
+    std::fs::write(&mark, "").unwrap();
+    assert!(safe_mode(&cfg).is_some());
+    // the inits test `[ -e ]`: a directory named SAFE keeps them down too, so it is a row
+    std::fs::remove_file(&mark).unwrap();
+    std::fs::create_dir(&mark).unwrap();
+    assert!(safe_mode(&cfg).is_some(), "SAFE as a directory");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ipa_tx_queue_stalls_are_counted_across_queues() {
+    let dir = std::env::temp_dir().join(format!("doctor-ipatxq-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let d = dir.to_string_lossy().into_owned();
+    let c = Cfg::from(&|k| (k == "DOC_IPA_QUEUES").then(|| d.clone()));
+    assert!(ipa_txq(&c).is_none(), "no netdev, no row");
+    for (q, n) in [("tx-0", "7\n"), ("tx-1", "0\n"), ("tx-2", "bad"), ("rx-0", "9\n")] {
+        std::fs::create_dir_all(dir.join(q)).unwrap();
+        std::fs::write(dir.join(q).join("tx_timeout"), n).unwrap();
+    }
+    let r = ipa_txq(&c).unwrap();
+    assert_eq!((r.level, r.id), ("ok", "ipa-txq"));
+    assert!(r.detail.contains("7 次") && r.detail_en.contains("7 times"), "{r:?}");
+    std::fs::write(dir.join("tx-0/tx_timeout"), "0\n").unwrap();
+    assert!(ipa_txq(&c).is_none(), "none this boot: no row");
+    let _ = std::fs::remove_dir_all(&dir);
 }

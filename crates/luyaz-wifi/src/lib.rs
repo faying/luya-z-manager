@@ -65,7 +65,9 @@ use serde_json::{json, Value};
 mod run;
 pub mod dfs;
 pub mod layout;
+pub mod modes;
 pub mod scan;
+pub mod switch;
 
 pub use run::{check_slot, kill_group, output_within, Slot, SlotState};
 
@@ -306,7 +308,7 @@ const LOAD_STATUS: &str = "/tmp/zte_wlan_load_status";
 
 /// Modification time of the status file, taken before a write/reload so an old `failed` left by an
 /// earlier attempt is not mistaken for this one.
-fn load_status_mtime() -> Option<std::time::SystemTime> {
+pub fn load_status_mtime() -> Option<std::time::SystemTime> {
     std::fs::metadata(LOAD_STATUS).and_then(|m| m.modified()).ok()
 }
 
@@ -320,7 +322,7 @@ fn load_failed_since(
 }
 
 /// Read the file now and apply `load_failed_since`. A read error is "not failed" (never a reason to abort).
-fn power_on_failed_since(before: Option<std::time::SystemTime>) -> bool {
+pub fn power_on_failed_since(before: Option<std::time::SystemTime>) -> bool {
     let (Some(mtime), Ok(text)) = (load_status_mtime(), std::fs::read_to_string(LOAD_STATUS)) else {
         return false;
     };
@@ -344,6 +346,22 @@ fn poll_until_abort(deadline: Duration, mut done: impl FnMut() -> bool, mut abor
     }
 }
 
+/// (interface, band) of every AP that is on a channel and whose hostapd says ENABLED.
+pub fn on_air() -> Vec<(String, modes::Band)> {
+    let Some(text) = output_within(Command::new("iw").arg("dev"), CMD_TIMEOUT)
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    else {
+        return Vec::new();
+    };
+    modes::parse_air(&text)
+        .into_iter()
+        .filter(|(iface, ..)| hostapd_enabled(iface))
+        .map(|(iface, mhz, _)| (iface, modes::Band::of_freq(mhz)))
+        .collect()
+}
+
 /// Is anything broadcasting right now? Cheap, read-only, no side effects.
 ///
 /// Exists so callers can ask "does this need repairing?" before reaching for
@@ -354,6 +372,16 @@ pub fn beaconing() -> bool {
     n > 0 && n != usize::MAX
 }
 
+/// A single-band radio mode keeps the second AP off: "both on" means what the mode has.
+fn second_idle(h: &dyn Host) -> bool {
+    h.uci_get(modes::IDLE).as_deref() == Some("1")
+}
+
+/// What to write for the second AP when `ap_2g`/`ap_5g` are asked for.
+fn second_wanted(idle: bool, ap_2g: bool, ap_5g: bool) -> bool {
+    ap_5g && !(idle && ap_2g)
+}
+
 /// Both APs configured on *and* both answering ENABLED — exactly what `apply`'s
 /// own verify would accept after `apply(true, true)`. When this holds, applying
 /// "both on" again would only tear the wiphy down and rebuild it, dropping every
@@ -362,7 +390,8 @@ pub fn beaconing() -> bool {
 /// Only ever used to skip turning Wi-Fi *on*. It proves presence, which is safe;
 /// there is no equivalent shortcut for "off" (see `hostapd_enabled`).
 pub fn fully_on(h: &dyn Host) -> bool {
-    snapshot(h) == (true, true) && beaconing() && hostapd_enabled(IFACE_2G) && hostapd_enabled(IFACE_5G)
+    let second = !second_idle(h);
+    snapshot(h) == (true, second) && beaconing() && hostapd_enabled(IFACE_2G) && (!second || hostapd_enabled(IFACE_5G))
 }
 
 /// Snapshot of what the AP interfaces are currently configured as, for rollback.
@@ -397,6 +426,7 @@ pub fn apply(h: &dyn Host, ap_2g: bool, ap_5g: bool) -> Result<Value, String> {
 pub fn apply_locked(h: &dyn Host, lk: &WifiLock, ap_2g: bool, ap_5g: bool) -> Result<Value, String> {
     // The stock UI's "Wi-Fi off" is its own master switch, not these flags:
     // under it, enabling the APs does nothing. Turning on means that one too.
+    let ap_5g = second_wanted(second_idle(h), ap_2g, ap_5g);
     let status_before = load_status_mtime();
     let vendor_on = vendor_on_if_off(h, lk, ap_2g || ap_5g);
     // Writes and reloads even when uci already says so (a retry repairs that

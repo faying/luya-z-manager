@@ -281,7 +281,7 @@ pub fn name(kind: &str, sub: Option<&str>) -> (String, String) {
         }
         "core-crash" => ("数据服务崩溃", "Data service crash"),
         "ui-crash" => ("触屏闪退", "Screen UI crash"),
-        "web-crash" => ("管理网页崩溃", "Admin web crash"),
+        "web-crash" => ("管理网页崩溃", "Web admin crash"),
         "sentinel-crash" => ("哨兵崩溃", "Sentinel crash"),
         "ui-gave-up" => ("触屏换回原厂", "Stock UI fallback"),
         "wifi-restore-failed" => ("Wi-Fi没打开", "Wi-Fi won't start"),

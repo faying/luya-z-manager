@@ -1346,10 +1346,24 @@ impl Ui {
         self.set(title, cf!(tr("到了%s"), &here));
         self.set(when, super::diagnose::ago(now - l.at));
         let used = String::from_utf8_lossy(&fmt_bytes_total(l.rx + l.tx)).into_owned();
-        match name(l.from) {
-            Some(from) => self.set(note, cf!(tr("从%s来 · 落地以来 %s"), &from, &used)),
-            None => self.set(note, cf!(tr("落地以来 %s"), &used)),
-        }
+        // the first time here (the core's passport, DR7-2): 「第一次来」, and when the line is too
+        // long for the card the 「从…来」 goes first
+        let first = l.first != 0;
+        let text = match name(l.from) {
+            Some(from) if first => {
+                let long = cf!(tr("从%s来 · 第一次来 · 落地以来 %s"), &from, &used);
+                let w = note.style_width(0);
+                if w > 0 && lv::text_w(&long, note.style_text_font(0)) > w {
+                    cf!(tr("第一次来 · 落地以来 %s"), &used)
+                } else {
+                    long
+                }
+            }
+            Some(from) => cf!(tr("从%s来 · 落地以来 %s"), &from, &used),
+            None if first => cf!(tr("第一次来 · 落地以来 %s"), &used),
+            None => cf!(tr("落地以来 %s"), &used),
+        };
+        self.set(note, text);
         if !was {
             kit::show(card, true);
             self.home_reflow();

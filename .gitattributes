@@ -1,0 +1,14 @@
+# Scripts run on the device under busybox ash, which fails on a CR at the end of a
+# line. A Windows clone with core.autocrlf=true would add one, so pin them to LF
+# (onboard/build-kit.sh refuses a kit with CRLF scripts as a second check).
+*.sh text eol=lf
+*.init text eol=lf
+onboard/device/** text eol=lf
+onboard/firmware-capabilities.matrix.json text eol=lf
+touch-ui/scripts/** text eol=lf
+# Bytes compared or shipped as-is.
+*.png binary
+*.ttf binary
+*.otf binary
+*.bin binary
+*.cwasm binary

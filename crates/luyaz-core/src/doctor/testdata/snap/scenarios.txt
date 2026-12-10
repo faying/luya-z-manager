@@ -2908,7 +2908,7 @@ mkdir -p "$T/proc/200" "$T/proc/201"; echo zte_mqtt_sdk_st >"$T/proc/200/comm"; 
 ok	boot-sync	开机同步	原厂服务都已登记，开机已放行
 ok	fota	ZTE 自动升级	已关闭
 ok	whiteout	开机链接	开机同步名单里的服务没有被屏蔽
-ok	phonehome	原厂外联上报	MQTT 上报开着（在跑）；TR-069 开着（没在跑），没配服务器；打点开关 2 个开着；应用库更新（smart_manage）在跑
+warn	phonehome	原厂外联上报	MQTT 上报开着（在跑）；TR-069 开着（没在跑），没配服务器；打点开关 2 个开着；应用库更新（smart_manage）在跑
 ok	rpc-acl	匿名权限	出厂/ADB 方法要登录才能调
 ok	svc-luyaz-core	数据服务进程	在运行，由 procd 监督（退出会自动拉起）
 ok	svc-luyaz-sentinel	哨兵进程（屏幕和看门狗）	在运行，由 procd 监督（退出会自动拉起）
@@ -2928,7 +2928,7 @@ ok	manifest	清单	还没有清单
 ok	boot-sync	开机同步	原厂服务都已登记，开机已放行	Boot sync	All stock services registered (sync success)
 ok	fota	ZTE 自动升级	已关闭	ZTE auto-update	Off
 ok	whiteout	开机链接	开机同步名单里的服务没有被屏蔽	Boot links	No boot-sync service is masked
-ok	phonehome	原厂外联上报	MQTT 上报开着（在跑）；TR-069 开着（没在跑），没配服务器；打点开关 2 个开着；应用库更新（smart_manage）在跑	Stock phone-home	MQTT reporting on (running); TR-069 on (not running), no server set; 2 analytics switches on; app catalog updates (smart_manage) running
+warn	phonehome	原厂外联上报	MQTT 上报开着（在跑）；TR-069 开着（没在跑），没配服务器；打点开关 2 个开着；应用库更新（smart_manage）在跑	Stock phone-home	MQTT reporting on (running); TR-069 on (not running), no server set; 2 analytics switches on; app catalog updates (smart_manage) running
 ok	rpc-acl	匿名权限	出厂/ADB 方法要登录才能调	Anonymous RPC	Factory/ADB methods need a login
 ok	svc-luyaz-core	数据服务进程	在运行，由 procd 监督（退出会自动拉起）	Data service process	Running, supervised by procd (restarted if it exits)
 ok	svc-luyaz-sentinel	哨兵进程（屏幕和看门狗）	在运行，由 procd 监督（退出会自动拉起）	Sentinel process (screen and watchdog)	Running, supervised by procd (restarted if it exits)
@@ -2948,7 +2948,7 @@ ok	manifest	清单	还没有清单	Manifest	No manifest yet
   ● 开机同步：原厂服务都已登记，开机已放行
   ● ZTE 自动升级：已关闭
   ● 开机链接：开机同步名单里的服务没有被屏蔽
-  ● 原厂外联上报：MQTT 上报开着（在跑）；TR-069 开着（没在跑），没配服务器；打点开关 2 个开着；应用库更新（smart_manage）在跑
+  ▲ 原厂外联上报：MQTT 上报开着（在跑）；TR-069 开着（没在跑），没配服务器；打点开关 2 个开着；应用库更新（smart_manage）在跑
   ● 匿名权限：出厂/ADB 方法要登录才能调
   ● 数据服务进程：在运行，由 procd 监督（退出会自动拉起）
   ● 哨兵进程（屏幕和看门狗）：在运行，由 procd 监督（退出会自动拉起）
@@ -2984,7 +2984,7 @@ printf "zwrt_mqtt.config.mqttOnreportEnable='0'\n" >"$T/mqtt"; printf "zwrt_tr06
 ok	boot-sync	开机同步	原厂服务都已登记，开机已放行
 ok	fota	ZTE 自动升级	已关闭
 ok	whiteout	开机链接	开机同步名单里的服务没有被屏蔽
-ok	phonehome	原厂外联上报	MQTT 上报关着；TR-069 开着（没在跑），配了服务器；打点开关 0 个开着；应用库更新（smart_manage）没在跑
+warn	phonehome	原厂外联上报	MQTT 上报关着；TR-069 开着（没在跑），配了服务器；打点开关 0 个开着；应用库更新（smart_manage）没在跑
 ok	rpc-acl	匿名权限	出厂/ADB 方法要登录才能调
 ok	svc-luyaz-core	数据服务进程	在运行，由 procd 监督（退出会自动拉起）
 ok	svc-luyaz-sentinel	哨兵进程（屏幕和看门狗）	在运行，由 procd 监督（退出会自动拉起）
@@ -3004,7 +3004,7 @@ ok	manifest	清单	还没有清单
 ok	boot-sync	开机同步	原厂服务都已登记，开机已放行	Boot sync	All stock services registered (sync success)
 ok	fota	ZTE 自动升级	已关闭	ZTE auto-update	Off
 ok	whiteout	开机链接	开机同步名单里的服务没有被屏蔽	Boot links	No boot-sync service is masked
-ok	phonehome	原厂外联上报	MQTT 上报关着；TR-069 开着（没在跑），配了服务器；打点开关 0 个开着；应用库更新（smart_manage）没在跑	Stock phone-home	MQTT reporting off; TR-069 on (not running), server set; 0 analytics switches on; app catalog updates (smart_manage) not running
+warn	phonehome	原厂外联上报	MQTT 上报关着；TR-069 开着（没在跑），配了服务器；打点开关 0 个开着；应用库更新（smart_manage）没在跑	Stock phone-home	MQTT reporting off; TR-069 on (not running), server set; 0 analytics switches on; app catalog updates (smart_manage) not running
 ok	rpc-acl	匿名权限	出厂/ADB 方法要登录才能调	Anonymous RPC	Factory/ADB methods need a login
 ok	svc-luyaz-core	数据服务进程	在运行，由 procd 监督（退出会自动拉起）	Data service process	Running, supervised by procd (restarted if it exits)
 ok	svc-luyaz-sentinel	哨兵进程（屏幕和看门狗）	在运行，由 procd 监督（退出会自动拉起）	Sentinel process (screen and watchdog)	Running, supervised by procd (restarted if it exits)
@@ -3024,7 +3024,7 @@ ok	manifest	清单	还没有清单	Manifest	No manifest yet
   ● 开机同步：原厂服务都已登记，开机已放行
   ● ZTE 自动升级：已关闭
   ● 开机链接：开机同步名单里的服务没有被屏蔽
-  ● 原厂外联上报：MQTT 上报关着；TR-069 开着（没在跑），配了服务器；打点开关 0 个开着；应用库更新（smart_manage）没在跑
+  ▲ 原厂外联上报：MQTT 上报关着；TR-069 开着（没在跑），配了服务器；打点开关 0 个开着；应用库更新（smart_manage）没在跑
   ● 匿名权限：出厂/ADB 方法要登录才能调
   ● 数据服务进程：在运行，由 procd 监督（退出会自动拉起）
   ● 哨兵进程（屏幕和看门狗）：在运行，由 procd 监督（退出会自动拉起）

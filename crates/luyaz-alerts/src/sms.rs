@@ -40,6 +40,10 @@ const NEVER: &[&str] = &[
     "agent-change",
     "tailnet-poller",
     "lan-new-device",
+    // Lost & Found (lz_run.rs): the stranger's-card warning and the command answers are texted
+    // by the core itself, to the owner's own numbers; these are the events for the agent
+    "lost-sim-swap",
+    "lost-cmd",
     // heat care (owner 10-29): warm and hot are inbox only; critical is regress-heat, texted
     "heat-protect",
     // R18-P2-01 stock anomalies (owner 10-23): inbox and MCP only while false alarms are watched
@@ -277,6 +281,8 @@ fn body_zh(kind: &str) -> String {
         "sentinel-crash" => "U60的看门程序意外退出，已自动重启。不用管。",
         "agent-silent" => "自动管理Wi-Fi的程序没反应了，Wi-Fi会保持打开，上网不受影响。",
         "wifi-5g-down" => "U60的5G Wi-Fi停了5分钟还没恢复，2.4G不受影响。可在管理网页重开Wi-Fi。",
+        "wifi-mode-2g-only" => "U60切换Wi-Fi射频模式没成功，原来的设置也没起来，现在只开着2.4G。可在管理网页重新选模式。",
+        "wifi-mode-down" => "U60切换Wi-Fi射频模式没成功，Wi-Fi没有恢复。可经USB或Tailscale进管理网页重开Wi-Fi。",
         _ => return format!("有新告警（{kind}），请到管理网页「系统→告警」查看。"),
     };
     m.to_string()
@@ -303,6 +309,8 @@ fn body_en(kind: &str) -> String {
         "sentinel-crash" => "Watchdog crashed; restarted; no action",
         "agent-silent" => "Wi-Fi automation silent; Wi-Fi kept on",
         "wifi-5g-down" => "5 GHz Wi-Fi down 5+ min; 2.4 GHz still on",
+        "wifi-mode-2g-only" => "Radio mode switch failed; 2.4 GHz only now",
+        "wifi-mode-down" => "Radio mode switch failed; Wi-Fi is off",
         // a kind is ASCII by alert-lib's rules; kept to 17 safe chars so the SMS stays one
         // message whatever comes in
         _ => {
@@ -628,6 +636,13 @@ struct Locked {
 }
 
 impl Alerts {
+    /// The card is away from home for SMS charges: a scenario says `abroad`, or the core saw a
+    /// network of another country ([`ROAMING_FLAG`]). The alert SMS and the SMS forwarder both
+    /// ask this, so they never disagree.
+    pub fn away_from_home(&self) -> bool {
+        self.exists("abroad") || self.exists(ROAMING_FLAG)
+    }
+
     fn lock(&self) -> std::io::Result<Locked> {
         self.ensure_dir()?;
         let f = fs::OpenOptions::new()
@@ -892,7 +907,7 @@ impl Alerts {
                     verdict(&Facts {
                         kind: &ev.kind,
                         number: number.as_deref(),
-                        abroad: self.exists("abroad") || self.exists(ROAMING_FLAG),
+                        abroad: self.away_from_home(),
                         sms_abroad: self.exists("sms-abroad"),
                         clock_ok,
                         // a resend of an uncertain claim is not rate-limited: it may never have

@@ -52,6 +52,7 @@ fn name(key: &str) -> Words {
         | "wifi.set_module" | "wifi.set_chip" => ("Wi-Fi", "Wi-Fi"),
         "wifi.settings" | "wifi.main" => ("Wi-Fi 设置", "Wi-Fi settings"),
         "wifi.guest" => ("访客 Wi-Fi", "Guest Wi-Fi"),
+        "wifi.radio_mode" => ("射频模式", "Radio mode"),
         "wifi.psm.set" => ("Wi-Fi 省电", "Wi-Fi power save"),
         "wifi.power_save" => ("Wi-Fi 节能", "Wi-Fi power save"),
         "nfc.set" => ("碰一碰", "NFC"),
@@ -213,6 +214,8 @@ fn plain_result(result: &str) -> (&'static str, &'static str, &'static str) {
         "ok" => ("已改", "Done", "ok"),
         "failed" => ("没改成", "Failed", "bad"),
         "requested" => ("已发出", "Sent", "ok"),
+        // 1207-S1：发短信时没拿到最终答复，可能已经发出
+        "unknown" => ("结果未知", "Result unknown", "warn"),
         "queued" => ("排队中", "Queued", "warn"),
         "replaced" => ("被新的替换", "Replaced", "warn"),
         "dropped" => ("没执行", "Dropped", "warn"),

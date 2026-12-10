@@ -220,6 +220,14 @@ pub static ROUTES: &[Route] = &[
         "流量 liuliang 用量 每天 按卡 usage data traffic 流量统计"
     ),
     r!(
+        "/passport",
+        "Passport",
+        "护照",
+        "Globe",
+        Charts,
+        "护照 huzhao 去过 国家 运营商 passport countries"
+    ),
+    r!(
         "/clients",
         "Clients",
         "已连设备",
@@ -275,6 +283,14 @@ pub static ROUTES: &[Route] = &[
         "SimCard",
         Network,
         "esim e卡 profile lpac 换卡"
+    ),
+    r!(
+        "/tools/location",
+        "Device Location",
+        "设备定位",
+        "MapPin",
+        Tools,
+        "location locate gps 定位 位置 地图 dingwei"
     ),
     r!(
         "/router/qci",

@@ -59,8 +59,17 @@ impl Engine {
         let _ = fs::create_dir_all(self.p(DIR));
         match parsed.get("id").and_then(|v| v.as_str()) {
             Some(id) => {
-                if lk(&self.cfg).scenario(id).is_none() {
-                    return (400, json!({"ok": false, "error": format!("unknown scenario {id:?}")}));
+                {
+                    let cfg = lk(&self.cfg);
+                    let Some(scen) = cfg.scenario(id) else {
+                        return (400, json!({"ok": false, "error": format!("unknown scenario {id:?}")}));
+                    };
+                    if sc::is_manual(scen) && !sc::sim_abroad(&cfg, self.io.sim_mcc().as_deref()) {
+                        return (
+                            409,
+                            json!({"ok": false, "error": format!("{id:?} can only be chosen while abroad (the SIM is not from {})", cfg.home_mcc)}),
+                        );
+                    }
                 }
                 let _ = atomic_write(&self.p(PIN_FILE), id.as_bytes());
                 self.log(&format!("pinned to {id:?}"));

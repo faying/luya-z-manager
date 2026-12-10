@@ -24,6 +24,8 @@ pub use crate::action::{Action, Json};
 
 /// The scenario every failure and every boot falls back to.
 pub const AWAY_ID: &str = "away";
+/// The manual "all direct, abroad" scenario (`Detect::Manual`).
+pub const ABROAD_DIRECT_ID: &str = "abroad_direct";
 /// While pinned there are no scans; failed restores are retried this often.
 pub const PIN_RETRY_SECS: i64 = 60;
 /// The Wi-Fi guard's takeover is released after this much continuous running.
@@ -58,6 +60,7 @@ pub const ALLOWED_PATHS: &[&str] = &[
     "/api/services/chill/regions",
     "/api/services/chill/bypass",
     "/api/services/chill/exit",
+    "/api/services/chill/ai-gate",
     "/api/device/power-save",
 ];
 
@@ -148,6 +151,9 @@ pub enum Detect {
     Mcc { mccs: Vec<String> },
     /// Any known MCC that is not `home_mcc`; checked after every `Mcc` scenario.
     Abroad,
+    /// Never matched by detection: only a pin enters it, and only while abroad (the SIM's MCC is
+    /// not `home_mcc`); the host drops the pin when the MCC is home again.
+    Manual,
     /// When nothing else matches.
     Fallback,
 }
@@ -365,6 +371,69 @@ pub fn abroad_scenarios() -> Vec<Scenario> {
     }]
 }
 
+/// The AI gate's mode, saved before the scenario changes it and put back on leaving. Read from
+/// `ai_gate_mode` of the CHILL status, which is there whether the gate is on or not.
+pub fn chill_ai_gate_action(mode: &str) -> ScenarioAction {
+    ScenarioAction {
+        action: Action {
+            method: "PUT".into(),
+            path: "/api/services/chill/ai-gate".into(),
+            body: Some(Json::obj([("mode", Json::from(mode))])),
+        },
+        snapshot: Vec::new(),
+        verify_job: None,
+        verify_field: Some(FieldCheck {
+            path: CHILL_STATUS.into(),
+            pointer: CHILL_AI_GATE_MODE.into(),
+            equals: Json::from(mode),
+        }),
+        best_effort: true,
+        restore_on_exit: Some(RestoreOnExit {
+            read_path: CHILL_STATUS.into(),
+            read_pointer: CHILL_AI_GATE_MODE.into(),
+            field: "mode".into(),
+        }),
+    }
+}
+
+/// Where the AI gate's mode is in the CHILL status.
+pub const CHILL_AI_GATE_MODE: &str = "/data/ai_gate_mode";
+
+/// CHILL off, with nothing saved (the toggle hook records "back on when home" itself).
+pub fn chill_off_action() -> ScenarioAction {
+    ScenarioAction {
+        action: Action {
+            method: "POST".into(),
+            path: "/api/services/chill/disable".into(),
+            body: None,
+        },
+        snapshot: Vec::new(),
+        verify_job: Some("/api/services/chill/job".into()),
+        verify_field: None,
+        best_effort: true,
+        restore_on_exit: None,
+    }
+}
+
+/// 纯出国: abroad, by hand only. Wi-Fi on, CHILL off altogether, AI only blocked where the
+/// providers do not serve. The main group stays in the list so the abroad scenario's saved value
+/// is not restored on the way in (same key); the gate goes first so it is the floor's the moment
+/// CHILL stops.
+pub fn abroad_direct_scenarios() -> Vec<Scenario> {
+    vec![Scenario {
+        id: ABROAD_DIRECT_ID.into(),
+        name: "纯出国".into(),
+        detect: Detect::Manual,
+        inhibit_sleep: false,
+        actions: vec![
+            wifi_action(true),
+            chill_main_group_action("DIRECT"),
+            chill_ai_gate_action("floor"),
+            chill_off_action(),
+        ],
+    }]
+}
+
 /// The admin UI's starting point: no home networks filled in, so it never triggers until the
 /// owner names one.
 pub fn template() -> Config {
@@ -387,6 +456,7 @@ pub fn template() -> Config {
         },
     ];
     scenarios.extend(abroad_scenarios());
+    scenarios.extend(abroad_direct_scenarios());
     Config {
         version: 1,
         home_mcc: default_home_mcc(),
@@ -532,7 +602,27 @@ pub struct PendingRestore {
 
 /// Scenarios that mean "outside the home country".
 pub fn is_abroad(s: &Scenario) -> bool {
-    matches!(s.detect, Detect::Mcc { .. } | Detect::Abroad)
+    matches!(
+        s.detect,
+        Detect::Mcc { .. } | Detect::Abroad | Detect::Manual
+    )
+}
+
+/// Scenarios only a pin enters (see [`Detect::Manual`]).
+pub fn is_manual(s: &Scenario) -> bool {
+    matches!(s.detect, Detect::Manual)
+}
+
+/// Whether the SIM is a foreign one right now: its MCC is known and not the home one. What a
+/// manual scenario needs to be entered; unknown (no SIM, not read yet) is not abroad.
+pub fn sim_abroad(cfg: &Config, mcc: Option<&str>) -> bool {
+    mcc.is_some_and(|m| m != cfg.home_mcc)
+}
+
+/// The pin on `pinned` has to go: a manual scenario while the SIM is home. An unknown MCC keeps
+/// it (a read that failed is not a trip home).
+pub fn manual_pin_ends(cfg: &Config, pinned: &str, mcc: Option<&str>) -> bool {
+    cfg.scenario(pinned).is_some_and(is_manual) && mcc.is_some_and(|m| m == cfg.home_mcc)
 }
 
 /// `in_abroad_scenario`: whether a change the owner makes by hand now
@@ -580,10 +670,20 @@ pub fn restore_action(a: &ScenarioAction, saved: Json) -> Option<ScenarioAction>
 /// Pending restores the next scenario does not manage itself, in the order to run them.
 /// `next = None` is the engine switched off (everything is due).
 pub fn due_restores(pending: &[PendingRestore], next: Option<&Scenario>) -> Vec<String> {
+    due_restores_ex(pending, next, false)
+}
+
+/// [`due_restores`]; `abroad_due` makes the abroad-only entries due too (leaving a manual
+/// scenario: they undo what it did, even though the next scenario is an abroad one).
+pub fn due_restores_ex(
+    pending: &[PendingRestore],
+    next: Option<&Scenario>,
+    abroad_due: bool,
+) -> Vec<String> {
     let owned: Vec<String> = next
         .map(|s| s.actions.iter().filter_map(restore_key).collect())
         .unwrap_or_default();
-    let abroad_next = next.is_some_and(is_abroad);
+    let abroad_next = !abroad_due && next.is_some_and(is_abroad);
     let mut due: Vec<String> = pending
         .iter()
         .filter(|p| !owned.contains(&p.key) && !(p.while_abroad && abroad_next))
@@ -931,7 +1031,7 @@ pub fn detect_match(cfg: &Config, nets: &[Network], mcc: Option<&str>) -> Option
             Detect::Mcc { mccs } => mcc
                 .is_some_and(|m| mccs.iter().any(|x| x == m))
                 .then_some(None),
-            Detect::Abroad | Detect::Fallback => None,
+            Detect::Abroad | Detect::Manual | Detect::Fallback => None,
         };
         if let Some(ssid) = hit {
             return Some(Detected {

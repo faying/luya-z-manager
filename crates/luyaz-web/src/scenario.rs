@@ -638,6 +638,19 @@ pub struct PinRow {
     pub name: String,
     pub url: String,
     pub on: bool,
+    /// A manual scenario (纯出国) while the SIM is not a foreign one: not selectable.
+    pub locked: bool,
+}
+
+/// A scenario only a pin enters (`detect.type` manual).
+fn is_manual(def: &Value) -> bool {
+    def["detect"]["type"] == "manual"
+}
+
+/// The SIM is a foreign one (known, and not the home MCC): what a manual scenario needs.
+fn sim_abroad(s: &Value) -> bool {
+    let home = s["config"]["home_mcc"].as_str().unwrap_or("460");
+    s["sim_mcc"].as_str().is_some_and(|m| !m.is_empty() && m != home)
 }
 
 pub struct EntryRow {
@@ -841,10 +854,12 @@ pub fn view(g: &Got, l: Lang, sid: &str) -> View {
         .iter()
         .map(|d| {
             let id = d["id"].as_str().unwrap_or_default();
+            let on = pin_id.as_deref() == Some(id);
             PinRow {
                 name: name_of(s, d, l),
                 url: format!("{PATH}/ask/pin?id={}", enc(id)),
-                on: pin_id.as_deref() == Some(id),
+                on,
+                locked: is_manual(d) && !on && !sim_abroad(s),
             }
         })
         .collect();
@@ -1289,11 +1304,25 @@ async fn ask_pin(
         } else {
             let def = find(st, &a.id).ok_or_else(|| gone(l))?;
             let name = name_of(st, def, l);
+            if is_manual(def) && !sim_abroad(st) {
+                return Err(l
+                    .pick(
+                        "Only available while abroad (the SIM is not from the home country)",
+                        "只在国外才能选（现在插的是国内的卡）",
+                    )
+                    .into());
+            }
             (
                 Kind::Pin(Some(a.id.clone())),
-                t!(l,
-                    "The device switches to “{name}” now and stays there whatever it sees, also after a reboot.",
-                    "设备现在切到「{name}」，之后不管看到什么都停在这里，重启后也不变。"),
+                if is_manual(def) {
+                    t!(l,
+                        "The device switches to “{name}” now: CHILL is switched off, everything goes direct, and AI is blocked only where it is not served. It ends by itself when the SIM is back home, and CHILL comes back on.",
+                        "设备现在切到「{name}」：CHILL 整个关掉，全部直连，AI 只挡不支援的地区。换回国内的卡后自动结束，CHILL 会开回来。")
+                } else {
+                    t!(l,
+                        "The device switches to “{name}” now and stays there whatever it sees, also after a reboot.",
+                        "设备现在切到「{name}」，之后不管看到什么都停在这里，重启后也不变。")
+                },
                 t!(l, "Confirm: pin to “{name}”", "确认：固定为「{name}」"),
             )
         };
@@ -1965,6 +1994,34 @@ mod tests {
         let v = view(&got(Some(s), Some(Fail::Unreachable)), l, "");
         assert_eq!(v.tone, "stale");
         assert!(v.locked && v.meta.unwrap().contains("Settings stopped at"));
+    }
+
+    #[test]
+    fn the_manual_scenario_can_be_picked_only_while_abroad() {
+        let mut s = state(true);
+        s["config"]["scenarios"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"abroad_direct","name":"纯出国","detect":{"type":"manual"},"actions":[],"inhibit_sleep":false}));
+        let rows = |s: &Value| {
+            view(&got(Some(s.clone()), None), Lang::En, "")
+                .pin_rows
+                .into_iter()
+                .map(|r| (r.name, r.locked))
+                .collect::<Vec<_>>()
+        };
+        for mcc in [json!(null), json!("460")] {
+            s["sim_mcc"] = mcc;
+            let r = rows(&s);
+            assert!(r.last().unwrap().1, "{r:?}");
+            assert!(r[..r.len() - 1].iter().all(|x| !x.1), "{r:?}");
+        }
+        s["sim_mcc"] = json!("440");
+        assert!(rows(&s).iter().all(|x| !x.1));
+        // and while it is the pin it stays (so it can be left)
+        s["sim_mcc"] = json!("460");
+        s["pin"] = json!("abroad_direct");
+        assert!(rows(&s).iter().all(|x| !x.1));
     }
 
     #[test]

@@ -480,6 +480,51 @@ pub struct Jobs {
     pub guard_at: i64,
     /// `operate_mode` is not ONLINE.
     pub airplane: Option<bool>,
+    /// The SIM in now's registration rejects, newest first; None = not read (a core without it).
+    pub rejects: Option<Vec<Rej>>,
+}
+
+/// One row of the core's registration rejects ledger (`/api/netinfo/reg-rejects`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rej {
+    pub plmn: String,
+    /// 2G / 3G / 4G / 5G, or empty
+    pub radio: String,
+    pub cause: i64,
+    pub text: String,
+    pub count: i64,
+    pub last: i64,
+    pub this_boot: bool,
+}
+
+/// Rows shown at most.
+pub const REJ_SHOWN: usize = 8;
+
+/// The rows of the SIM in now (`mine`), newest first, at most [`REJ_SHOWN`].
+pub fn rejects_of(v: &Value, l: Lang) -> Vec<Rej> {
+    let s = |r: &Value, k: &str| r[k].as_str().unwrap_or("").to_string();
+    let mut out: Vec<Rej> = v["rows"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|r| r["mine"] == true)
+        .map(|r| Rej {
+            plmn: s(r, "plmn").chars().filter(char::is_ascii_digit).collect(),
+            radio: s(r, "radio"),
+            cause: r["cause"].as_i64().unwrap_or(0),
+            text: match (l, s(r, "text_en")) {
+                (Lang::En, e) if !e.is_empty() => e,
+                _ => s(r, "text"),
+            },
+            count: r["count"].as_i64().unwrap_or(0),
+            last: r["last"].as_i64().unwrap_or(0),
+            this_boot: r["this_boot"] == true,
+        })
+        .collect();
+    out.sort_by_key(|r| std::cmp::Reverse(r.last));
+    out.truncate(REJ_SHOWN);
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -520,6 +565,7 @@ impl Jobs {
             guard_target: g["target"].as_str().unwrap_or("").into(),
             guard_at: g["started_at"].as_i64().unwrap_or(0),
             airplane: None,
+            rejects: None,
         }
     }
     pub fn scanning(&self) -> bool {
@@ -564,6 +610,8 @@ pub struct NetView {
     pub ops: Option<Vec<Op>>,
     pub why: Option<String>,
     pub ni_err: Option<String>,
+    /// The registration rejects of the SIM in now; None = not read yet, or a core without them.
+    pub rejects: Option<Vec<Rej>>,
 }
 
 pub fn net_view(st: &St, jobs: Option<&Result<Jobs, Fail>>, l: Lang) -> NetView {
@@ -643,12 +691,29 @@ pub fn net_view(st: &St, jobs: Option<&Result<Jobs, Fail>>, l: Lang) -> NetView 
         ops: j.and_then(|j| j.shown().map(<[Op]>::to_vec)),
         why: st.stuck.then(|| stuck_reason(l).to_string()),
         ni_err: jobs.and_then(|r| r.as_ref().err()).map(|e| e.text(l)),
+        rejects: j.and_then(|j| j.rejects.clone()),
     }
 }
 
 impl NetView {
     pub fn rat(&self, r: &str) -> String {
         rat_name(r)
+    }
+    /// A reject row's second line: cause in words · how many times · when.
+    pub fn rej_sub(&self, r: &Rej) -> String {
+        let l = self.l;
+        let times = match l {
+            Lang::En if r.count == 1 => "once".to_string(),
+            Lang::En => format!("{}×", r.count),
+            Lang::Zh => format!("{} 次", r.count),
+        };
+        let when = if r.last > 0 { crate::device_info::ago(r.last, l) } else { String::new() };
+        let boot = if r.this_boot { "" } else { l.pick("before the last restart", "上次重启前") };
+        [format!("#{} {}", r.cause, r.text), times, when, boot.to_string()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 }
 
@@ -665,12 +730,14 @@ pub fn net_leaves(app: &Shared, jobs: Option<&Result<Jobs, Fail>>, l: Lang) -> V
 
 /// The agent's jobs + radio state, with the tab's session.
 async fn fetch_jobs(app: &Shared, who: &Caller, l: Lang) -> Result<Jobs, Fail> {
-    let (ni, ms) = tokio::join!(
+    let (ni, ms, rj) = tokio::join!(
         crate::agent::get(app, who, "/api/netinfo?lite=1"),
         crate::agent::get(app, who, "/api/modem/status"),
+        crate::agent::get(app, who, "/api/netinfo/reg-rejects"),
     );
     let mut j = Jobs::of(&ni?, l);
     j.airplane = ms.ok().and_then(|m| m["operate_mode"].as_str().map(|s| s != "ONLINE"));
+    j.rejects = rj.ok().map(|v| rejects_of(&v, l));
     Ok(j)
 }
 

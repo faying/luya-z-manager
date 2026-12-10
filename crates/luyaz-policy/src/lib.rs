@@ -10,9 +10,11 @@
 pub mod action;
 pub mod apn_pick;
 pub mod battery_eta;
+pub mod charge_hold;
 pub mod charge_policy;
 pub mod home_exit;
 pub mod manual_first;
+pub mod reg_recovery;
 pub mod roam_guard;
 pub mod scenario;
 pub mod scheduler;

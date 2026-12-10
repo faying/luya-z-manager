@@ -40,7 +40,7 @@
 | 详情 | Details | — |
 | 网络诊断 | Diagnose | Diagnose |
 | 摆放模式 | Placement | — |
-| 管理网页 | web admin（句中小写） | — |
+| 管理网页 | web admin（句中小写，单独作标签时 Web admin） | — |
 | CHILL | CHILL | CHILL |
 | 节点 | Nodes | — |
 | 规则 → 节点 | Rules → Nodes | — |
@@ -415,7 +415,7 @@ DESIGN.zh-CN.md §5 用来描述网页、跟框架无关的词。只在文档和
 | regress-blind | 看不见：蜂窝 / 出口 / 耗电 | Can't watch cellular / routes / power |
 | core-crash | 数据服务崩溃 | Data service crash |
 | ui-crash | 触屏闪退 | Screen UI crash |
-| web-crash | 管理网页崩溃 | Admin web crash |
+| web-crash | 管理网页崩溃 | Web admin crash |
 | sentinel-crash | 哨兵崩溃 | Sentinel crash |
 | ui-gave-up | 触屏换回原厂 | Stock UI fallback |
 | sentinel-silent | 哨兵没心跳 | Sentinel silent |

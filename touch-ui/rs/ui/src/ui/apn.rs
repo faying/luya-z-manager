@@ -4,7 +4,7 @@
 
 use super::network::{
     net_armed, net_busy, net_confirm, net_exit_sub, net_oper_text, net_rat_name, net_scene_name, NetFlash, NET_SCENE_ROWS,
-    NI_MAX_CELLS, NI_MAX_OPS,
+    NI_MAX_CELLS, NI_MAX_OPS, NI_MAX_REJS,
 };
 use super::{Sub, Ui, SUB_VIEW};
 use crate::cf;
@@ -559,6 +559,9 @@ impl Ui {
                     } else if n.scene_current == sc.id {
                         tag = tr("现在").into();
                         tag_col = th.acc_t;
+                    } else if sc.manual != 0 && !cur_abroad {
+                        // 纯出国: chosen by hand, only while abroad
+                        tag = tr("只在国外").into();
                     } else if sc.wifi_off != 0 && does.is_empty() {
                         tag = tr("会关 Wi-Fi").into();
                     }
@@ -863,6 +866,37 @@ impl Ui {
             self.set(rr, cf!("%s / %s", &dash(&cl.rsrp), &dash(&cl.rsrq)));
         }
 
-        self.net_reflow(if n.err.is_empty() { 0 } else { 22 }, scene_px, if two { 2 } else { 1 }, ops as i32, ncells as i32);
+        // 被拒记录: only on 运营商选择 (the page reads it) and only with a core that has them
+        let show_rej = n.rej_known != 0;
+        let nrej = if show_rej { (n.nrej.max(0) as usize).min(NI_MAX_REJS).min(n.rejs.len()) } else { 0 };
+        let net = &self.net;
+        let (rs, rc, rst) = (net.sec[5], net.card[5], net.rej_state);
+        kit::show(rs, show_rej);
+        kit::show(rc, show_rej);
+        self.set(rst, if nrej == 0 { tr("最近没有网络拒绝这张卡。") } else { "" });
+        let now = crate::data::util::wall();
+        for i in 0..NI_MAX_REJS {
+            let net = &self.net;
+            let (r, nm, det) = (net.rej_row[i], net.rej_name[i], net.rej_det[i]);
+            if i >= nrej {
+                kit::show(r, false);
+                continue;
+            }
+            let e = &n.rejs[i];
+            kit::show(r, true);
+            self.set(nm, if e.radio.is_empty() { e.plmn.clone() } else { format!("{} · {}", e.plmn, e.radio) });
+            let mut d = format!("#{} {} · {}", e.cause, e.text, String::from_utf8_lossy(&cf!(tr("%d 次"), e.count)));
+            if e.last > 0 {
+                d.push_str(" · ");
+                d.push_str(&super::diagnose::ago(now - e.last));
+            }
+            if e.this_boot == 0 {
+                d.push_str(" · ");
+                d.push_str(tr("上次重启前"));
+            }
+            self.set(det, d);
+        }
+
+        self.net_reflow(if n.err.is_empty() { 0 } else { 22 }, scene_px, if two { 2 } else { 1 }, ops as i32, ncells as i32, nrej as i32);
     }
 }

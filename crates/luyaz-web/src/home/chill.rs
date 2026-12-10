@@ -7,6 +7,14 @@
 //!        ─▶ "正在切换…" ─▶ PUT /api/services/chill/exit {"state":x} ─▶ read GET /api/services/chill
 //!           until exit == x (≤ 15 s) ─▶ result line in #hm-chill-op
 //! ```
+//! The AI gate's manual allow (on the gate line, only while AI is blocked going straight out of
+//! the cellular link):
+//! ```text
+//!  POST /home/chill/ai-allow/ask  ─▶ inline confirm in #hm-chill-op (tier 2)
+//!  POST /home/chill/ai-allow/set  ─▶ POST /api/services/chill/ai-gate/allow ─▶ read
+//!        /api/public/status until services.chill.ai_gate.open (≤ 15 s)
+//!  POST /home/chill/ai-allow/off  ─▶ DELETE the same (tier 1: back to the lookups' say)
+//! ```
 //! Only the write's own replies touch `#hm-chill-op`; a push sends the exit control alone and not at
 //! all while a write is in flight, so a result line or the pending choice survives every push.
 
@@ -49,6 +57,9 @@ impl Drop for Writing {
 pub(super) fn routes(r: Router<Shared>) -> Router<Shared> {
     r.route("/home/chill/exit", post(exit_set))
         .route("/home/chill/cancel", post(exit_cancel))
+        .route("/home/chill/ai-allow/ask", post(allow_ask))
+        .route("/home/chill/ai-allow/set", post(allow_set))
+        .route("/home/chill/ai-allow/off", post(allow_off))
 }
 
 fn exit_label(l: Lang, x: &str) -> &'static str {
@@ -283,6 +294,49 @@ fn ai_gate_line(l: Lang, g: &Value) -> Option<String> {
     if !g.is_object() || g["way"] == "ai" {
         return None;
     }
+    if g["manual"] == true && g["open"] == true {
+        let h = g["manual_left"].as_u64().unwrap_or(0).div_ceil(3600).max(1);
+        let text = match l {
+            Lang::En => format!("AI on: allowed by hand for this connection ({h} h left)"),
+            Lang::Zh => format!("AI 可用：这条连线已手动放行（还剩 {h} 小时）"),
+        };
+        return Some(format!(
+            "<p role=\"status\" class=\"hm-note\"><span class=\"nd-mark nd-mark--warn\"><span class=\"nd-mark__sym\" aria-hidden=\"true\">▲</span><span>{}</span></span></p>{}",
+            agent::esc(&text),
+            allow_button(l, false)
+        ));
+    }
+    let line = if g["mode"] == "floor" {
+        ai_gate_floor_line(l, g)
+    } else {
+        ai_gate_strict_line(l, g)
+    };
+    Some(format!("{line}{}", if allowable(g) { allow_button(l, true) } else { String::new() }))
+}
+
+/// The manual allow is offered: blocked going straight out of the cellular link, and not floor
+/// with every lookup agreeing on a place AI is not served (the core refuses that too).
+fn allowable(g: &Value) -> bool {
+    g["way"] == "cellular"
+        && g["open"] == false
+        && !(g["mode"] == "floor" && g["why"] == "unsupported")
+}
+
+/// `on`: 「这条连线手动放行」(asks first); else 「取消放行」(straight away).
+fn allow_button(l: Lang, on: bool) -> String {
+    let (url, text) = if on {
+        ("/home/chill/ai-allow/ask", l.pick("Allow AI on this connection", "这条连线手动放行"))
+    } else {
+        ("/home/chill/ai-allow/off", l.pick("Stop allowing", "取消放行"))
+    };
+    format!(
+        "<p class=\"hm-note\"><button type=\"button\" class=\"nd-btn nd-btn--ghost nd-btn--sm\" data-write=\"{AREA}\" data-on:click=\"{}\">{text}</button></p>",
+        write::post_once(url)
+    )
+}
+
+/// Strict: AI only through 🤖 AI's region.
+fn ai_gate_strict_line(l: Lang, g: &Value) -> String {
     let region = match g["region"].as_str().unwrap_or("TW") {
         "JP" => l.pick("Japan", "日本"),
         "SG" => l.pick("Singapore", "新加坡"),
@@ -308,10 +362,61 @@ fn ai_gate_line(l: Lang, g: &Value) -> Option<String> {
             },
         )
     };
-    Some(format!(
+    format!(
         "<p role=\"status\" class=\"hm-note\"><span class=\"nd-mark nd-mark--{tone}\"><span class=\"nd-mark__sym\" aria-hidden=\"true\">{sym}</span><span>{}</span></span></p>",
         agent::esc(&text)
-    ))
+    )
+}
+
+/// Floor mode (底线; the 纯出国 scenario): AI is open unless the exit is where AI is not served.
+fn ai_gate_floor_line(l: Lang, g: &Value) -> String {
+    let seen = g["seen"].as_str().unwrap_or("");
+    let place = match l {
+        Lang::En => g["seen_name_en"].as_str(),
+        Lang::Zh => g["seen_name"].as_str(),
+    }
+    .unwrap_or(seen);
+    let (tone, sym, text) = if g["open"] == true {
+        (
+            "ok",
+            "●",
+            if place.is_empty() {
+                l.pick("AI on: exit is somewhere AI is served", "AI 可用：出口在支援 AI 的地方").to_owned()
+            } else {
+                match l {
+                    Lang::En => format!("AI on: exit in {place}"),
+                    Lang::Zh => format!("AI 可用：出口在{place}"),
+                }
+            },
+        )
+    } else {
+        (
+            "warn",
+            "▲",
+            match g["why"].as_str() {
+                Some("unsupported") => match l {
+                    Lang::En => format!("AI blocked: exit in {place}, where AI is not served"),
+                    Lang::Zh => format!("AI 已拦截：落地在{place}，那里不支援 AI"),
+                },
+                Some("conflict") => l
+                    .pick(
+                        "AI paused: the location lookups disagree",
+                        "AI 已暂停：几个查询对出口所在地的说法不一致",
+                    )
+                    .to_owned(),
+                _ => l
+                    .pick(
+                        "AI paused: checking where the exit is",
+                        "AI 已暂停：正在确认出口在哪",
+                    )
+                    .to_owned(),
+            },
+        )
+    };
+    format!(
+        "<p role=\"status\" class=\"hm-note\"><span class=\"nd-mark nd-mark--{tone}\"><span class=\"nd-mark__sym\" aria-hidden=\"true\">{sym}</span><span>{}</span></span></p>",
+        agent::esc(&text)
+    )
 }
 
 fn pick_notice(n: &Value, l: Lang) -> Option<String> {
@@ -468,6 +573,128 @@ async fn run(app: &Shared, who: &Caller, l: Lang, x: &str) -> write::Outcome {
     }
 }
 
+/// The gate as the core shows it now (a fresh read).
+async fn read_gate(app: &Shared, who: &Caller) -> Option<Value> {
+    agent::get(app, who, "/api/public/status")
+        .await
+        .ok()
+        .map(|v| v["services"]["chill"]["ai_gate"].clone())
+}
+
+async fn allow_ask(State(app): State<Shared>, req: Request) -> impl IntoResponse {
+    let ctx = crate::topbar::Ctx::of_request(&req, "/");
+    let l = ctx.lang;
+    let who = Caller::of(&app, &req);
+    let phase = match read_gate(&app, &who).await {
+        Some(g) if allowable(&g) => write::Phase::Ask(write::Confirm {
+            tier: write::Tier::Inline,
+            title: l.pick("Allow AI on this connection", "这条连线手动放行").into(),
+            what: l
+                .pick(
+                    "AI sites open straight out of this cellular connection, unchecked, until a redial, another SIM, a restart or 12 hours. If the exit really is somewhere AI is not served, your AI accounts may be flagged.",
+                    "AI 网站直接从这条蜂窝连线出去、不再核对，直到重拨、换卡、重启或满 12 小时。出口如果真的在不支援 AI 的地方，AI 账号可能被风控。",
+                )
+                .into(),
+            downtime: None,
+            recovery: None,
+            action: l.pick("Confirm: allow", "确认：放行").into(),
+            cuts_uplink: false,
+            word: None,
+            danger: false,
+            revert: write::Revert::No,
+        }),
+        Some(_) => write::Phase::Done(write::Outcome::Failed(
+            l.pick("AI is not blocked on the cellular link now", "现在 AI 没有在蜂窝直连上被挡").into(),
+        )),
+        None => write::Phase::Done(write::Outcome::Failed(
+            l.pick("Can't read the AI gate", "读不到 AI 闸门状态").into(),
+        )),
+    };
+    let html = write::Area {
+        id: AREA,
+        l,
+        remote: ctx.remote,
+        set: "/home/chill/ai-allow/set",
+        cancel: "/home/chill/cancel",
+        phase: &phase,
+    }
+    .html();
+    axum::response::sse::Sse::new(futures_util::stream::once(async move {
+        Ok::<_, std::convert::Infallible>(crate::pages::patch(&html))
+    }))
+}
+
+async fn allow_set(State(app): State<Shared>, req: Request) -> impl IntoResponse {
+    allow_write(app, req, true)
+}
+
+async fn allow_off(State(app): State<Shared>, req: Request) -> impl IntoResponse {
+    allow_write(app, req, false)
+}
+
+/// Send the allow (or its end), then read the gate until it shows (open, or no longer manual).
+fn allow_write(
+    app: Shared,
+    req: Request,
+    on: bool,
+) -> axum::response::sse::Sse<
+    impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+> {
+    let ctx = crate::topbar::Ctx::of_request(&req, "/");
+    let l = ctx.lang;
+    let who = Caller::of(&app, &req);
+    let pending = area(
+        l,
+        &write::Phase::Pending(
+            l.pick(
+                if on { "Allowing AI on this connection…" } else { "Stopping the allow…" },
+                if on { "正在放行这条连线…" } else { "正在取消放行…" },
+            )
+            .into(),
+        ),
+    );
+    let guard = Writing::begin();
+    write::respond(pending, async move {
+        let _guard = guard;
+        let o = allow_run(&app, &who, l, on).await;
+        let _ = app.kick.send("/");
+        area(l, &write::Phase::Done(o))
+    })
+}
+
+async fn allow_run(app: &Shared, who: &Caller, l: Lang, on: bool) -> write::Outcome {
+    let method = if on { reqwest::Method::POST } else { reqwest::Method::DELETE };
+    let sent_ok = match agent::send_json(app, who, method, "/api/services/chill/ai-gate/allow", &json!({})).await {
+        Ok(_) => true,
+        Err(Fail::Unreachable) => false,
+        Err(f) => return write::Outcome::Failed(f.text(l)),
+    };
+    let held = write::read_back(
+        &app.hub,
+        write::READBACK,
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        || async move {
+            read_gate(app, who).await.is_some_and(|g| {
+                if on { g["open"] == true && g["manual"] == true } else { g["manual"] != true }
+            })
+        },
+    )
+    .await;
+    match (held, sent_ok) {
+        (true, _) => write::Outcome::Applied(
+            l.pick(
+                if on { "AI allowed on this connection" } else { "Allow stopped: the gate checks the exit again" },
+                if on { "这条连线已放行 AI" } else { "已取消放行：闸门重新核对出口" },
+            )
+            .into(),
+        ),
+        // the gate's tick may still be in its lookups (seconds); the core has it
+        (false, true) => write::Outcome::Accepted,
+        (false, false) => write::Outcome::Unknown,
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct Cancel {
     #[serde(default)]
@@ -502,10 +729,45 @@ mod tests {
     #[test]
     fn the_ai_gate_line_only_while_ai_is_not_going_through_its_group() {
         assert_eq!(ai_gate_line(Lang::Zh, &Value::Null), None, "gate off");
+        // floor (纯出国): closed says where, and why; open says where
+        let blocked = ai_gate_line(
+            Lang::Zh,
+            &json!({"mode": "floor", "way": "cellular", "open": false, "why": "unsupported", "seen": "HK", "seen_name": "香港", "seen_name_en": "Hong Kong"}),
+        )
+        .unwrap();
+        assert!(blocked.contains("落地在香港") && blocked.contains("拦截"), "{blocked}");
+        let en = ai_gate_line(
+            Lang::En,
+            &json!({"mode": "floor", "way": "cellular", "open": false, "why": "unsupported", "seen": "HK", "seen_name": "香港", "seen_name_en": "Hong Kong"}),
+        )
+        .unwrap();
+        assert!(en.contains("Hong Kong") && !en.contains("香港"), "{en}");
+        assert!(ai_gate_line(Lang::Zh, &json!({"mode": "floor", "way": "cellular", "open": false, "why": "conflict"})).unwrap().contains("不一致"));
+        let open = ai_gate_line(Lang::Zh, &json!({"mode": "floor", "way": "cellular", "open": true, "seen": "DE"})).unwrap();
+        assert!(open.contains("AI 可用：出口在DE"), "{open}");
         assert_eq!(ai_gate_line(Lang::Zh, &json!({"way": "ai", "open": true, "region": "TW"})), None);
         let closed = ai_gate_line(Lang::Zh, &json!({"way": "cellular", "open": false, "region": "TW"})).unwrap();
         assert!(closed.contains("AI 已暂停：出口不在台湾") && closed.contains("nd-mark--warn"), "{closed}");
         let open = ai_gate_line(Lang::En, &json!({"way": "global", "open": true, "region": "JP"})).unwrap();
         assert!(open.contains("AI on: exit checked in Japan") && open.contains("nd-mark--ok"), "{open}");
+    }
+
+    #[test]
+    fn the_manual_allow_is_offered_only_where_the_owner_can_judge_it() {
+        let ask = "/home/chill/ai-allow/ask";
+        let line = |g: Value| ai_gate_line(Lang::Zh, &g).unwrap();
+        // strict, blocked straight out of the cellular link: offered
+        assert!(line(json!({"way": "cellular", "open": false, "region": "TW"})).contains(ask));
+        assert!(line(json!({"mode": "floor", "way": "cellular", "open": false, "why": "conflict"})).contains(ask));
+        // not when every lookup agreed on a place AI is not served, not open, not through GLOBAL
+        assert!(!line(json!({"mode": "floor", "way": "cellular", "open": false, "why": "unsupported", "seen": "CN"})).contains(ask));
+        assert!(!line(json!({"way": "cellular", "open": true, "region": "TW"})).contains(ask));
+        assert!(!line(json!({"way": "global", "open": false, "region": "TW"})).contains(ask));
+        // allowed by hand: says so (not "checked"), hours left rounded up, and the way back
+        let m = line(json!({"way": "cellular", "open": true, "region": "TW", "manual": true, "manual_left": 3601}));
+        assert!(m.contains("已手动放行（还剩 2 小时）") && m.contains("/home/chill/ai-allow/off"), "{m}");
+        assert!(!m.contains("已确认") && !m.contains(ask), "{m}");
+        let en = ai_gate_line(Lang::En, &json!({"way": "cellular", "open": true, "manual": true, "manual_left": 60})).unwrap();
+        assert!(en.contains("allowed by hand for this connection (1 h left)"), "{en}");
     }
 }

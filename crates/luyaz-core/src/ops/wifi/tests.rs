@@ -478,3 +478,41 @@ fn layouts_the_firmware_cannot_run_are_seen_on_the_plan() {
     let p = guest_plan(&body(json!({"guest_disabled_2g": false})), &m).unwrap();
     assert_eq!(refusal(&m, &simulate(&m, &p)), Some(THREE_APS));
 }
+
+#[test]
+fn a_6g_radio_takes_only_what_6ghz_runs() {
+    let mut cur = Uci::new();
+    for (k, v) in [
+        ("wireless.wifi1.hwmode", "11bea"),
+        ("wireless.wifi1.band", "3"),
+        ("wireless.wifi1.htmode", "EHT320"),
+        ("wireless.main_5g.encryption", "sae"),
+        ("wireless.main_5g.key", "12345678"),
+    ] {
+        cur.insert(k.into(), v.into());
+    }
+    let plan = |body: serde_json::Value| main_plan(body.as_object().unwrap(), &cur);
+    assert!(plan(json!({"encryption_5g": "psk2"})).is_err());
+    assert!(plan(json!({"htmode_5g": "VHT80"})).is_err());
+    assert!(plan(json!({"channel_5g": "36"})).is_err());
+    assert!(plan(json!({"key_5g": ""})).is_err());
+    assert!(plan(json!({"htmode_5g": "EHT160", "channel_5g": "37"})).is_ok());
+    // unchanged values are not judged, and the 2.4 GHz radio has no 320
+    assert!(plan(json!({"encryption_5g": "sae"})).is_ok());
+    assert!(plan(json!({"htmode_2g": "EHT320"})).is_err());
+}
+
+#[test]
+fn wifi_on_leaves_the_second_ap_of_a_single_band_mode_off() {
+    let mut cur = Uci::new();
+    for (k, v) in [
+        ("wireless.main_2g.disabled", "1"),
+        ("wireless.main_5g.disabled", "1"),
+        ("wireless.main_5g.luyaz_idle", "1"),
+    ] {
+        cur.insert(k.into(), v.into());
+    }
+    let plan = main_plan(json!({"wifi_onoff": "1"}).as_object().unwrap(), &cur).unwrap();
+    assert!(plan.set.iter().any(|(p, v)| p == "wireless.main_2g.disabled" && v == "0"));
+    assert!(!plan.set.iter().any(|(p, _)| p == "wireless.main_5g.disabled"));
+}
