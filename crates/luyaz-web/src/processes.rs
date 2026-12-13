@@ -10,8 +10,8 @@
 //!   (CPU / memory / name / PID, up or down) is a link back to the page (`?sort=&dir=`); the
 //!   stream carries it, so each tab sorts its own list.
 //! - Kill one (`{pids:[pid]}`) and kill all listed (`{all:true}`) are tier 3 (dialog). No readback
-//!   (procd may start the process again at once): the agent's `killed` / `skipped` lists are the
-//!   result, by name and PID (`Outcome::Ended`). Kill all lists the rows this tab has plus
+//!   (the agent stops through init.d and waits out a respawn itself): its `killed` / `skipped`
+//!   lists, with each skip's reason, are the result, by name and PID (`Outcome::Ended`). Kill all lists the rows this tab has plus
 //!   "N more" (`bloat_count` counts all of /proc, `top` only the 50 busiest).
 
 use std::time::{Duration, Instant, SystemTime};
@@ -40,20 +40,6 @@ const EVERY: Duration = Duration::from_secs(3);
 const REUSE: Duration = Duration::from_secs(2);
 /// `top` returns the 50 busiest.
 const SLOTS: usize = 50;
-
-/// The kill list the device service uses, repeated here for the kill-all confirm.
-const BLOAT_NAMES: [&str; 10] = [
-    "zte_topsw_tr069",
-    "zte_topsw_tr069_sub",
-    "zte_mqtt_sdk_st",
-    "zte_topsw_diag",
-    "zte_topsw_samba",
-    "zte_topsw_nfc",
-    "zte_topsw_get_brand",
-    "zte_topsw_jwxk_query",
-    "zte-topsw-tunnel",
-    "zte_dua",
-];
 
 pub fn routes() -> Router<Shared> {
     Router::new()
@@ -640,11 +626,11 @@ pub fn confirm(top: Option<&Top>, q: &KillQ, remote: Via, l: Lang) -> Result<wri
         let more = (t.bloat_count as usize).saturating_sub(rows.len());
         let mut what = match l {
             Lang::En => format!(
-                "Sends SIGKILL to every running process on the agent's list: {}.",
+                "Stops every running process on the agent's list: {}.",
                 if rows.is_empty() { "—".into() } else { rows.join(", ") }
             ),
             Lang::Zh => format!(
-                "向后台名单里每个在运行的进程发 SIGKILL：{}。",
+                "停止后台名单里每个在运行的进程：{}。",
                 if rows.is_empty() { "—".into() } else { rows.join("、") }
             ),
         };
@@ -654,10 +640,6 @@ pub fn confirm(top: Option<&Top>, q: &KillQ, remote: Via, l: Lang) -> Result<wri
                 Lang::Zh => format!(" 还有 {more} 个不在这里显示的最忙 50 个里。"),
             });
         }
-        what.push_str(&match l {
-            Lang::En => format!(" Names on the list: {}.", BLOAT_NAMES.join(", ")),
-            Lang::Zh => format!(" 名单：{}。", BLOAT_NAMES.join("、")),
-        });
         return Ok(write::Confirm {
             tier: write::Tier::Dialog,
             title: match l {
@@ -682,8 +664,8 @@ pub fn confirm(top: Option<&Top>, q: &KillQ, remote: Via, l: Lang) -> Result<wri
         tier: write::Tier::Dialog,
         title: l.pick("Kill this process?", "结束这个进程？").into(),
         what: match l {
-            Lang::En => format!("Sends SIGKILL to: {name} ({pid})"),
-            Lang::Zh => format!("向这个进程发 SIGKILL：{name}（{pid}）"),
+            Lang::En => format!("Stops: {name} ({pid})"),
+            Lang::Zh => format!("停止这个进程：{name}（{pid}）"),
         },
         downtime: Some(downtime),
         recovery: Some(recovery),
@@ -729,7 +711,33 @@ fn names(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The agent's reply as the result line (no readback: procd may start the process again).
+/// Why the agent left one running (`reason`; an older agent sends none).
+fn why(reason: &str, l: Lang) -> Option<&'static str> {
+    Some(match reason {
+        "protected" => l.pick("the boot waits for it", "开机要等它"),
+        "not_listed" => l.pick("not on the list", "不在名单里"),
+        "restarted" => l.pick("started again", "又被拉起"),
+        "still_running" => l.pick("still running", "还在运行"),
+        _ => return None,
+    })
+}
+
+/// The skipped ones with their reasons, or None when one has none (an older agent).
+fn skipped_with_why(v: &Value, l: Lang) -> Option<Vec<String>> {
+    v.as_array()?
+        .iter()
+        .map(|p| {
+            let (name, pid) = (p["name"].as_str()?, p["pid"].as_u64()?);
+            let w = why(p["reason"].as_str()?, l)?;
+            Some(match l {
+                Lang::En => format!("{name} ({pid}, {w})"),
+                Lang::Zh => format!("{name}（{pid}，{w}）"),
+            })
+        })
+        .collect()
+}
+
+/// The agent's reply as the result line (no readback: the agent already waited for a respawn).
 pub fn outcome(v: &Value, l: Lang) -> write::Outcome {
     let killed = names(&v["killed"]);
     let skipped = names(&v["skipped"]);
@@ -749,7 +757,12 @@ pub fn outcome(v: &Value, l: Lang) -> write::Outcome {
         }
         k
     };
-    if !skipped.is_empty() {
+    if let Some(w) = skipped_with_why(&v["skipped"], l).filter(|w| !w.is_empty()) {
+        s.push_str(&match l {
+            Lang::En => format!(" Not killed: {}", w.join(", ")),
+            Lang::Zh => format!(" 没有结束：{}", w.join("、")),
+        });
+    } else if !skipped.is_empty() {
         s.push_str(&match l {
             Lang::En => format!(" Not killed (not on the agent's list or already gone): {}", skipped.join(", ")),
             Lang::Zh => format!(" 没有结束（不在后台名单里或已经不在）：{}", skipped.join("、")),
@@ -860,10 +873,11 @@ mod tests {
         let t = parse(&top());
         let c = confirm(t.as_ref(), &KillQ { pid: None, all: true }, Via::Local, Lang::En).unwrap();
         assert_eq!(c.title, "Kill all 3 listed processes?");
-        assert!(c.what.contains("zte_dua (10)") && c.what.contains("and 2 more") && c.what.contains("zte-topsw-tunnel"));
+        assert!(c.what.contains("zte_dua (10)") && c.what.contains("and 2 more"));
+        assert!(!c.what.contains("zte_topsw_tr069_sub"), "only what the agent marks killable");
         assert!(c.danger && c.tier == write::Tier::Dialog);
         let c = confirm(t.as_ref(), &KillQ { pid: Some(10), all: false }, Via::Local, Lang::En).unwrap();
-        assert_eq!(c.what, "Sends SIGKILL to: zte_dua (10)");
+        assert_eq!(c.what, "Stops: zte_dua (10)");
         assert!(confirm(None, &KillQ { pid: None, all: true }, Via::Local, Lang::En).is_err());
     }
 
@@ -875,6 +889,19 @@ mod tests {
         assert_eq!(
             o,
             write::Outcome::Ended("Nothing was killed. Not killed (not on the agent's list or already gone): sshd (3)".into(), "warn")
+        );
+        // a newer agent says why
+        let o = outcome(
+            &json!({"killed":[],"skipped":[{"pid":3,"name":"zte_topsw_nfc","reason":"restarted"},
+                {"pid":4,"name":"zte_topsw_tr069_sub","reason":"protected"}],"freed_rss_kb":0}),
+            Lang::Zh,
+        );
+        assert_eq!(
+            o,
+            write::Outcome::Ended(
+                "没有结束任何进程。 没有结束：zte_topsw_nfc（3，又被拉起）、zte_topsw_tr069_sub（4，开机要等它）".into(),
+                "warn"
+            )
         );
     }
 

@@ -199,7 +199,7 @@ async fn battery_shape() {
             "status": "Discharging", "capacity": 57, "voltage_uv": 0, "current_ua": -800000,
             "temperature": 312, "charge_full_uah": 11000000, "charge_full_design_uah": null,
             "charge_counter_uah": null, "cycle_count": null, "health": "Good",
-            "voltage_max_uv": null, "charger": null,
+            "voltage_max_uv": null, "charger": null, "health_zte": null,
         })
     );
     fs::create_dir_all(ps.join("usb")).unwrap();
@@ -210,6 +210,11 @@ async fn battery_shape() {
         json!({"online": true, "voltage_uv": 5000000, "current_ua": null,
                "input_current_limit_ua": null})
     );
+    fs::create_dir_all(ps.join("battery_zte")).unwrap();
+    fs::write(ps.join("battery_zte/charging_cycles_record"), "31\n").unwrap();
+    let h = &battery_at(&ps).unwrap()["health_zte"];
+    assert_eq!(h["cycles_record"], 31);
+    assert_eq!(h["soh"], Value::Null, "no qcom-battery beside the supplies: null");
 }
 
 #[tokio::test]

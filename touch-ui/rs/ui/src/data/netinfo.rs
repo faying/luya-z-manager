@@ -146,6 +146,22 @@ pub fn parse_rejs(n: &mut netinfo_t, data: &[u8]) {
     n.rej_known = 1;
     n.nrej = 0;
     n.rejs.clear();
+    // the registration recovery's switch and its 「自动不稳」 networks (core ≥ 1.136.0)
+    let on = jstr(data, "enabled", 8);
+    n.reg_known = (on == "true" || on == "false") as i32;
+    n.reg_on = (on == "true") as i32;
+    n.reg_unstable.clear();
+    if let Some(arr) = json::get(data, "unstable", 2048) {
+        let mut cur = 0;
+        while n.reg_unstable.len() < NI_MAX_REJS
+            && let Some(o) = next_obj(&arr, &mut cur, 256)
+        {
+            let p: String = jstr(&o, "plmn", 8).chars().filter(char::is_ascii_digit).collect();
+            if !p.is_empty() {
+                n.reg_unstable.push(p);
+            }
+        }
+    }
     let Some(arr) = json::get(data, "rows", NI_RESP_MAX) else { return };
     let mut cur = 0;
     while n.rejs.len() < NI_MAX_REJS
@@ -466,9 +482,23 @@ impl Netinfo {
         &self.act_err
     }
 
+    /// The registration recovery's switch; the ledger (and the switch) is read again at once.
+    pub fn reg_switch(&mut self, agent: &mut CoreApi, on: bool) {
+        self.act_m(agent, "PUT", "/api/netinfo/reg-recovery", Some(if on { "{\"on\":true}" } else { "{\"on\":false}" }));
+        self.rej_ms = 0;
+        // shown at once; the read that follows confirms it (a refusal leaves it as it was)
+        if self.act_err.is_empty() {
+            self.ni.reg_on = on as i32;
+        }
+    }
+
     /// Send an action; refused (409 …): keep the agent's reason for the page.
     fn act(&mut self, agent: &mut CoreApi, path: &str, json: Option<&str>) {
-        let (code, b) = agent.api("POST", path, json, NI_RESP_MAX);
+        self.act_m(agent, "POST", path, json);
+    }
+
+    fn act_m(&mut self, agent: &mut CoreApi, method: &str, path: &str, json: Option<&str>) {
+        let (code, b) = agent.api(method, path, json, NI_RESP_MAX);
         self.act_err.clear();
         if code == 0 {
             self.act_err = trunc(tr("连不上管理后台"), 160);

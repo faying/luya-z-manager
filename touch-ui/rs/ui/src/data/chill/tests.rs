@@ -360,3 +360,48 @@ fn flag_of_takes_the_first_flag() {
     assert_eq!(flag_of("香港 01"), "");
     assert_eq!(flag_of("🚀 节点选择"), "");
 }
+
+/// 1211-M1: mihomo drops an auto group's pin when a group test starts (`/group/<g>/delay` →
+/// ForceSet("")); the page's 测速 puts it back once the answer is in, and also when the test is
+/// dropped (another group opened) — never for a group without a pin.
+#[test]
+fn delay_test_puts_the_pin_back() {
+    use crate::data::testsrv::{canned, resp};
+    let ok = resp(200, r#"{"TW04":120,"TW05":80}"#);
+    let (port, seen, h) = canned(vec![ok.clone(), resp(204, "")], 2);
+    let mut c = Chill { conf_loaded: true, port, group: "🇹🇼 台湾".into(), fixed: Some("TW04".into()), ..Default::default() };
+    c.parse_all_array(br#"["TW04","TW05"]"#);
+    assert_eq!(c.test_delay(), 1);
+    let t0 = mono_ms();
+    while c.delay_pending() && mono_ms() - t0 < 3000 {
+        c.delay_poll();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!c.delay_pending());
+    h.join().unwrap();
+    let rq = seen.lock().unwrap().clone();
+    assert!(rq[0].starts_with("GET /group/") && rq[0].contains("/delay?"));
+    assert!(rq[1].starts_with("PUT /proxies/") && rq[1].ends_with(r#"{"name":"TW04"}"#), "{}", rq[1]);
+    assert!(c.delay_pin.is_none());
+
+    // dropped by opening another group: still put back
+    let (port, seen, h) = canned(vec![resp(204, "")], 1);
+    let mut c = Chill { conf_loaded: true, port, group: "🇯🇵 日本".into(), ..Default::default() };
+    c.delay_pin = Some(("🇯🇵 日本".into(), "JP01".into()));
+    c.grp_raw = vec!["🚀 节点选择".into()];
+    assert!(c.select_group(0));
+    h.join().unwrap();
+    assert!(seen.lock().unwrap()[0].ends_with(r#"{"name":"JP01"}"#));
+
+    // no pin (the 自动 row chosen, or a select group): nothing but the test
+    let (port, seen, h) = canned(vec![ok], 1);
+    let mut c = Chill { conf_loaded: true, port, group: "🇹🇼 台湾".into(), fixed: Some(String::new()), ..Default::default() };
+    assert_eq!(c.test_delay(), 1);
+    let t0 = mono_ms();
+    while c.delay_pending() && mono_ms() - t0 < 3000 {
+        c.delay_poll();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.join().unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}

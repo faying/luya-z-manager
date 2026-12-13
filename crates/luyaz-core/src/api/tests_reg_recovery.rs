@@ -319,7 +319,7 @@ async fn a_registered_try_goes_back_to_automatic_and_the_owners_mode() {
         (l.plmn.as_str(), l.result.as_str(), l.restored),
         ("46000", "registered", true)
     );
-    // a success still counts against the budget (no "automatic is unstable" mark yet)
+    // a success still counts against the budget
     assert_eq!(reg_rejects::read(&f.rejects).tried.len(), 1);
     assert!(!h.get(|d| d.notices[0].1));
 }
@@ -1023,4 +1023,122 @@ async fn the_next_boot_waits_when_the_selection_cannot_be_read() {
     assert_eq!(g.tick(&h).await, Tick::Reapplied);
     assert_eq!(h.get(|d| d.pref.clone()), ORIG);
     assert_eq!(f.restore(), None);
+}
+
+fn unstable(f: &Files) -> Vec<String> {
+    reg_rejects::read(&f.rejects)
+        .ledger
+        .unstable
+        .into_iter()
+        .map(|u| u.plmn)
+        .collect()
+}
+
+/// A weak-signal try that registered on 46000 and went back to automatic.
+async fn settled(name: &str) -> (Guard, Fake, Files) {
+    let (mut g, h, f) = rig(name);
+    weak_long_enough(&mut g, &h).await;
+    assert_eq!(
+        g.tick(&h).await,
+        Tick::Tried(Result_::Registered, Pass::Done)
+    );
+    (g, h, f)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn automatic_falling_back_to_the_weak_network_marks_the_tried_one_unstable() {
+    let (mut g, h, f) = settled("unstable").await;
+    // automatic selection goes back to the weak network it came from
+    h.set(|d| d.serving = "46011".into());
+    h.advance(30);
+    assert_eq!(g.tick(&h).await, Tick::Held(Hold::Budget));
+    h.advance(rr::WEAK_HOLD_S - 30);
+    assert_eq!(g.tick(&h).await, Tick::Held(Hold::Budget));
+    assert!(unstable(&f).is_empty(), "marked before the weak spell lasted");
+    h.advance(30);
+    assert_eq!(g.tick(&h).await, Tick::Held(Hold::Unstable));
+    assert_eq!(unstable(&f), ["46000"]);
+    let told = h.get(|d| d.notices.clone());
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].0.contains("不再自动试 46000") && !told[1].1);
+    // past the cooldown it is still left alone, and told once
+    h.advance(rr::COOLDOWN_S);
+    assert_eq!(g.tick(&h).await, Tick::Held(Hold::Unstable));
+    assert_eq!(h.count("cops1"), 1);
+    assert_eq!(h.get(|d| d.notices.len()), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn weak_on_the_network_it_tried_or_a_short_weak_spell_is_not_unstable() {
+    let (mut g, h, f) = settled("unstable-same").await;
+    // still on 46000, weak: the modem kept it, automatic is not unstable
+    for _ in 0..3 {
+        h.advance(rr::WEAK_HOLD_S / 2);
+        g.tick(&h).await;
+    }
+    assert!(unstable(&f).is_empty());
+    // a weak spell on another network that a good reading cuts short starts again
+    let (mut g, h, f) = settled("unstable-short").await;
+    h.set(|d| d.serving = "46011".into());
+    g.tick(&h).await;
+    h.advance(rr::WEAK_HOLD_S - 60);
+    h.set(|d| d.sample = Sample::Good);
+    g.tick(&h).await;
+    h.set(|d| d.sample = Sample::Weak);
+    h.advance(60);
+    g.tick(&h).await;
+    assert!(unstable(&f).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_fall_back_long_after_the_try_is_not_unstable() {
+    let (mut g, h, f) = settled("unstable-late").await;
+    h.set(|d| {
+        d.serving = "46011".into();
+        d.sample = Sample::Good;
+    });
+    g.tick(&h).await;
+    h.advance(rr::UNSTABLE_WINDOW_S + 30);
+    g.tick(&h).await;
+    h.set(|d| d.sample = Sample::Weak);
+    g.tick(&h).await;
+    h.advance(rr::WEAK_HOLD_S);
+    g.tick(&h).await;
+    assert!(unstable(&f).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_restricted_service_round_is_not_watched_for_unstable() {
+    let (mut g, h, f) = mexico("unstable-restricted");
+    h.advance(rr::NONE_HOLD_S);
+    g.tick(&h).await;
+    h.advance(rr::NONE_HOLD_S);
+    assert!(matches!(
+        g.tick(&h).await,
+        Tick::Tried(Result_::Registered, Pass::Done)
+    ));
+    h.set(|d| {
+        d.serving = "33420".into();
+        d.sample = Sample::Weak;
+    });
+    g.tick(&h).await;
+    h.advance(rr::WEAK_HOLD_S);
+    g.tick(&h).await;
+    assert!(unstable(&f).is_empty());
+}
+
+#[test]
+fn the_switch_write_keeps_the_roaming_guards() {
+    let f = files("switch-write");
+    std::fs::write(&f.config, r#"{"auto": false}"#).unwrap();
+    roam_guard::set_switch(&f.config, "reg", false).unwrap();
+    assert!(!f.enabled());
+    let v: Value = serde_json::from_slice(&std::fs::read(&f.config).unwrap()).unwrap();
+    assert_eq!(v, json!({"auto": false, "reg": false}));
+    roam_guard::set_switch(&f.config, "reg", true).unwrap();
+    assert!(f.enabled());
+    // a file that is not an object is started again
+    std::fs::write(&f.config, "[]").unwrap();
+    roam_guard::set_switch(&f.config, "reg", true).unwrap();
+    assert!(f.enabled());
 }

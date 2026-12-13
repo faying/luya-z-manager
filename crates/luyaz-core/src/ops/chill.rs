@@ -383,6 +383,58 @@ async fn put_member(cl: &reqwest::Client, secret: &str, member: &str) -> Result<
     }
 }
 
+/// 全局：mihomo 的 GLOBAL 组指向主代理组（`ch::GLOBAL_GROUP`），已经是就不动。不指的话全局走
+/// GLOBAL 自己的选择（默认 DIRECT，或面板上点过的某个节点），和界面写的「走这个节点」对不上。
+pub async fn point_global(cl: &reqwest::Client, base: &str, secret: &str) -> Result<(), String> {
+    let url = format!("{base}/proxies/{}", ch::GLOBAL_GROUP);
+    let at = auth(cl.get(&url), secret).send().await;
+    if let Ok(r) = at
+        && r.status().is_success()
+        && let Ok(b) = r.bytes().await
+        && serde_json::from_slice::<Value>(&b)
+            .ok()
+            .is_some_and(|v| v["now"].as_str() == Some(ch::MAIN_GROUP))
+    {
+        return Ok(());
+    }
+    match auth(cl.put(&url), secret)
+        .header("Content-Type", "application/json")
+        .body(json!({"name": ch::MAIN_GROUP}).to_string())
+        .send()
+        .await
+    {
+        Ok(r) if r.status().as_u16() < 400 => Ok(()),
+        Ok(r) => Err(format!(
+            "mihomo rejected GLOBAL (HTTP {})",
+            r.status().as_u16()
+        )),
+        Err(e) => Err(format!("GLOBAL request failed: {e}")),
+    }
+}
+
+/// 出口模式换了以后叫 `chill.sh mode-sync`：全局时国内段也进 TUN、走节点，其他模式恢复国内直连
+/// （chill.sh 的 `mode_sync`；它每分钟也自己对一次，这里只是不让人等那一分钟）。不等它跑完。
+pub fn mode_sync_soon() {
+    let sh = crate::state::host_path(ch::CHILL_SH);
+    if !std::path::Path::new(&sh).exists() {
+        return;
+    }
+    match std::process::Command::new(&sh)
+        .arg("mode-sync")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => eprintln!("ops: chill mode-sync could not start: {e}"),
+    }
+}
+
 /// 写出口：组、模式两步（和兼容层的 `chill_exit` 同一个计划）；模式那步失败把组换回原来的成员（O5）。
 pub async fn write_exit(want: &str) -> Result<Value, String> {
     let (now, options, _) = exit_now().await?;
@@ -414,6 +466,9 @@ pub async fn write_exit(want: &str) -> Result<Value, String> {
     if let Some(m) = &plan.member {
         put_member(&cl, &secret, m).await?;
     }
+    if plan.mode == "global" {
+        point_global(&cl, &mihomo(), &secret).await?;
+    }
     let mode = auth(cl.patch(format!("{}/configs", mihomo())), &secret)
         .header("Content-Type", "application/json")
         .body(json!({"mode": plan.mode}).to_string())
@@ -422,6 +477,7 @@ pub async fn write_exit(want: &str) -> Result<Value, String> {
     let err = match mode {
         Ok(r) if r.status().as_u16() < 400 => {
             let _ = std::fs::write(ch::CHILL_MODE_FILE, format!("{}\n", plan.mode));
+            mode_sync_soon();
             // 和兼容层一样：在国外改了出口，回国由情景改回代理
             crate::api::ops::note_exit_abroad(
                 "",

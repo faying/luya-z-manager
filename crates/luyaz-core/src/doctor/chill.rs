@@ -67,6 +67,7 @@ fn dns_orphan(c: &super::Cfg) -> Option<Row> {
         dir: c.chill.dir.clone().into(),
         pidfile: c.chill.pidfile.clone().into(),
         proc: c.proc_dir.clone().into(),
+        safe: crate::state::host_path(crate::engines::chill_dns_orphan::SAFE).into(),
     });
     let tail = match v {
         Verdict::Fine => return None,

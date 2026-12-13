@@ -1507,11 +1507,11 @@ fn commit_config(fwd: &SmsForwarder, was_active: bool, config: &SmsForwardConfig
 }
 
 /// Write `path.tmp`, then rename it over `path` (a crash mid-write leaves the old file whole);
-/// the old file's mode is carried over, a new file gets the default.
+/// always owner-only (0600: the config names the forwarding targets and their keys, and only
+/// root's core reads either file; ext-1211 P1). An older 0644 file becomes 0600 at its next write.
 fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
-    let keep = fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o7777);
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -1519,9 +1519,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
         // After open, not via OpenOptions::mode: that one is masked by the
         // umask and ignored for a .tmp left over from a crash.
-        if let Some(m) = keep {
-            f.set_permissions(fs::Permissions::from_mode(m))?;
-        }
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
         f.write_all(data)?;
     }
     fs::rename(&tmp, path)

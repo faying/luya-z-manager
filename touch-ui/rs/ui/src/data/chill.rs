@@ -86,6 +86,9 @@ pub struct Chill {
     profile: String,
     profile_eff: String,
     thermal_eco: bool,
+    /// chill.sh's reason while it stands CHILL down and goes direct (`idle` = screen-off pause,
+    /// `overheat`, …); "" = running or not said
+    paused_why: String,
     profile_pending_ms: i64,
     node: String,
     /// 「🚀 节点选择」's pick as is: the exit state looks at whether it is DIRECT
@@ -128,6 +131,9 @@ pub struct Chill {
     delay_fd: Option<OwnedFd>,
     delay_t0: i64,
     delay_buf: Vec<u8>,
+    /// (group, pinned node) of the test out now: mihomo drops an auto group's pin when its
+    /// group test starts (`/group/<g>/delay` → ForceSet("")), so it is put back when the test ends.
+    delay_pin: Option<(String, String)>,
 
     home: chill_home_t,
     home_ms: i64,
@@ -152,6 +158,7 @@ impl super::background::ReadCopy for Chill {
             profile: self.profile.clone(),
             profile_eff: self.profile_eff.clone(),
             thermal_eco: self.thermal_eco,
+            paused_why: self.paused_why.clone(),
             profile_pending_ms: self.profile_pending_ms,
             node: self.node.clone(),
             main_now: self.main_now.clone(),
@@ -185,6 +192,7 @@ impl super::background::ReadCopy for Chill {
             delay_fd: None,
             delay_t0: 0,
             delay_buf: Vec::new(),
+            delay_pin: None,
             home: self.home.clone(),
             home_ms: self.home_ms,
             pins: self.pins.clone(),
@@ -196,6 +204,7 @@ impl super::background::ReadCopy for Chill {
         next.delay_fd = self.delay_fd.take();
         next.delay_buf = std::mem::take(&mut self.delay_buf);
         next.delay_t0 = self.delay_t0;
+        next.delay_pin = self.delay_pin.take();
         *self = next;
     }
 }
@@ -296,6 +305,7 @@ impl Default for Chill {
             profile: "standard".into(),
             profile_eff: "standard".into(),
             thermal_eco: false,
+            paused_why: String::new(),
             profile_pending_ms: 0,
             node: String::new(),
             main_now: String::new(),
@@ -329,6 +339,7 @@ impl Default for Chill {
             delay_fd: None,
             delay_t0: 0,
             delay_buf: Vec::new(),
+            delay_pin: None,
             home: chill_home_t { in_china: -1, roaming: -1, home_ok: -1, ms: -1, nitem: -1, on: vec![0; 3], ..Default::default() },
             home_ms: 0,
             pins: Vec::new(),
@@ -708,13 +719,18 @@ impl Chill {
     }
 
     /// The profile chill.sh writes in /tmp/chill.state (a few hundred bytes, read directly).
+    /// Also why it stands down (`paused_why`), whatever the profile wait.
     fn read_profile_state(&mut self, t: i64) {
+        let Ok(mut b) = std::fs::read(CHILL_STATE_FILE) else {
+            self.paused_why.clear();
+            return;
+        };
+        b.truncate(1023);
+        self.paused_why = if find(&b, b"\"state\":\"direct\"", 0).is_some() { jget(&b, "reason", 24) } else { String::new() };
         if self.profile_pending_ms != 0 && t - self.profile_pending_ms < 15000 {
             return;
         }
         self.profile_pending_ms = 0;
-        let Ok(mut b) = std::fs::read(CHILL_STATE_FILE) else { return };
-        b.truncate(1023);
         let v = jget(&b, "profile", 16);
         self.profile = if valid_profile(&v) { v } else { "standard".into() };
         let v = jget(&b, "profile_effective", 16);
@@ -1066,6 +1082,9 @@ impl Chill {
     pub fn thermal_eco(&self) -> bool {
         self.thermal_eco
     }
+    pub fn paused_why(&self) -> &str {
+        &self.paused_why
+    }
 
     /// eco / standard / perf through luyaz-core (in or out of eco restarts the core).
     pub fn set_profile(&mut self, agent: &mut CoreApi, p: &str) -> bool {
@@ -1089,6 +1108,14 @@ impl Chill {
     fn delay_cancel(&mut self) {
         self.delay_fd = None;
         self.delay_buf.clear();
+        // done, given up or dropped: the owner's pin goes back (1211-M1)
+        if let Some((group, pin)) = self.delay_pin.take() {
+            let body = trunc(&format!(r#"{{"name":"{pin}"}}"#), 256);
+            if !self.fire("PUT", &format!("/proxies/{}", path_escape(&group, 384)), &body) {
+                eprintln!("chill: could not put the pin {pin} back on {group}");
+            }
+            self.last_ms = 0;
+        }
     }
 
     /// The answer maps node names to ms; a node it leaves out did not answer in time (mihomo
@@ -1162,6 +1189,7 @@ impl Chill {
         self.delay_fd = Some(conn);
         self.delay_buf.clear();
         self.delay_t0 = mono_ms();
+        self.delay_pin = self.fixed.clone().filter(|p| !p.is_empty()).map(|p| (self.group.clone(), p));
         eprintln!("chill: delay test started for group {}", self.group);
         1
     }

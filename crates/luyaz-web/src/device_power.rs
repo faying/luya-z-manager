@@ -426,31 +426,92 @@ fn battery_rows(b: &Value, plugged: Option<bool>, l: Lang) -> Vec<Row> {
         f("temperature").map_or("—".into(), |t| format!("{} °C", fmt1(t / 10.0))),
         true,
     ));
+    // the vendor driver's own records (core `health_zte`, 1213-P1); null on an older core
+    let z = &b["health_zte"];
+    let mut health_v = match health {
+        None => "—".to_string(),
+        Some(p) if p > 100 => l
+            .pick("100%+ (fuel-gauge estimate)", "100%+（电量计估算）")
+            .into(),
+        Some(p) => format!("{p}%"),
+    };
+    if let Some(soh) = int(&z["soh"]) {
+        health_v = match (health, l) {
+            (None, Lang::En) => format!("Vendor estimate {soh}%"),
+            (None, Lang::Zh) => format!("原厂估算 {soh}%"),
+            (Some(_), Lang::En) => format!("{health_v} (vendor estimate {soh}%)"),
+            (Some(_), Lang::Zh) => format!("{health_v}（原厂估算 {soh}%）"),
+        };
+    }
     rows.push(r(
         l.pick("Health", "健康度"),
         Some(l.pick("Current full capacity ÷ design capacity", "当前满充容量 ÷ 设计容量")),
-        match health {
-            None => "—".into(),
-            Some(p) if p > 100 => l
-                .pick("100%+ (fuel-gauge estimate)", "100%+（电量计估算）")
-                .into(),
-            Some(p) => format!("{p}%"),
-        },
+        health_v,
         false,
     ));
-    rows.push(r(
-        l.pick("Cycles", "循环次数"),
-        None,
-        int(&b["cycle_count"]).map_or("—".into(), |n| n.to_string()),
-        true,
-    ));
+    let gauge = int(&b["cycle_count"]);
+    let cycles = match (gauge, int(&z["cycles_record"]), l) {
+        (g, None, _) => g.map_or("—".into(), |n| n.to_string()),
+        (Some(g), Some(v), Lang::En) => format!("{g} (fuel gauge) · {v} (vendor record)"),
+        (Some(g), Some(v), Lang::Zh) => format!("{g}（电量计）· {v}（原厂记录）"),
+        (None, Some(v), Lang::En) => format!("{v} (vendor record)"),
+        (None, Some(v), Lang::Zh) => format!("{v}（原厂记录）"),
+    };
+    rows.push(r(l.pick("Cycles", "循环次数"), None, cycles, true));
     rows.push(r(
         l.pick("Full / design capacity", "满充 / 设计容量"),
         None,
         format!("{} / {} mAh", mah(full), mah(design)),
         true,
     ));
+    if let Some(m) = int(&z["high_soc_min"]) {
+        let mut v = span(m, l);
+        if let Some(all) = int(&z["recorded_min"]).filter(|a| *a > 0) {
+            v = match l {
+                Lang::En => format!("{v} of {}", span(all, l)),
+                Lang::Zh => format!("{v}（共记录 {}）", span(all, l)),
+            };
+        }
+        rows.push(r(
+            l.pick("At high charge", "高电量时间"),
+            Some(l.pick(
+                "Total time the vendor driver logged in its high-charge band; sitting full for long ages the battery faster",
+                "原厂驱动记下的高电量累计时间；长期停在高电量会加快电池老化",
+            )),
+            v,
+            true,
+        ));
+    }
+    let lcm = match int(&z["customer_mode"]) {
+        Some(1) => Some(l.pick("Off", "未开")),
+        Some(2) => Some(l.pick("On", "开着")),
+        _ => None,
+    };
+    if let Some(v) = lcm {
+        rows.push(r(
+            l.pick("Long-charge protection", "长充保护"),
+            Some(l.pick("The vendor's own setting", "原厂设置")),
+            v.into(),
+            false,
+        ));
+    }
+    if !unplugged && let Some(t) = z["charger_type"].as_str() {
+        rows.push(r(l.pick("Charger type", "充电器类型"), None, t.into(), true));
+    }
     rows
+}
+
+/// Minutes as hours under a day, days with one decimal under 100, whole days above.
+fn span(min: i64, l: Lang) -> String {
+    let h = min as f64 / 60.0;
+    match (h < 24.0, h < 2400.0, l) {
+        (true, _, Lang::En) => format!("{} h", h.round() as i64),
+        (true, _, Lang::Zh) => format!("{} 小时", h.round() as i64),
+        (false, true, Lang::En) => format!("{:.1} days", h / 24.0),
+        (false, true, Lang::Zh) => format!("{:.1} 天", h / 24.0),
+        (false, false, Lang::En) => format!("{} days", (h / 24.0).round() as i64),
+        (false, false, Lang::Zh) => format!("{} 天", (h / 24.0).round() as i64),
+    }
 }
 
 /// The charge-limit values the form starts from.

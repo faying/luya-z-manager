@@ -461,6 +461,21 @@ impl Ui {
         }
     }
 
+    /// A touch or the key on a dark screen (ext-1211 P0-1): the key poll runs for one pass so a
+    /// press is read (and a held key keeps the screen out of the dark path); refresh() is left at
+    /// its dark pace. `false`: paused again, the screen stayed dark.
+    pub fn dark_input(&mut self, on: bool) {
+        if self.key_timer.is_null() {
+            return;
+        }
+        if on {
+            self.key_timer.resume();
+            self.key_timer.ready();
+        } else {
+            self.key_timer.pause();
+        }
+    }
+
     /// Lit and nothing moving (ui_quiet): the key poll slows to 1 s; a press wakes the loop
     /// through the key fd.
     pub fn quiet(&mut self, quiet: bool) {

@@ -21,6 +21,7 @@ A Chinese copy is in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
 ## Unreleased
 
+- recover: `luyaz-recover.sh` runs `chill.sh ai-gate boot` first thing every boot, safe mode and CHILL off included, in the background with its output dropped (never holds up the boot; without CHILL it does nothing). Installed with `tools/luyaz install-recover`.
 - policy: `charge_hold` (not wired to any write yet): the judgement and transitions for a future charge hold (`qcom-battery restrict_*`, battery current near zero with the input on) next to the existing stop (vendor direct supply, input cut): level from the battery current, never from the nodes; engage before release; a failed hold falls back to the cut, never to charging; heat always uses the cut.
 - kit: re-installing admin or ui on a device that already has them keeps the previous `luyaz-web` / `luyaz-ui` / `luyaz-sentinel` / `luyaz-core` as `<file>.prev-kit`; when the new ones fail their checks (admin web does not start, open or pass the login check; UI does not start; on a re-install, core does not start) the kit puts the previous ones back, starts them again and then stops with an error that says so. A first install behaves as before. The space check counts the kept programs. Offline test `onboard/test/kit-prev.sh`.
 - kit: firmware from the FLY product line is looked up as region `FLY-CN` (FLY numbers its builds on its own: FLY B11 / B13 / B14 = internal B27 / B28 / B29), so a FLY build never borrows a ZTE CN entry.
@@ -29,8 +30,149 @@ A Chinese copy is in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 - esim bundle: `build-esim-bundle.sh` swaps the bundle and reads the card only under the card lock the core uses (`flock -n`, no wait: a busy card is said and the install stops); without flock on the device the card is not read.
 - mcp: `get_lost_found` (read-only: flags and counts, never the numbers, PIN or card identities) and `accept_my_cards` (act token; `current`, `next_30_min`, `stop_next_30_min`).
 - mcp: `get_location`, `get_location_history` (read-only) and `locate_now` (act token, changes nothing on the device).
-- sentinel: before the vendor UI or the explanation frame gets the screen, a backlight level the touch UI held dark and never lit again (`/tmp/luyaz/ui-bl-hold`) is written back (held to `max_brightness`; a marker without a level is only removed; a failed write keeps the marker). Skipped while a luyaz-ui still runs, so it never races that UI's own writes; with no marker nothing changes.
 - esim bundle: `qmi_uim_probe` gains `close <chan> [slot]`, `iccid [slot]` (card session 6/7; read-only check on u60g 11-16: session 7 is slot 2) and per-slot USIM for `apps`/`provision`; its usage line names `close <chan> [slot]`, and core closes by slot only when it sees that (an older probe would close on slot 1, so it does not). The kit reads the EID in both slots, and no longer uses `flock -w` (the device's busybox has no `-w`, so that read always came back empty).
+
+## core 1.141.1 — 2026-12-13
+
+- the doctor's 「电池健康」 row no longer says how much of the high-charge time was 「偏热」: the driver's bands above "Good" start near 38 °C, not at the 47 °C the 温度 row calls warm. `high_soc_warm_min` in `/api/battery` stays, documented as those bands.
+
+## touch 1.45.2 — 2026-12-13
+
+- `ui.conf` keeps only the keys the owner has a say in: those already in the file, those changed since it was read (even back to the default), and any not at the default. A key never set stays out, so a later release's new default reaches it; a key once written is never dropped, so an upgrade never changes a choice. Files from before (every key in them) keep every key.
+
+## lweb 1.79.0 — 2026-12-13
+
+- the battery card names both health figures and both cycle counters by source, and adds time at high charge, the stock long-charge protection and the charger type (while plugged in), when the core reports them. Requires: core 1.141.0 for the new rows (older cores: the card is as before).
+
+## core 1.141.0 — 2026-12-13
+
+- `/api/battery` adds `health_zte` (null without the nodes): the vendor driver's own battery records, read-only — `soh` (charger firmware estimate), `cycles_record` (its cycle counter, separate from the fuel gauge's `cycle_count`), `high_soc_min` / `high_soc_warm_min` / `recorded_min` (minutes in `scene_record`, summed by key over every temperature band, the overlapping `charger_*` set left out), `customer_mode` (long-charge protection), `ui_chg_policy_mode` (raw; 5 is set by every charge stop, ours included), `charger_type` (`usb_real_type`, null when Unknown). Doctor gets an informational 「电池健康」 row from the same reader (no row without the nodes; `DOC_BATTERY_ZTE`, `DOC_QCOM_BATTERY`).
+
+## core 1.140.1 — 2026-12-13
+
+- 手动优先's re-test of the backup region keeps that region's pinned node: the pin is read before the group test and put back after it, whatever the test gave (mihomo drops it when the test starts). (1211-M1)
+
+## touch 1.45.1 — 2026-12-13
+
+- CHILL's 测速 on an auto group (a region, 家里出口) no longer drops the node you pinned there: mihomo clears an auto group's pin when a group test starts, so the page puts it back when the answer is in (or the test is dropped). A group without a pin is only tested. (1211-M1)
+- `ui.conf` (the screen's settings) is written whole: a temporary beside it, synced, then renamed over, so a power cut while saving can no longer leave an empty file that silently puts every setting back to its default.
+
+## touch 1.45.0 — 2026-12-13
+
+- 全局 and 全部直连 take two taps (on the CHILL page grid and in the abroad exit sheet), the first one turns the choice orange and says "tap again"; stray taps had switched them. Home says "paused while the screen is off" / "paused while hot" instead of "CHILL not running: all direct" when chill.sh stood CHILL down by itself. 全局's subtitle reads 全部走节点.
+
+## chill 1.7.0 — 2026-12-13
+
+- in Global mode China destinations go through the node too: `mode_sync` drops the `chillcn` marking rule (ip rule 8998 and the set stay, so the TUN self-heal sees nothing missing) and puts it back in any other mode; it also keeps `GLOBAL` on `🚀 节点选择`. Runs on `chill.sh mode-sync`, on every mode restore and on the minute tick (catches panel changes). Only with `CHILL_CN_SET=1`; with the CN ranges in `route-exclude-address` it logs that China stays direct. LAN, tailnet, per-device bypass and the device's own traffic still skip the TUN. AI follows the node; the AI gate still decides.
+
+## core 1.140.0 — 2026-12-13
+
+- Global exit now really sends everything through the chosen node: before setting mode `global` the core points mihomo's built-in `GLOBAL` selector at `🚀 节点选择` (left alone it sat on DIRECT or on a node once picked in a panel, so 全局 was often all direct while the screen said "through this node"); from 直连 · AI 不动 the main group first goes back to a node, as for 代理. After any exit change the core starts `chill.sh mode-sync` so China traffic follows at once.
+
+## core 1.139.0 — 2026-12-13
+
+- an AT command of our own that was left behind and still holds the AT lock or a port is now told apart from somebody else's use (1212-M2): other commands that time out on that lock or port fail with `AT port stranded: …` (kind `stranded`; the older texts and kinds are unchanged), `/api/health` lists them under `at_stranded`, and the doctor shows an AT port row. Held for 5 minutes with no call on (the core's call state, its call list file and phone's live-call file all say none), the core tells the inbox (`at-stranded`) and exits for procd to start it again, which frees the lock; nothing is sent to the modem. At most once per boot (after that it only reports), and not while the stuck thread is in uninterruptible sleep. "No call" means nobody bridges one: a call the modem still holds after CLCC gave up is hung up by the restarted core's startup check, as after any restart. The file the doctor reads is cleared when the core starts.
+- when CLCC gives up during a call (10 failures in a row), no AT+CHUP is sent if the last failure says the port cannot take one (busy, held, stuck, stranded, no port); a modem error still gets the one hang-up as before (1212-M3, first half).
+- the doctor's Alert SMS row words the last result in Chinese (not sent abroad, over the limit, …) instead of printing `suppressed-abroad`.
+
+## chill 1.6.3 — 2026-12-13
+
+- A hot reload counts only once mihomo has taken it (1212-D1). When the carrier DNS changed and the reload failed, it was still recorded as done and never tried again, so direct lookups kept the old carrier's DNS; now it is retried after 1, 2, 4 and then every 5 minutes. The exit mode is put back whether the reload worked or not, and again on the supervisor's next 5 s beat, so a reload that finishes after the timeout no longer turns "All direct" or "Global" into rule (the core's 10-minute mode check could still catch rule inside that 5 s; not seen).
+- CHILL running but LAN DNS not handed to mihomo (dns.listen did not answer at start, or something put dnsmasq back) is now noticed every minute: it takes DNS over as soon as dns.listen answers; until then `chill.state` says `running` with reason `dns_not_taken` and the AI gate counts CHILL as not running, the same rule the core uses (1212-D3). Before, the two disagreed and dnsmasq was restarted twice a minute. dns.listen not answering for two minutes in a row counts as a crash, like the API check. The probe is now `dns-probe.luyaz-chill.invalid`, made fake-ip by the first fake-ip-filter line in the template, so mihomo answers it locally and weak or no signal never counts (it was www.gstatic.com).
+- Standing direct because of give-up, pause, missing rule sets, no cellular route, a busy port or a failed render now enters direct once per reason instead of every 5–30 s (each time a full `/proc` scan, a state write and a log line), and the outer loop trims the log too (1212-D5).
+
+## sentinel 1.7.0 — 2026-12-12
+
+- in global safe mode (`/data/luyaz/SAFE`) the sentinel no longer reports the core down or restarts it (the inits leave it down on purpose); it queues one `safe-mode` alert per SAFE mark, with the mark's line as the text, and texts it itself since the core is not running. The same SAFE mark is not said again after a reboot or a sentinel restart.
+
+## chill 1.6.2 — 2026-12-12
+
+- `chill.sh ai-gate boot` closes the AI gate once per boot unless the core has already checked this boot's link (1212-D2③/D12). The block file is in `/tmp`, so it was gone after every boot: in safe mode (core and CHILL never start) or with CHILL switched off, AI domains resolved and went out direct; with CHILL on they did until it took over DNS. Opening stays as before (CHILL in rule mode, the core's check, global through the core). Off with `CHILL_AI_STRICT=0`.
+
+## sentinel 1.6.1 — 2026-12-12
+
+- the same alert library as the core (1212-L1): knows `sms-stuck` is inbox only, and notes a send the device never answers when it is the one sending.
+
+## core 1.138.2 — 2026-12-12
+
+- an alert SMS the device never answers is visible now (1212-L1): the same one not sent (`NotSent`) for 10 min puts one `sms-stuck` in the inbox (which one, how long, how many wait behind it); it is still sent again every round, never skipped (D15 unchanged). The doctor's Alert SMS row shows how many are queued and the last result, and turns yellow when one is stuck.
+
+## core 1.138.1 — 2026-12-12
+
+- a change the engine had already sent, still waiting for the write lock (or the Wi-Fi lock), is dropped when its transaction was cancelled in the meantime: an Agent's queued write or rollback no longer lands over the owner's newer write of the same item, and a write interrupted by a safety write (data/roaming off) no longer lands after it. A radio-mode switch checks once after the Wi-Fi lock and then runs to the end. Logged as "superseded while its write waited".
+
+## chill 1.6.1 — 2026-12-12
+
+- in safe mode (`/data/luyaz/SAFE`) `chill.init` runs `chill.sh restore-dns-if-orphan` once before returning, and that check counts safe mode as "CHILL won't start": a hard reset that lands in safe mode no longer leaves the LAN's DNS pointing at a mihomo that never starts.
+
+## lweb 1.78.3 — 2026-12-12
+
+- SIM page on a dual-slot unit: the status, PIN lock and attempts are labelled as slot 1's (the firmware's `sim_*` fields); with data on slot 2 the page says the firmware's PIN interface names no slot and which card it acts on is not verified, so not to enter a PUK then.
+
+## core 1.138.0 — 2026-12-12
+
+- the boot-time CHILL DNS orphan check and its doctor row count safe mode as "CHILL won't start" (the same judgement as `chill.sh`).
+- Wi-Fi DFS guard: when the fallback is due to go back, the old 5 GHz channel and width are put back only if wifi1 still holds the fallback's own values; a channel or width set since (web, touch screen, a radio-mode change) stays, and the override is dropped (`last_event` `kept`).
+- on a dual-slot unit whose current slot's card is locked (PIN/PUK) or not ready yet, the standby signal sampler no longer reads that slot, and the standby reading is shown on the slot it came from only (it was put on both).
+
+## lweb 1.78.2 — 2026-12-11
+
+- a secondary carrier the network configured but has not activated (the -140 dBm floor in nrca/lteca) is no longer counted as a carrier: not in the carrier count, not in the total bandwidth, not in /bandlock's bands in use, no -140 reading.
+- the CHILL panel proxy judges and sends the path as the URL parser leaves it, so `/chill-api/./upgrade` or `%2e/upgrade` no longer reach mihomo's /upgrade (the core stays the one the kit pinned).
+- the session list is written owner-only (0600) instead of by the umask.
+
+## core 1.137.1 — 2026-12-11
+
+- every QMI request the core sends (standby-slot signal, card status) is checked against an exact list (service, message, TLV bytes) before it leaves; a subscription index other than slot 1/2 and any write are refused and logged.
+- the location history and the SMS-forwarding config/state are written owner-only (0600) instead of by the umask (an existing SMS-forwarding file changes on its next write).
+
+## touch 1.44.1 — 2026-12-11
+
+- on a dark screen a touch or the power key wakes only the input readers (touch read, key poll) for one pass, then they pause again; refresh() and the rest wake only when the input lit the screen (a double tap, the key). Before, every touch report on a dark screen (a palm, a pocket) ran a full refresh with its background reads. A dark screen's poll() never waits less than 20 ms. `LUYAZ_UI_LOOPSTATS` counts dark wakes.
+
+## core 1.137.0 — 2026-12-11
+
+- doctor's screen row warns when the touch UI is running but its main loop hasn't moved for 30 s.
+
+## sentinel 1.6.0 — 2026-12-11
+
+- each 60 s round reads the touch UI's heartbeat; a luyaz-ui whose main loop has not moved for 30 s gets one log line with each thread's wait channel, and one more when it moves again. Recorded only: nothing is stopped (first version, to see whether it ever happens and how long a normal pass gets).
+
+## touch 1.44.0 — 2026-12-11
+
+- the main loop writes a heartbeat, `/tmp/luyaz/ui.beat` = `<pid> <CLOCK_MONOTONIC ms>`, rewritten in place at most once a second (the loop already wakes every second lit, every 5 s dark: no extra wakeup).
+
+## lweb 1.78.1 — 2026-12-11
+
+- the process monitor's result says why each one was not killed (from the core's `reason`; an older core gets the old line), and the confirm no longer prints a fixed kill list of its own.
+
+## core 1.136.1 — 2026-12-11
+
+- kill-bloat stops only what it says it stopped. It reads the device's own `zte_topsw_daemon.conf` each time and never touches a daemon listed there (the global device lists `zte_topsw_tr069_sub`, which was on the kill list and got SIGKILL); unreadable, the whole request is refused and `top` marks nothing killable. A daemon with an init script is stopped through it (they all respawn under procd, so a SIGKILL came straight back yet was reported killed); the rest get SIGTERM, then SIGKILL. A target counts as killed only once gone with no new instance; the others are skipped with a `reason` (`protected`, `not_listed`, `restarted`, `still_running`). Waits at most 6 s.
+- a login session's 12 h now runs on the boot clock, so a wall-clock jump (NITZ, SNTP) no longer ends or stretches it; `expires_at` in the reply is still unix seconds.
+
+## phone 1.34.1 — 2026-12-11
+
+- an SMS push carries `apns-collapse-id` = the first 16 bytes of `HMAC-SHA256(pushKey, label ‖ inbox key)` (32 hex digits): when a push timed out and goes again, the lock screen keeps one notification. The inbox key itself is never sent: Apple sees this header, and a code SMS could be guessed back from it.
+
+## sentinel 1.5.5 — 2026-12-11
+
+- an alert SMS whose send call failed is judged the same way by the core and the sentinel (D15): ubus timed out, unknown error, lost connection or the SMS service not registered → not sent, goes again next round; only a call ubus refused (invalid argument, method not found, permission denied, not supported) is recorded as failed. The core used to record every failed ubus call as failed, so a timed-out alert was never sent again.
+- before the vendor UI or the explanation frame gets the screen, a backlight level the touch UI held dark and never lit again (`/tmp/luyaz/ui-bl-hold`) is written back (held to `max_brightness`; a marker without a level is only removed; a failed write keeps the marker). Skipped while a luyaz-ui still runs, so it never races that UI's own writes; with no marker nothing changes.
+
+## touch 1.43.0 — 2026-12-11
+
+- 「被拒记录」 on 运营商选择 gets the same switch on top (core ≥ 1.136.0) and 「· 自动不稳」 on those rows; the note no longer says nothing is switched.
+
+## lweb 1.78.0 — 2026-12-11
+
+- 「Refused by networks」 on the mobile network page gets the switch 「Try other networks on a poor signal」 (on/off, read back from the core; not shown with a core before 1.136.0) and marks the networks where automatic doesn't hold. The note under it no longer says nothing is switched.
+
+## core 1.136.0 — 2026-12-11
+
+- registration recovery 「automatic doesn't hold」 (design reg-recovery §3 step 2): a weak-signal try that registered and went back to automatic, then fell back to a weak signal on another network starting within 30 minutes and lasting 10, marks that network for this SIM; weak-signal tries leave it alone until the next restart (`Hold::Unstable`) and a notice says it can be picked by hand. Restricted-service rounds still go round every network. The marks are kept in `reg-rejects.json` (`ledger.unstable`, this boot's only).
+- an alert SMS whose send call failed is judged the same way by the core and the sentinel (D15): ubus timed out, unknown error, lost connection or the SMS service not registered → not sent, goes again next round; only a call ubus refused (invalid argument, method not found, permission denied, not supported) is recorded as failed. The core used to record every failed ubus call as failed, so a timed-out alert was never sent again.
+- `PUT /api/netinfo/reg-recovery` `{"on": bool}` (owner only): the registration recovery's switch (`reg` in `roam-guard.json`; the roaming guard's `auto` is kept, the two switches are written one at a time). `GET /api/netinfo/reg-rejects` adds `enabled` and `unstable` (this SIM, this boot).
 
 ## lweb 1.77.6 — 2026-12-10
 

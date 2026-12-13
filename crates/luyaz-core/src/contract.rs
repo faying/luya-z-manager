@@ -526,7 +526,8 @@ contract! {
     /// `auto`: the owner's fallback switch. `down_since`: wanted on but not serving since (device
     /// wall clock). `override_*`: the fallback is in place, what goes back and when (`restore_at`,
     /// no earlier and only with no station and no call). `last_event`: `moved`/`narrowed`/`down`/
-    /// `back`/`fallback`/`restored`, or `""`.
+    /// `back`/`fallback`/`restored`/`kept` (the override was due but wifi1 had been changed since:
+    /// not put back, 1212-A2), or `""`.
     pub struct WifiDfs {
         normal want_5g: bool,
         normal up: bool,

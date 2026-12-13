@@ -35,6 +35,8 @@ struct DevState {
     boot: String,
     clock_base: Instant,
     write_delay: Duration,
+    /// 按次取的写延迟（空了用 `write_delay`）：模拟「这次写在锁外等了多久」（1212-A1）。
+    delays: std::collections::VecDeque<Duration>,
     /// 每次写调用的 `strict`（闭环发起，§4.3 E2）。
     strict: Vec<bool>,
     /// 数据通路：应当有数据（None = 读不到）、已连接、连接身份、DNS 探测通不通。
@@ -71,6 +73,7 @@ impl Dev {
             boot: "boot-a".into(),
             clock_base: Instant::now(),
             write_delay: Duration::ZERO,
+            delays: Default::default(),
             strict: vec![],
             expected: Some(true),
             connected: true,
@@ -154,9 +157,17 @@ impl Device for Dev {
         let (apply, delay) = {
             let mut s = self.s();
             s.writes.push(value.into());
-            (s.apply, s.write_delay)
+            let delay = s.delays.pop_front().unwrap_or(s.write_delay);
+            (s.apply, delay)
         };
         tokio::time::sleep(delay).await;
+        // 真机在拿到写锁之后、第一个 ubus 调用之前问栅栏（write_lock::attempt）；这里在「等完锁」时问
+        if !crate::ops::write_lock::fence_holds() {
+            return Err(WriteError {
+                message: crate::ops::write_lock::Refused::Superseded.to_string(),
+                timed_out: false,
+            });
+        }
         match apply {
             Apply::Take => {
                 self.s().net_select = value.into();
@@ -1891,6 +1902,69 @@ async fn a_person_never_waits_for_an_agent_trial() {
         end(&e.status(Some(&id(&a)))),
         pair("cancelled", "other_change")
     );
+}
+
+/// 1212-A1：Agent 的退回写已经发出、在锁外等着，人这时改同一项：Agent 的试用让开，人的写先落；
+/// 那次退回写后落时不能盖掉人的值（写栅栏：拿到锁时事务已经不在，就不写）。
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_agents_queued_rollback_does_not_overwrite_the_persons_write() {
+    let dev = Dev::new();
+    dev.s().registered = false; // Agent 的写永远确认不了 → 到点退回
+    let e = engine(&dev, false, None);
+    // Agent 的写不等；退回写「在锁外等 20 s」；人的写不等
+    dev.s().delays = [Duration::ZERO, Duration::from_secs(20), Duration::ZERO].into();
+    let a = op_of(&e.submit(mcp("Only_LTE", Source::Mcp)).await);
+    assert_eq!(dev.s().net_select, "Only_LTE");
+    tokio::time::sleep(Duration::from_millis(DEADLINE + 5_000)).await;
+    assert_eq!(e.status(Some(&id(&a)))["phase"], "rolling_back");
+    let _b = op_of(&e.submit(req("Only_5G", Source::Screen)).await);
+    assert_eq!(dev.s().net_select, "Only_5G");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(dev.s().writes, ["Only_LTE", "WL_AND_5G", "Only_5G"]);
+    assert_eq!(dev.s().net_select, "Only_5G", "the queued rollback landed over the person's write");
+}
+
+/// 1212-A1 另一半：Agent 的首次写还在锁外排队时人写了同一项，Agent 那次写拿到锁时不再落。
+#[tokio::test(start_paused = true)]
+async fn an_agents_queued_first_write_does_not_land_after_the_persons() {
+    let dev = Dev::new();
+    let e = engine(&dev, false, None);
+    // Agent 的首次写「在锁外等 20 s」；人的写不等
+    dev.s().delays = [Duration::from_secs(20), Duration::ZERO].into();
+    let e2 = e.clone();
+    let agent = tokio::spawn(async move { e2.submit(mcp("Only_LTE", Source::Mcp)).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let _b = op_of(&e.submit(req("Only_5G", Source::Screen)).await);
+    assert_eq!(dev.s().net_select, "Only_5G");
+    agent.await.unwrap();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(dev.s().writes, ["Only_LTE", "Only_5G"]);
+    assert_eq!(dev.s().net_select, "Only_5G", "the agent's queued write landed over the person's");
+}
+
+/// 1212-A1：人的写还在锁外排队时被安全类写插队（preempted），拿到锁时那次写不落。
+#[tokio::test(start_paused = true)]
+async fn a_preempted_queued_write_does_not_land() {
+    let dev = Dev::new();
+    let e = engine(&dev, false, None);
+    dev.s().delays = [Duration::from_secs(10)].into();
+    let e2 = e.clone();
+    let first = tokio::spawn(async move { e2.submit(req("Only_LTE", Source::Screen)).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    e.preempt();
+    first.await.unwrap();
+    assert_eq!(dev.s().writes, ["Only_LTE"]);
+    assert_ne!(dev.s().net_select, "Only_LTE", "the preempted write landed after the safety write");
+}
+
+/// 栅栏只挡被取消的事务：没人打扰时，排队很久的写照样落（不误伤）。
+#[tokio::test(start_paused = true)]
+async fn a_queued_write_nobody_superseded_still_lands() {
+    let dev = Dev::new();
+    let e = engine(&dev, false, None);
+    dev.s().delays = [Duration::from_secs(14)].into();
+    let _a = op_of(&e.submit(req("Only_LTE", Source::Screen)).await);
+    assert_eq!(dev.s().net_select, "Only_LTE");
 }
 
 mod gate;

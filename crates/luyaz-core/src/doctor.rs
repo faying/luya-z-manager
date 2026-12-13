@@ -86,6 +86,8 @@ pub struct Cfg {
     marker: String,
     uid_state: String,
     uid_want: String,
+    /// the touch UI's main-loop heartbeat, `<pid> <CLOCK_MONOTONIC ms>` (1209X-G3)
+    ui_beat: String,
     lweb_bin: String,
     overlay_rcd: String,
     /// FOTA 封锁（`# u60-cloud-fota` 行）所在的 hosts；`cloud_dir` 在才算机主封过
@@ -125,6 +127,9 @@ pub struct Cfg {
     wan_if: String,
     /// The IPA netdev's tx queues (`tx-*/tx_timeout`, ext-1210 IPA §E4).
     ipa_queues: String,
+    /// `battery_zte` and `qcom-battery` (the battery-health row, 1213-P1)
+    battery_zte: String,
+    qcom_battery: String,
     route: String,
     selftest_wait: i64,
     scorecard_url: String,
@@ -180,6 +185,7 @@ impl Cfg {
             marker: s("DOC_MARKER", "/tmp/luyaz/wifiguard.took-over"),
             uid_state: s("DOC_UID_STATE", uid_state),
             uid_want: s("DOC_UID_WANT", "/tmp/luyaz/screen.want"),
+            ui_beat: s("DOC_UI_BEAT", "/tmp/luyaz/ui.beat"),
             lweb_bin: s("DOC_LWEB_BIN", "/data/luyaz/luyaz-web"),
             overlay_rcd: s("DOC_OVERLAY_RCD", "/zteoverlay/etc-upper_a/rc.d"),
             hosts: s("DOC_HOSTS", "/etc/hosts"),
@@ -218,6 +224,8 @@ impl Cfg {
             jsonfilter: w("DOC_JSONFILTER", "jsonfilter"),
             wan_if: s("DOC_WAN_IF", "rmnet_data0"),
             ipa_queues: s("DOC_IPA_QUEUES", "/sys/class/net/rmnet_ipa0/queues"),
+            battery_zte: s("DOC_BATTERY_ZTE", "/sys/class/power_supply/battery_zte"),
+            qcom_battery: s("DOC_QCOM_BATTERY", "/sys/class/qcom-battery"),
             route: s("DOC_ROUTE", "/proc/net/route"),
             selftest_wait: digits(&s("DOC_SELFTEST_WAIT", "6")).unwrap_or(6),
             scorecard_url: s("DOC_SCORECARD_URL", "http://127.0.0.1:9460/v2/scorecard"),
@@ -373,7 +381,9 @@ pub fn run(c: &Cfg, mode: Mode) -> Vec<Row> {
     rows.push(alerts(unread));
     rows.push(sms(c));
     rows.extend(sms_journal());
+    rows.extend(at_stranded());
     rows.extend(heat(c));
+    rows.extend(battery_health(c));
     rows.extend(cards(c));
     rows.extend(esim_lock(c));
     rows.push(crashes(c, unread));
@@ -412,6 +422,47 @@ fn safe_mode(c: &Cfg) -> Option<Row> {
         format!("SAFE 开着（{line}）：luyaz-core/web/phone/audio/chill 不会启动，原厂、SSH、Tailscale、哨兵照常；删 /data/luyaz/SAFE（tools/luyaz safe off）后下次开机恢复"),
         "Safe mode",
         format!("SAFE is on ({line}): luyaz-core/web/phone/audio/chill do not start; stock services, SSH, Tailscale and the sentinel run as usual; delete /data/luyaz/SAFE (tools/luyaz safe off), normal from the next boot"),
+    ))
+}
+
+/// 1212-M2: our own AT commands left behind and still holding the AT lock or a port (the core writes
+/// the file while one is out). No row when none is.
+fn at_stranded() -> Option<Row> {
+    let path =
+        std::env::var("DOC_AT_STRANDED").unwrap_or_else(|_| crate::at::STRANDED_FILE.to_string());
+    let raw = std::fs::read_to_string(path).ok()?;
+    let (zh, en) = at_stranded_text(&raw, uptime_secs()?)?;
+    Some(row("warn", "at", "AT 口", zh, "AT port", en))
+}
+
+fn uptime_secs() -> Option<u64> {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
+}
+
+pub(crate) fn at_stranded_text(raw: &str, up: u64) -> Option<(String, String)> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let rows = v.as_array().filter(|a| !a.is_empty())?;
+    let secs = rows
+        .iter()
+        .filter_map(|r| r["since_uptime"].as_u64())
+        .map(|t| up.saturating_sub(t))
+        .max()
+        .unwrap_or(0);
+    let names: Vec<&str> = rows.iter().filter_map(|r| r["command"].as_str()).collect();
+    let names = names.join("、");
+    Some((
+        format!(
+            "core 自己的 AT 命令卡住 {secs} 秒没返回（{names}），握着 AT 锁：接听、挂断、通话查询都会失败；超过 5 分钟且没在通话时 core 会自己重启释放，不碰基带"
+        ),
+        format!(
+            "the core's own AT command has been stuck {secs} s ({}), holding the AT lock: answer, hang up and call checks fail; past 5 min with no call the core restarts itself to free it, the modem untouched",
+            names.replace('、', ", ")
+        ),
     ))
 }
 
@@ -1326,6 +1377,18 @@ fn screen(c: &Cfg) -> Row {
             "Stock UI on, as asked".into(),
         )
     } else if count_comm(c, "luyaz-ui") >= 1 {
+        if let Some(still) = ui_still_s(c, crate::evlog::mono_ms()).filter(|s| *s >= UI_STILL_S) {
+            return row(
+                "warn",
+                "screen",
+                "触屏界面",
+                format!("在运行，但画面循环 {still} 秒没动（可能卡住；哨兵日志有各线程在等什么）"),
+                "Screen UI",
+                format!(
+                    "Running, but its main loop hasn't moved for {still} s (may be stuck; the sentinel's log has what each thread waits on)"
+                ),
+            );
+        }
         match cat(&format!("{}/attempts", c.uid_state)).as_deref() {
             None | Some("") | Some("0") => row(
                 "ok",
@@ -1354,6 +1417,25 @@ fn screen(c: &Cfg) -> Row {
             "Not running".into(),
         )
     }
+}
+
+/// The touch UI's main loop standing still this long is worth a warning (the sentinel's
+/// `UI_STILL_S`): it writes at least every 5 s.
+const UI_STILL_S: i64 = 30;
+
+/// Seconds since the running touch UI's main loop last wrote its heartbeat; None without one
+/// (an older UI) or when the pid in it is no luyaz-ui. Same clock as the UI (CLOCK_MONOTONIC).
+fn ui_still_s(c: &Cfg, now_ms: i64) -> Option<i64> {
+    let text = cat(&c.ui_beat)?;
+    let mut w = text.split_whitespace();
+    let (pid, ms) = (
+        w.next()?.parse::<u32>().ok()?,
+        w.next()?.parse::<i64>().ok()?,
+    );
+    let comm = std::fs::read_to_string(format!("{}/{pid}/comm", c.proc_dir)).ok()?;
+    comm.trim()
+        .starts_with("luyaz-ui")
+        .then_some((now_ms - ms).max(0) / 1000)
 }
 
 fn alerts(unread: usize) -> Row {
@@ -1419,14 +1501,23 @@ fn sms(c: &Cfg) -> Row {
             "Set up, but regress SMS is off (inbox only; tools/luyaz regress sms on)".into(),
         )
     } else if set {
-        row(
-            "ok",
-            "sms",
-            "短信告警",
-            "已配置".into(),
-            "Alert SMS",
-            "Set up".into(),
+        // 1212-L1: what waits behind the cursor, and the last result; one the device has not
+        // answered for 10 min (the inbox was told, `sms-stuck`) is a warning
+        let a = luyaz_api::alerts::Alerts::at(std::path::Path::new(&c.alerts));
+        let done = a.read_u64("sms-done");
+        let waiting = a.events().iter().filter(|e| e.seq > done).count();
+        // `<boot>\t<since>\t<told>\t<seq>`; a marker for an alert already past the cursor is old
+        let stuck = std::fs::read_to_string(a.path("sms-stuck")).is_ok_and(|t| {
+            let f: Vec<&str> = t.trim_end().split('\t').collect();
+            f.get(2) == Some(&"1") && f.get(3).and_then(|n| n.parse::<u64>().ok()) > Some(done)
+        });
+        let last = luyaz_api::alerts::parse_sms_log(
+            &std::fs::read_to_string(a.path("sms-log")).unwrap_or_default(),
         )
+        .pop()
+        .map(|r| (luyaz_api::alerts::now().saturating_sub(r.wall), r.result));
+        let (lv, zh, en) = sms_backlog_text(waiting, stuck, last);
+        row(lv, "sms", "短信告警", zh, "Alert SMS", en)
     } else {
         row(
             "warn",
@@ -1436,6 +1527,56 @@ fn sms(c: &Cfg) -> Row {
             "Alert SMS",
             "No number set: you won't hear if the admin backend dies".into(),
         )
+    }
+}
+
+/// The set-up alert SMS row (1212-L1): how many wait to go and the last result.
+fn sms_backlog_text(
+    waiting: usize,
+    stuck: bool,
+    last: Option<(i64, String)>,
+) -> (&'static str, String, String) {
+    let ago = |s: i64| match s {
+        ..120 => ("刚才".to_string(), "just now".to_string()),
+        120..7200 => (format!("{} 分钟前", s / 60), format!("{} min ago", s / 60)),
+        _ => (
+            format!("{} 小时前", s / 3600),
+            format!("{} h ago", s / 3600),
+        ),
+    };
+    let (lz, le) = match &last {
+        Some((s, r)) => {
+            let (z, e) = ago(*s);
+            let rz = match r.as_str() {
+                "sent" => "已发出",
+                "failed" => "被拒",
+                "suppressed-abroad" => "在国外没发",
+                "suppressed-rate" => "限额内没发",
+                "no-number" => "没号码没发",
+                "stale-held" => "过期没补发",
+                "suppressed-off" => "变差类关着没发",
+                "suppressed-repeat" => "重复没发",
+                r => r,
+            };
+            (
+                format!("；最近一次{rz}（{z}）"),
+                format!("; last {r} ({e})"),
+            )
+        }
+        None => (String::new(), String::new()),
+    };
+    match (waiting, stuck) {
+        (0, _) => ("ok", format!("已配置{lz}"), format!("Set up{le}")),
+        (n, true) => (
+            "warn",
+            format!("{n} 条发不出去：设备 10 分钟以上不回应，一直在重试{lz}"),
+            format!("{n} waiting: the device has not answered for 10+ min, still retrying{le}"),
+        ),
+        (n, false) => (
+            "ok",
+            format!("已配置，{n} 条在排队{lz}"),
+            format!("Set up, {n} queued{le}"),
+        ),
     }
 }
 
@@ -1703,6 +1844,63 @@ fn ipa_txq(c: &Cfg) -> Option<Row> {
             ),
         )
     })
+}
+
+/// The vendor's long-run battery records (1213-P1), informational only (always ●): its state of
+/// health, its cycle counter, time at high charge (the driver's "high" band, threshold not
+/// published), the long-charge protection mode and the charger type. No row on a unit without
+/// those nodes.
+fn battery_health(c: &Cfg) -> Option<Row> {
+    let p = std::path::Path::new;
+    let h = crate::battery_health::read(p(&c.battery_zte), p(&c.qcom_battery));
+    let (zh, en) = battery_health_text(&h)?;
+    Some(row("ok", "battery-health", "电池健康", zh, "Battery health", en))
+}
+
+fn battery_health_text(h: &crate::battery_health::Health) -> Option<(String, String)> {
+    use crate::battery_health::{span_en, span_zh};
+    if h.is_empty() {
+        return None;
+    }
+    let (mut zh, mut en) = (Vec::new(), Vec::new());
+    if let Some(v) = h.soh {
+        zh.push(format!("原厂估算 {v}%"));
+        en.push(format!("vendor estimate {v}%"));
+    }
+    if let Some(v) = h.cycles {
+        zh.push(format!("原厂记录充电循环 {v} 次"));
+        en.push(format!("{v} charge cycles (vendor record)"));
+    }
+    if let Some(m) = h.high_min {
+        let mut z = format!("高电量时间累计 {}", span_zh(m));
+        let mut e = format!("{} at high charge", span_en(m));
+        if let Some(all) = h.recorded_min.filter(|a| *a > 0) {
+            z.push_str(&format!("（共记录 {}", span_zh(all)));
+            e.push_str(&format!(" (of {} recorded", span_en(all)));
+            // not the warm part: the driver's bands above "Good" start near 38 °C
+            // (profile_table_bat_temp_status), not at our 偏热 47 °C
+            z.push('）');
+            e.push(')');
+        }
+        zh.push(z);
+        en.push(e);
+    }
+    match h.customer_mode {
+        Some(1) => {
+            zh.push("原厂长充保护未开".into());
+            en.push("stock long-charge protection off".into());
+        }
+        Some(2) => {
+            zh.push("原厂长充保护开着".into());
+            en.push("stock long-charge protection on".into());
+        }
+        _ => {}
+    }
+    if let Some(t) = &h.charger_type {
+        zh.push(format!("充电器 {t}"));
+        en.push(format!("charger {t}"));
+    }
+    (!zh.is_empty()).then(|| (zh.join("、"), en.join(", ")))
 }
 
 /// `$DF -k "$DATA_DIR" | tail -n 1 | awk '{print $(NF - 2)}'`

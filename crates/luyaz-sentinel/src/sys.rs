@@ -913,6 +913,21 @@ impl WorkerIo for RealWorker {
             worker_log(&format!("regress: queue {id}: {e}"));
         }
     }
+    fn thread_wchans(&mut self, pid: i32) -> String {
+        let Ok(dir) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            return "?".into();
+        };
+        let mut out: Vec<String> = dir
+            .flatten()
+            .take(32)
+            .map(|t| {
+                let r = |f: &str| read(&format!("{}/{f}", t.path().display())).map(|v| v.trim().to_string());
+                format!("{}:{}", r("comm").unwrap_or_default(), r("wchan").unwrap_or_default())
+            })
+            .collect();
+        out.sort();
+        out.join(" ")
+    }
     fn proc_blind(&mut self) -> bool {
         fs::read_dir("/proc").is_err()
     }
@@ -1319,10 +1334,11 @@ impl luyaz_alerts::sms::SmsIo for SentinelSms {
         luyaz_alerts::sms::tz_hours(&v)
     }
     fn send(&mut self, args: &serde_json::Value) -> Result<(), luyaz_alerts::sms::SendError> {
-        use luyaz_alerts::sms::SendError::{NotSent, Rejected};
-        // a ubus call that failed or timed out: the service may be down, or it may have gone out
-        // — sent again next round (D15)
-        let r = ubus_json("zwrt_wms", "zte_libwms_send_sms", args).map_err(NotSent)?;
+        use luyaz_alerts::sms::SendError::Rejected;
+        // timed out or unknown: it may have gone out — sent again next round (D15); a call ubus
+        // refused outright is Rejected, the same as in the core (1207-S2)
+        let r = ubus_json("zwrt_wms", "zte_libwms_send_sms", args)
+            .map_err(luyaz_alerts::sms::ubus_failure)?;
         if luyaz_alerts::sms::send_result_ok(r.get("result")) {
             Ok(())
         } else {

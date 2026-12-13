@@ -628,6 +628,7 @@
 | 扫描进度判断 | `/api/netinfo` | `scan.state`（scanning / done / error；模组状态 `manual_selecting` → `manual_selected`，实测约 110 秒） | 页面循环 3000，最多 80 次 | 否·agent 任务 |
 | 注册结果（已注册到 X / 没注册上已回到自动 / 注册超时） | `/api/modem/register/guard` | `phase`（registering → ok / reverting → reverted）、`reason`；失败时模组 `m_netselect_result` 为 "0"（实测） | 页面循环 3000，最多 40 次 | 否·agent 保护任务 |
 | 数据加载错误横幅 | `/api/modem/data` | SWR `error` | — | — |
+| 「被拒记录」一节、「信号差时自动试别家」开/关、「自动不稳」的网络 | `/api/netinfo/reg-rejects` | `rows[]`（`mine`）、`enabled`（core ≥ 1.136.0，没有就不显示开关）、`unstable[].plmn`（这张卡、本次开机） | 随页面 | 否·透传 |
 
 #### 控件
 
@@ -639,6 +640,7 @@
 | 「扫描运营商」/「扫描中…」 | button「扫描运营商」 | POST `/api/netinfo/scan`（ubus `nwinfo_manual_scan`；旧 `/api/modem/scan` 10-06 已删） | **多请求**：① POST 扫描 → 每 3 秒 GET `/api/netinfo` 看 `scan` 最多 80 次 | 结果表有行 | 无 | 二（搜索期间移动数据断开约 110 秒，实测） |
 | 结果行「选择」（注册到该运营商） | button「选择」（每行同名；`aria-label`「注册到 {运营商}」） 〔现名：button「注册到 {运营商}」〕〔交互后：扫描运营商之后的结果行；点 button「扫描运营商」，点 button「确认：{x}」〕 | POST `/api/modem/register` `{m_mcc_mnc, m_rat}`（202；agent 先写保护标记，再调 ubus `nwinfo_manual_register`） | **多请求**：① POST 注册 → 每 3 秒 GET `/api/modem/register/guard` 最多 40 次 | 保护的 `phase`；注册不上时 agent 用 `AT+COPS=0` 回到自动（实测 44 秒） | 无 | 三（选网方式：手动选网） |
 | 「重启」（设备控制卡） | button「重启」 | POST `/api/device/reboot` | 1 | 无读回 | 「现在就重启？」 | 三（重启） |
+| 「信号差时自动试别家」开关（默认开） | button「关闭」/「打开」（表单，POST `/router/mobile-network/reg-recovery`） | PUT `/api/netinfo/reg-recovery` `{on: bool}`（写 `roam-guard.json` 的 `reg`，保留 `auto`） | 1 | 跳回本页重读 `/api/netinfo/reg-rejects` `enabled` | 无 | 一（只改开关；关掉时进行中的一轮照样收尾） |
 
 写接口假成功风险：`/api/modem/data` PUT、scan、register、reboot 为「否·透传」。
 

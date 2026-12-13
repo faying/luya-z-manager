@@ -532,8 +532,21 @@ impl Io for Mihomo {
     }
 
     fn retest(&mut self, group: &str) -> Option<(String, bool)> {
+        // A group test makes mihomo drop an auto group's pin (`/group/<g>/delay` → ForceSet("")
+        // and the stored choice cleared, mihomo v1.19.31 hub/route/groups.go). The owner's pin is
+        // read first and put back after, whatever the test gave (1211-M1); a pin that is down
+        // stays the owner's choice, mihomo itself uses the best member meanwhile.
+        let proxy = format!("/proxies/{}", enc(group));
+        let pin = self
+            .get(&proxy)
+            .and_then(|v| v.get("fixed").and_then(Value::as_str).map(str::to_string))
+            .filter(|p| !p.is_empty());
         let path = format!("/group/{}/delay?url={}&timeout=3000", enc(group), enc(PROBE_URL));
-        let Got::Json(200, delays) = self.call("GET", &path, None, true) else {
+        let got = self.call("GET", &path, None, true);
+        if let Some(p) = &pin {
+            let _ = self.call("PUT", &proxy, Some(json!({"name": p})), false);
+        }
+        let Got::Json(200, delays) = got else {
             return None;
         };
         let picked = self.group_now(group);

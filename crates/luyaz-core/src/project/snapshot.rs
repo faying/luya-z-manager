@@ -924,7 +924,7 @@ fn dual_signals(
     for s in &mut d.slots {
         let serving = match s.role.as_str() {
             "data" => Some(data_net.clone()),
-            "standby" => standby_sig.as_ref().and_then(|(r, _)| r.serving.clone()),
+            "standby" if s.slot == standby => standby_sig.as_ref().and_then(|(r, _)| r.serving.clone()),
             _ => None,
         };
         (s.serving_mcc, s.true_roaming) = slot_roaming(serving.as_ref().map(|n| n.0), &s.mcc);
@@ -973,7 +973,9 @@ pub(crate) fn standby_slot(d: &c::SimDual) -> i64 {
     if d.mode != "dual" {
         return 0;
     }
-    d.slots.iter().find(|s| s.role == "standby").map_or(0, |s| s.slot)
+    // never the firmware's current slot: its card holds the data session even while it is not
+    // `data` here (locked or not ready yet), and nwinfo already reads that slot (1212 P0-1)
+    d.slots.iter().find(|s| s.role == "standby" && s.slot != d.active_slot).map_or(0, |s| s.slot)
 }
 
 fn attach_signals(
@@ -981,10 +983,13 @@ fn attach_signals(
     data: Option<c::SimSignal>,
     standby: Option<(crate::qmi_nas::Reading, u64)>,
 ) -> c::SimDual {
+    // only the slot the sampler read gets its reading (a second standby-role slot is the
+    // firmware's current one with its card locked or not ready: no reading of its own)
+    let sampled = standby_slot(&d);
     for s in &mut d.slots {
         s.signal = match s.role.as_str() {
             "data" => data.clone(),
-            "standby" if d.mode == "dual" => standby.clone().map(|(r, at)| c::SimSignal {
+            "standby" if d.mode == "dual" && s.slot == sampled => standby.clone().map(|(r, at)| c::SimSignal {
                 rat: r.rat.into(),
                 rsrp: r.rsrp,
                 rsrq: r.rsrq,
@@ -2055,3 +2060,8 @@ mod traffic_number_tests {
 #[cfg(test)]
 #[path = "snapshot_sim_golden.rs"]
 mod main_device_sim_golden;
+
+/// The SIM identity matrix over raw dual-slot `get_sim_info` rows (1212 P0-1).
+#[cfg(test)]
+#[path = "snapshot_sim_matrix.rs"]
+mod sim_matrix;

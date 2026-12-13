@@ -225,6 +225,9 @@ impl<I: WorkerIo> WorkerIo for ShadowWorker<I> {
     fn proc_blind(&mut self) -> bool {
         self.real.proc_blind()
     }
+    fn thread_wchans(&mut self, pid: i32) -> String {
+        self.real.thread_wchans(pid)
+    }
     fn boot_is_normal(&mut self) -> bool {
         self.real.boot_is_normal()
     }

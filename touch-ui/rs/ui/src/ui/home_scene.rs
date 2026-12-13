@@ -215,7 +215,12 @@ pub fn ex_lines(m: &Model, now: i64) -> (Vec<ExLine>, String) {
         } else if sc.chill_on == 0 {
             tr("CHILL 关着，全部直连")
         } else {
-            tr("CHILL 没在运行，暂时全部直连")
+            // chill.sh stood it down by itself: say so, it is not an exit someone picked (12-13)
+            match m.chill_paused.as_deref() {
+                Some("idle") => tr("息屏暂停中 · 亮屏或有设备连上就恢复"),
+                Some("overheat") => tr("过热暂停中，降温后自动恢复"),
+                _ => tr("CHILL 没在运行，暂时全部直连"),
+            }
         };
         return (vec![line(tr("全部"), th.fill_grey, tr("直连"), dg, dms)], desc.into());
     }

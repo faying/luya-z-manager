@@ -925,6 +925,26 @@ async fn chill_exit_abroad() {
         serde_json::from_str(&fs::read_to_string(root.join("data/scenario/restore.json")).unwrap())
             .unwrap();
     assert_eq!(r.len(), 1);
+    // 全局: GLOBAL (on "JP 03" here, not the main group) is pointed at the main group before the
+    // mode, so it goes where the main group goes
+    let n = log.lock().unwrap().len();
+    let (st, b) = call(addr, "PUT", "/api/services/chill/exit", r#"{"state":"global"}"#).await;
+    assert_eq!((st, b["data"]["exit"].as_str()), (200, Some("global")), "{b}");
+    let l = log.lock().unwrap()[n..].to_vec();
+    let put = l
+        .iter()
+        .position(|x| x.starts_with("PUT /proxies/GLOBAL "))
+        .expect("GLOBAL pointed");
+    assert!(l[put].ends_with(&format!(r#"{{"name":"{}"}}"#, luyaz_api::chill::MAIN_GROUP)), "{l:?}");
+    let mode = l
+        .iter()
+        .position(|x| x == r#"PATCH /configs {"mode":"global"}"#)
+        .expect("mode set");
+    assert!(put < mode, "{l:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("data/chill/mode")).unwrap(),
+        "global\n"
+    );
 }
 
 /// R7: a wedged chill.sh ends the job as an error at its deadline and frees the slot.

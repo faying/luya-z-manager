@@ -362,6 +362,11 @@ impl WifiDev {
     ) -> Result<Value, WriteError> {
         let mode = mode_of(value).ok_or_else(|| fail("mode must be one of the radio modes"))?;
         let lk = self.lock_for(params).await.map_err(fail)?;
+        // 1212-A1：等 Wi-Fi 锁（最长 150 s）期间事务被取消，就不切。只在开切之前问一次：
+        // 切换是多步的，开始了就做完（中途截断会留半套、连它自己的退回也写不了）
+        if !write_lock::fence_holds() {
+            return Err(fail(write_lock::Refused::Superseded.to_string()));
+        }
         *guard(&self.verify) = Verify::Idle;
         self.radio_thread(exec, lk, move |radio, lk| {
             match switch::run(radio, lk, mode) {

@@ -244,3 +244,64 @@ fn hostapd_states() {
     assert_eq!(parse_hostapd_state("state=HT_SCAN\n"), (false, false));
     assert_eq!(parse_hostapd_state(""), (false, false));
 }
+
+/// uci in memory; every radio write recorded.
+struct Host {
+    uci: std::cell::RefCell<std::collections::HashMap<String, String>>,
+    writes: std::cell::RefCell<Vec<(String, String)>>,
+}
+
+impl Host {
+    fn at(channel: &str, htmode: &str) -> Host {
+        let uci = [(CHANNEL_KEY, channel), (HTMODE_KEY, htmode)].map(|(k, v)| (k.to_string(), v.to_string()));
+        Host { uci: std::cell::RefCell::new(uci.into_iter().collect()), writes: Default::default() }
+    }
+    fn set(&self, channel: &str, htmode: &str) {
+        self.uci.borrow_mut().insert(CHANNEL_KEY.into(), channel.into());
+        self.uci.borrow_mut().insert(HTMODE_KEY.into(), htmode.into());
+    }
+}
+
+impl RadioHost for Host {
+    fn uci_get(&self, key: &str) -> Option<String> {
+        self.uci.borrow().get(key).cloned()
+    }
+    fn write_radio(&self, channel: &str, htmode: &str, _reload: bool) -> Result<Option<String>, String> {
+        self.writes.borrow_mut().push((channel.into(), htmode.into()));
+        self.set(channel, htmode);
+        Ok(None)
+    }
+}
+
+/// 1212-A2: the restore puts the old channel back only over the fallback's own values; a 5 GHz
+/// channel or width set meanwhile (owner, radio-mode change) stays.
+#[test]
+fn restore_only_over_what_the_fallback_wrote() {
+    let path = std::env::temp_dir().join(format!("luyaz-wifi-dfs-restore-{}", std::process::id()));
+    let lk = crate::lock_at(path.to_str().unwrap(), Duration::from_secs(1)).expect("lock");
+    let ov = Override { channel: "100".into(), htmode: "EHT160".into(), at: 0 };
+    // untouched since the fallback (36 at EHT80): put back
+    let h = Host::at(FALLBACK_CHANNEL, "EHT80");
+    assert_eq!(restore(&h, &lk, &ov, false), Ok(Some(true)));
+    assert_eq!(*h.writes.borrow(), [("100".to_string(), "EHT160".to_string())]);
+    // the owner moved to 149 meanwhile: kept, nothing written
+    let h = Host::at("149", "EHT80");
+    assert_eq!(restore(&h, &lk, &ov, false), Ok(None));
+    assert!(h.writes.borrow().is_empty());
+    // the owner kept 36 but chose 40 MHz: kept too
+    let h = Host::at(FALLBACK_CHANNEL, "EHT40");
+    assert_eq!(restore(&h, &lk, &ov, false), Ok(None));
+    // an unreadable uci is an error (the override stays for the next look), nothing written
+    let h = Host { uci: Default::default(), writes: Default::default() };
+    assert!(restore(&h, &lk, &ov, false).is_err());
+    assert!(h.writes.borrow().is_empty());
+    // the htmode the guard asks the fallback for is the one the restore later compares with
+    let mut g = Guard::default();
+    g.step(&down(), "EHT160", 0, true);
+    match g.step(&down(), "EHT160", GRACE_S, true).action {
+        Some(Action::Fallback { htmode }) => assert_eq!(htmode, htmode_80(&ov.htmode)),
+        a => panic!("{a:?}"),
+    }
+    drop(lk);
+    let _ = std::fs::remove_file(&path);
+}

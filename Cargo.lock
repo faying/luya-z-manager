@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "luyaz-core"
-version = "1.135.0"
+version = "1.141.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1360,7 +1360,7 @@ dependencies = [
 
 [[package]]
 name = "luyaz-sentinel"
-version = "1.5.4"
+version = "1.7.0"
 dependencies = [
  "libc",
  "luyaz-alerts",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "luyaz-ui"
-version = "1.42.5"
+version = "1.45.2"
 dependencies = [
  "libc",
  "lvgl-sys",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "luyaz-web"
-version = "1.77.6"
+version = "1.79.0"
 dependencies = [
  "askama",
  "axum",

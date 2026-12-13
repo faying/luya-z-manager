@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const CHILL_SH: &str = "/data/chill/chill.sh";
+/// The safe-mode flag (`chill.init`, `luyaz-recover.sh`).
+pub const SAFE: &str = "/data/luyaz/SAFE";
 
 /// Where everything is (the tests point it at a fixture).
 pub struct Paths {
@@ -21,6 +23,8 @@ pub struct Paths {
     pub dir: PathBuf,
     pub pidfile: PathBuf,
     pub proc: PathBuf,
+    /// J1 global safe mode's flag: while it is there `chill.init` starts nothing (1212-D2)
+    pub safe: PathBuf,
 }
 
 impl Paths {
@@ -31,6 +35,7 @@ impl Paths {
             dir: h("/data/chill"),
             pidfile: h("/tmp/chill.core.pid"),
             proc: h("/proc"),
+            safe: h(SAFE),
         }
     }
 }
@@ -86,7 +91,9 @@ pub fn check(p: &Paths) -> Verdict {
     if !points_at_proxy(&dhcp) || running(p) {
         return Verdict::Fine;
     }
+    // in safe mode chill.init returns before starting anything: CHILL won't come up (1212-D2)
     let startable = !p.dir.join("disabled").exists()
+        && !p.safe.exists()
         && executable(&p.dir.join("chill.sh"))
         && executable(&p.dir.join("bin/mihomo"));
     if startable {
@@ -160,6 +167,7 @@ mod tests {
             dir: d.join("chill"),
             pidfile: d.join("pid"),
             proc: d.join("proc"),
+            safe: d.join("SAFE"),
         };
         Fx(d, p)
     }
@@ -212,6 +220,19 @@ mod tests {
         let f = fx("nobackup", ORPHAN);
         std::fs::write(f.1.dir.join("disabled"), "").unwrap();
         assert_eq!(check(&f.1), Verdict::NoBackup);
+    }
+
+    /// 1212-D2: in safe mode chill.init starts nothing, so a proxy upstream is an orphan even
+    /// with no `disabled` and both programs executable.
+    #[test]
+    fn safe_mode_counts_as_not_starting() {
+        let f = fx("safe", ORPHAN);
+        exe(&f.1.dir.join("chill.sh"));
+        exe(&f.1.dir.join("bin/mihomo"));
+        std::fs::write(f.1.dir.join("dhcp.backup"), PLAIN).unwrap();
+        assert_eq!(check(&f.1), Verdict::Fine, "rc.local will start it");
+        std::fs::write(&f.1.safe, "").unwrap();
+        assert_eq!(check(&f.1), Verdict::Rollback);
     }
 
     #[test]

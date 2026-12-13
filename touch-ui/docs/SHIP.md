@@ -332,7 +332,7 @@ init.d 超过 25 秒就 kill -9 并当作失败（之后照常按「停不下来
 
 - 不进事务：`chill.env`（订阅）、`tuning.env`（每台不同）、`mihomo`、`tailscaled`、两个 init 脚本。这些仍手工改后 `record`。
 - 转正前：`chill.sh validate` 用这台的 `chill.env` 和 `cn.list` 渲染新模板并跑 `mihomo -t`；`start.sh check` 查 Tailscale。不过就中止，服务没停、文件没动。
-- 转正后 CHILL：在跑或因 `idle`、`paused`、`captive_wan`、`overheat`、`ruleset_missing` 停在直连都算过；`gaveup`、`render_failed`、窗口内核心被重启、其他原因都退回。息屏暂停时新核心不会启动，只有转正前的校验证明过模板。
+- 转正后 CHILL：在跑（含原因 `dns_not_taken`：dns.listen 还没答、DNS 还没交给 mihomo，监督循环每分钟再接管，chill 1.6.3）或因 `idle`、`paused`、`captive_wan`、`overheat`、`ruleset_missing` 停在直连都算过；`gaveup`、`render_failed`、窗口内核心被重启、其他原因都退回。息屏暂停时新核心不会启动，只有转正前的校验证明过模板。
 - 转正后 Tailscale：更新前通的，窗口结束时必须通且没被重启；更新前不通的只查文件。之后由连通看守比到版本证明过自己。
 - 开关：有 `disabled` 就不启动。
 - 全球版经 tailnet 连接，上 `tailscale` 时连接会断，执行器在设备上独立跑完；优先走 `u60b`。
@@ -548,5 +548,6 @@ v=4 的所有规则不变，另外只有 v=5 的日志可以写 `/etc/init.d/luy
 - 每次开机往 `/data/luyaz/safe/boots` 记一行 `<boot_id> p`，并在后台起一个 `sleep 600`，到点把那行改成 `ok`（这次开机活过 10 分钟）。不改哨兵、不在 flash 上写周期心跳。
 - 下一次开机先给上一行定性：还是 `p` = 短命。这次开机是计划重启标记、原因码 1150/1152/1112/1155/1185 → `x`（不计）；这次 `boot_watch` 刚退回了版本 → `w`（不计）；其余 `s`（计数）。尾部连续 `s` ≥ 3（`ok` 清零，`x`/`w` 跳过）→ 写 `/data/luyaz/SAFE`（一行：时间 + 原因）并清空 boots。`boot_watch` 退满 `WATCH_MAX` 要人处理时直接写。`boot_watch` 退回不完整（`phase=failed`，有程序没换回）不直接写 SAFE（12-09 定）：那次开机照常记 `s`，循环还在就由连续计数进入。
 - SAFE 在时：`luyaz-core`、`luyaz-web`、`luyaz-phone`、`luyaz-audio`、`chill` 的 `start_service` 开头直接返回；`rc.local` 不改，dropbear、Tailscale、哨兵照常。屏幕归哨兵既有的跨开机计数。
+- 哨兵认 SAFE（1212-L2）：SAFE 在时不开 `regress-core-down`、不重启 core（转正观察的 core 退回也不触发）；每个 SAFE 标记只发一次 `safe-mode` 告警（id = 标记内容的 FNV 哈希 + mtime，换开机、哨兵重启都不重发），正文是标记那一行。core 没起，短信由哨兵自己发。开机先封 AI 见 CHILL 的 `ai-gate boot`（1212-D12）。
 - 退出：删 `/data/luyaz/SAFE`（`tools/luyaz safe off`），下次开机恢复；要当场起，问过用户再 `/etc/init.d/<名字> start`。`tools/luyaz safe on` 手动进入。`doctor` 在 SAFE 开着时多一行 `safe`，`tools/luyaz safe status` 看 boots。
 - 坏的 boots 文件：不合格式的行忽略，写不进就不计数，不会卡开机。测试：`scripts/test/luyaz-safe-mode/run.sh`、`luyaz-recover.sh selftest`。

@@ -41,6 +41,21 @@ pub struct Reading {
     pub serving: Option<(i64, i64, String)>,
 }
 
+/// ext-1211 P0-2 (another U60 stack sent a vendor service an out-of-range internal index and
+/// crash-looped the modem): every request this core may put on a QMI socket, by service, message
+/// and exact TLV shape. Only reads, the bind a read needs, and the UIM card-status registration;
+/// a subscription index other than 0 (slot 1) or 1 (slot 2) never leaves. Anything else is
+/// refused before the socket, so a new caller has to be added here on purpose (with a test).
+pub fn request_allowed(svc: u32, msg: u16, tlvs: &[u8]) -> bool {
+    match (svc, msg) {
+        (SVC_NAS, MSG_BIND_SUBSCRIPTION) => matches!(tlvs, [0x01, 1, 0, 0 | 1]),
+        (SVC_NAS, MSG_GET_SIGNAL_INFO | MSG_GET_SERVING_SYSTEM) => tlvs.is_empty(),
+        (crate::cards::SVC_UIM, crate::cards::MSG_UIM_GET_CARD_STATUS) => tlvs.is_empty(),
+        (crate::cards::SVC_UIM, MSG_UIM_EVENT_REG) => tlvs == [0x01, 4, 0, 1, 0, 0, 0],
+        _ => false,
+    }
+}
+
 /// A QMI request: control flags 0x00, txn, msg id, TLV length, TLVs.
 pub fn encode_request(txn: u16, msg: u16, tlvs: &[u8]) -> Vec<u8> {
     let mut p = Vec::with_capacity(7 + tlvs.len());
@@ -257,7 +272,11 @@ mod io {
         found
     }
 
-    fn request(fd: &Fd, to: SockaddrQrtr, txn: u16, msg: u16, tlvs: &[u8]) -> Option<Vec<u8>> {
+    fn request(fd: &Fd, svc: u32, to: SockaddrQrtr, txn: u16, msg: u16, tlvs: &[u8]) -> Option<Vec<u8>> {
+        if !request_allowed(svc, msg, tlvs) {
+            eprintln!("qmi: refused svc {svc:#x} msg {msg:#06x} ({} TLV bytes): not on the read list", tlvs.len());
+            return None;
+        }
         if !send(fd, to, &encode_request(txn, msg, tlvs)) {
             return None;
         }
@@ -278,12 +297,12 @@ mod io {
     pub fn read_sub(sub: u8) -> Option<Reading> {
         let fd = open()?;
         let nas = lookup(&fd, SVC_NAS)?;
-        let b = request(&fd, nas, 1, MSG_BIND_SUBSCRIPTION, &bind_tlv(sub))?;
+        let b = request(&fd, SVC_NAS, nas, 1, MSG_BIND_SUBSCRIPTION, &bind_tlv(sub))?;
         if !result_ok(&b) {
             return None;
         }
-        let mut r = decode_signal(&request(&fd, nas, 2, MSG_GET_SIGNAL_INFO, &[])?)?;
-        r.serving = request(&fd, nas, 3, MSG_GET_SERVING_SYSTEM, &[]).as_deref().and_then(decode_serving);
+        let mut r = decode_signal(&request(&fd, SVC_NAS, nas, 2, MSG_GET_SIGNAL_INFO, &[])?)?;
+        r.serving = request(&fd, SVC_NAS, nas, 3, MSG_GET_SERVING_SYSTEM, &[]).as_deref().and_then(decode_serving);
         Some(r)
     }
 
@@ -291,7 +310,7 @@ mod io {
     pub fn read_uim_status() -> Option<Vec<u8>> {
         let fd = open()?;
         let uim = lookup(&fd, crate::cards::SVC_UIM)?;
-        request(&fd, uim, 1, crate::cards::MSG_UIM_GET_CARD_STATUS, &[]).filter(|b| result_ok(b))
+        request(&fd, crate::cards::SVC_UIM, uim, 1, crate::cards::MSG_UIM_GET_CARD_STATUS, &[]).filter(|b| result_ok(b))
     }
 
     /// UIM card status indications (O-6): register for card status changes (`EVENT_REG`
@@ -301,7 +320,7 @@ mod io {
     pub fn watch_uim(secs: u64, mut on: impl FnMut(&[u8]) -> bool) -> Option<()> {
         let fd = open()?;
         let uim = lookup(&fd, crate::cards::SVC_UIM)?;
-        let b = request(&fd, uim, 1, MSG_UIM_EVENT_REG, &[0x01, 4, 0, 1, 0, 0, 0])?;
+        let b = request(&fd, crate::cards::SVC_UIM, uim, 1, MSG_UIM_EVENT_REG, &[0x01, 4, 0, 1, 0, 0, 0])?;
         if !result_ok(&b) {
             return None;
         }
@@ -473,6 +492,33 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ext-1211 P0-2: every request the io module sends is on the list, with the exact TLVs it
+    /// sends; slot indexes past 1, writes, and other services are refused.
+    #[test]
+    fn qmi_read_list_is_exact() {
+        use crate::cards::{MSG_UIM_GET_CARD_STATUS, SVC_UIM};
+        for sub in [0u8, 1] {
+            assert!(request_allowed(SVC_NAS, MSG_BIND_SUBSCRIPTION, &bind_tlv(sub)));
+        }
+        assert!(request_allowed(SVC_NAS, MSG_GET_SIGNAL_INFO, &[]));
+        assert!(request_allowed(SVC_NAS, MSG_GET_SERVING_SYSTEM, &[]));
+        assert!(request_allowed(SVC_UIM, MSG_UIM_GET_CARD_STATUS, &[]));
+        assert!(request_allowed(SVC_UIM, MSG_UIM_EVENT_REG, &[0x01, 4, 0, 1, 0, 0, 0]));
+        // an index the modem would have to bounds-check itself never leaves
+        for sub in [2u8, 3, 15, 0xff] {
+            assert!(!request_allowed(SVC_NAS, MSG_BIND_SUBSCRIPTION, &bind_tlv(sub)), "sub {sub}");
+        }
+        assert!(!request_allowed(SVC_NAS, MSG_BIND_SUBSCRIPTION, &[0x01, 4, 0, 0, 0, 0, 0]), "a 4-byte bind (qmi_error 1)");
+        // reads with arguments, writes, unknown messages, unknown services
+        assert!(!request_allowed(SVC_NAS, MSG_GET_SIGNAL_INFO, &[0x10, 1, 0, 1]));
+        assert!(!request_allowed(SVC_NAS, 0x0033, &[0x10, 1, 0, 1]), "NAS Set System Selection Preference");
+        assert!(!request_allowed(SVC_UIM, MSG_UIM_EVENT_REG, &[0x01, 4, 0, 0xff, 0xff, 0, 0]), "another event mask");
+        assert!(!request_allowed(SVC_UIM, 0x0021, &[]), "UIM Write Transparent");
+        assert!(!request_allowed(0x2a, 0x000b, &[0x01, 4, 0, 0x13, 0, 0, 0]), "a vendor service");
+        assert!(!request_allowed(0x01, 0x0020, &[]), "WDS: never from here");
+    }
+
 
     fn ok() -> Vec<u8> {
         vec![0x02, 4, 0, 0, 0, 0, 0]

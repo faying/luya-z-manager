@@ -62,6 +62,8 @@ const NEVER: &[&str] = &[
     "chill-direct-kept",
     // the SMS are held for the clock (11-14): it says so where the owner still looks
     "sms-held",
+    // an alert SMS the device never answered for 10 min (1212-L1): said in the inbox, as sms-held
+    "sms-stuck",
     // dual-slot D2/D3 (owner 11-16): a card that does not carry data changed, or the phone
     // setting followed / lost its card: inbox only, the data card's change is still texted
     "sim-standby-changed",
@@ -75,6 +77,9 @@ pub const HELD_NOTE_AFTER_S: u64 = 600;
 /// After a hold, an alert older than this is recorded `stale-held` and not texted, as is a regress
 /// alert whose incident already closed: no burst of old news when the clock comes back.
 pub const HELD_STALE_S: u64 = 1800;
+/// One alert SMS not sent (no answer, [`SendError::NotSent`]) this long, the inbox is told once
+/// (`sms-stuck`, 1212-L1): it is still sent again each round (D15), and every later one waits.
+pub const STUCK_NOTE_AFTER_S: u64 = 600;
 
 /// A regress or point-event alert the device refused (eng review R9) goes again this long after
 /// the first refusal (1st, 2nd, 3rd retry), outside the rate limits; refused a 4th time it is
@@ -120,12 +125,35 @@ pub trait SmsIo {
 /// Why a send did not work.
 #[derive(Debug, PartialEq)]
 pub enum SendError {
-    /// The device answered and refused it (a result code, a failed ubus call): logged `failed`,
-    /// the cursor moves on, `sms-failed` is raised.
+    /// The device answered and refused it (a result code, or a ubus call ubus itself refused:
+    /// see [`ubus_failure`]): logged `failed`, the cursor moves on, `sms-failed` is raised.
     Rejected(String),
     /// It never reached the device, or we cannot tell (busy, no answer, timed out): the alert
     /// stays pending and goes again next round (D15: a duplicate over a lost alert).
     NotSent(String),
+}
+
+/// libubus status texts that mean the call was refused before the SMS service did anything:
+/// sending the same call again cannot go differently. Not `Not found`: the object is not
+/// registered because the service is restarting, and the next round may reach it.
+const UBUS_REFUSED: [&str; 5] = [
+    "Invalid command",
+    "Invalid argument",
+    "Method not found",
+    "Permission denied",
+    "Operation not supported",
+];
+
+/// A failed send call, by ubus's error text, for both senders (the core over `/control`, the
+/// sentinel over the ubus CLI; 1207-S2): a refusal ubus names ([`UBUS_REFUSED`]) is
+/// [`SendError::Rejected`]; anything else (timed out, unknown error, connection lost, no answer)
+/// may have gone out or may go next time, so it is [`SendError::NotSent`] (D15).
+pub fn ubus_failure(error: String) -> SendError {
+    if UBUS_REFUSED.iter().any(|r| error.contains(r)) {
+        SendError::Rejected(error)
+    } else {
+        SendError::NotSent(error)
+    }
 }
 
 /// What the rules say about one pending alert.
@@ -276,6 +304,9 @@ fn body_zh(kind: &str) -> String {
         "dropbear-down" => "SSH远程登录反复停掉，这一小时已不再重开。上网不受影响。",
         "sentinel-silent" => "U60的看门程序超过2分钟没反应。屏幕和上网一般不受影响。",
         "screen-empty" => "屏幕上1分钟没有界面，已打开原厂界面。长按右下角3秒可换回。",
+        // 1212-L2: sent by the sentinel (the core is one of the services not started)
+        "safe-mode" => "U60进入了安全模式：数据服务、网页、电话和CHILL都没启动，上网和SSH照常。",
+        "at-stranded" => "U60的AT口被数据服务自己的命令卡住，已自行重启数据服务释放，基带没动。",
         // Phase 10 X9: the core's crash watch
         "web-crash" => "管理网页意外退出，已自动重启。不用管。",
         "sentinel-crash" => "U60的看门程序意外退出，已自动重启。不用管。",
@@ -305,6 +336,8 @@ fn body_en(kind: &str) -> String {
         "dropbear-down" => "SSH keeps dropping; restarts paused 1 hour",
         "sentinel-silent" => "Watchdog silent 2+ min; screen and net OK",
         "screen-empty" => "Screen blank; stock UI on; hold corner 3s",
+        "safe-mode" => "Safe mode: Luya-Z off; net and SSH OK",
+        "at-stranded" => "AT stuck; core restarted, modem untouched",
         "web-crash" => "Admin pages crashed; restarted; no action",
         "sentinel-crash" => "Watchdog crashed; restarted; no action",
         "agent-silent" => "Wi-Fi automation silent; Wi-Fi kept on",
@@ -708,6 +741,7 @@ impl Alerts {
             let _ = fs::remove_file(self.path("sms-sending"));
             // everything held has been dealt with
             let _ = fs::remove_file(self.path("sms-held"));
+            let _ = fs::remove_file(self.path("sms-stuck"));
             return Ok(Next::Idle);
         };
         let wall = io.wall();
@@ -755,6 +789,9 @@ impl Alerts {
         let _ = fs::remove_file(self.path("sms-sending"));
         if self.retry_of(seq).is_some() {
             let _ = fs::remove_file(self.path("sms-retry"));
+        }
+        if self.stuck().is_some_and(|s| s.3 <= seq) {
+            let _ = fs::remove_file(self.path("sms-stuck"));
         }
         Ok(true)
     }
@@ -822,6 +859,52 @@ impl Alerts {
                 .is_ok();
         if !ok {
             io.log("sms: could not note the held SMS");
+        }
+    }
+
+    /// `sms-stuck`: `<boot id>\t<uptime of the first no-answer>\t<1 once the inbox was told>\t<seq>`.
+    fn stuck(&self) -> Option<(String, u64, bool, u64)> {
+        let t = fs::read_to_string(self.path("sms-stuck")).ok()?;
+        let mut f = t.trim_end().split('\t');
+        Some((
+            f.next()?.to_string(),
+            f.next()?.parse().ok()?,
+            f.next() == Some("1"),
+            f.next()?.parse().ok()?,
+        ))
+    }
+
+    /// Alert `seq` was not sent (no answer): remember since when; past [`STUCK_NOTE_AFTER_S`]
+    /// tell the inbox once. Another alert, or a reboot, starts the count again.
+    fn note_stuck(&self, seq: u64, io: &mut dyn SmsIo) {
+        let (boot, up) = (io.boot_id(), io.uptime());
+        let (since, told) = match self.stuck() {
+            Some((b, s, told, n)) if b == boot && s <= up && n == seq => (s, told),
+            _ => {
+                if let Err(e) = self.write_whole("sms-stuck", &format!("{boot}\t{up}\t0\t{seq}\n"))
+                {
+                    io.log(&format!("sms: alert files: {e}"));
+                }
+                return;
+            }
+        };
+        if told || up - since < STUCK_NOTE_AFTER_S {
+            return;
+        }
+        let behind = parse_queue(&fs::read_to_string(self.path("queue")).unwrap_or_default())
+            .iter()
+            .filter(|e| e.seq > seq)
+            .count();
+        let text = format!(
+            "alert SMS {seq} not sent for {} min: the device does not answer; {behind} more waiting",
+            (up - since) / 60
+        );
+        let ok = self.add("sms-stuck", &text, io.wall(), up).is_ok()
+            && self
+                .write_whole("sms-stuck", &format!("{boot}\t{since}\t1\t{seq}\n"))
+                .is_ok();
+        if !ok {
+            io.log("sms: could not note the stuck SMS");
         }
     }
 
@@ -983,6 +1066,7 @@ impl Alerts {
                         Err(SendError::NotSent(e)) => {
                             io.log(&format!("sms: alert {} not sent ({e}); next round", ev.seq));
                             self.unclaim(ev.seq, sender, pid);
+                            self.note_stuck(ev.seq, io);
                             return Round::Done(n);
                         }
                     }

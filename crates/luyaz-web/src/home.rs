@@ -389,12 +389,13 @@ impl Poll {
         let sig = data("signal").unwrap_or(&Value::Null);
         let cs = view::carriers(sig);
         let sig_loading = !seen || sv.rsrp.loading();
+        // a configured secondary carrier the network has not activated counts for nothing
         let (nr, lte) = (
-            cs.iter().filter(|c| c.nr).count(),
-            cs.iter().filter(|c| !c.nr).count(),
+            cs.iter().filter(|c| c.active && c.nr).count(),
+            cs.iter().filter(|c| c.active && !c.nr).count(),
         );
-        let bw_sum = cs.iter().any(|c| c.bw.is_some()).then(|| {
-            cs.iter().filter_map(|c| c.bw).sum::<f64>()
+        let bw_sum = cs.iter().any(|c| c.active && c.bw.is_some()).then(|| {
+            cs.iter().filter(|c| c.active).filter_map(|c| c.bw).sum::<f64>()
         });
         let summary = match view::legacy_gen(sig) {
             Some(g) => match l {
@@ -703,7 +704,7 @@ impl Poll {
             .filter(|c| *c != 0)
         };
         let band_name = |c: &view::Carrier| if c.nr { format!("n{}", c.band) } else { format!("B{}", c.band) };
-        let is_active = |c: &view::Carrier| c.rsrp.is_none_or(|r| r > -140);
+        let is_active = |c: &view::Carrier| c.active;
         let ca_rows: Vec<CaRow> = cs
             .iter()
             .filter(|c| is_active(c))

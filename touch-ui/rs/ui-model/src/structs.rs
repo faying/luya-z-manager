@@ -1006,6 +1006,14 @@ pub struct netinfo_t {
     pub nrej: i32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejs: Vec<ni_rej_t>,
+    /// the registration recovery's switch was read (core ≥ 1.136.0; else no switch row)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reg_known: i32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reg_on: i32,
+    /// networks marked 「自动不稳」 for the SIM in now, this boot
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reg_unstable: Vec<String>,
 }
 
 /// One registration reject of the SIM in now (core's reg-rejects ledger).

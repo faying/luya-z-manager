@@ -280,6 +280,7 @@ pub fn view(st: &St, l: Lang) -> View {
         Some((d, _)) => {
             let cs: Vec<String> = crate::view::carriers(d)
                 .iter()
+                .filter(|c| c.active)
                 .map(|c| format!("{}{}", if c.nr { "n" } else { "B" }, c.band))
                 .collect();
             if cs.is_empty() {

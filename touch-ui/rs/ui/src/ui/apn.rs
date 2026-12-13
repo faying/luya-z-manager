@@ -870,9 +870,11 @@ impl Ui {
         let show_rej = n.rej_known != 0;
         let nrej = if show_rej { (n.nrej.max(0) as usize).min(NI_MAX_REJS).min(n.rejs.len()) } else { 0 };
         let net = &self.net;
-        let (rs, rc, rst) = (net.sec[5], net.card[5], net.rej_state);
+        let (rs, rc, rst, swr, sw) = (net.sec[5], net.card[5], net.rej_state, net.rej_sw_row, net.rej_sw);
         kit::show(rs, show_rej);
         kit::show(rc, show_rej);
+        kit::show(swr, show_rej && n.reg_known != 0);
+        kit::toggle_set(sw, n.reg_on != 0);
         self.set(rst, if nrej == 0 { tr("最近没有网络拒绝这张卡。") } else { "" });
         let now = crate::data::util::wall();
         for i in 0..NI_MAX_REJS {
@@ -884,7 +886,12 @@ impl Ui {
             }
             let e = &n.rejs[i];
             kit::show(r, true);
-            self.set(nm, if e.radio.is_empty() { e.plmn.clone() } else { format!("{} · {}", e.plmn, e.radio) });
+            let mut name = if e.radio.is_empty() { e.plmn.clone() } else { format!("{} · {}", e.plmn, e.radio) };
+            if n.reg_unstable.contains(&e.plmn) {
+                name.push_str(" · ");
+                name.push_str(tr("自动不稳"));
+            }
+            self.set(nm, name);
             let mut d = format!("#{} {} · {}", e.cause, e.text, String::from_utf8_lossy(&cf!(tr("%d 次"), e.count)));
             if e.last > 0 {
                 d.push_str(" · ");

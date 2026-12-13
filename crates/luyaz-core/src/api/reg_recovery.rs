@@ -347,6 +347,20 @@ pub struct Guard {
     /// the pinned "still not back on automatic" notice is up (taken down when a pass is done)
     told: bool,
     reapplied: bool,
+    /// a weak-signal try that registered and went back to automatic: watched for a fall-back
+    settled: Option<Settled>,
+}
+
+/// After a weak-signal try registered on `plmn` and went back to automatic (§3 step 2).
+#[derive(Clone, Debug)]
+struct Settled {
+    identity: String,
+    plmn: String,
+    boot: String,
+    /// `mono` when it was back on automatic
+    at: u64,
+    /// `mono` since when it has been weak on another network
+    weak_from: Option<u64>,
 }
 
 impl Guard {
@@ -360,6 +374,7 @@ impl Guard {
             stuck: 0,
             told: false,
             reapplied: false,
+            settled: None,
         }
     }
 
@@ -420,6 +435,7 @@ impl Guard {
         if !self.files.enabled() {
             return Tick::Off;
         }
+        self.watch_settled(h, &obs);
         if let Some(t) = self.reapply(h, &obs).await {
             return t;
         }
@@ -492,7 +508,66 @@ impl Guard {
         match picked {
             Err(Hold::ServiceOk) => Tick::Fine,
             Err(why) => Tick::Held(why),
-            Ok((plmn, act)) => self.round(h, &obs, pref, plmn, act).await,
+            Ok((plmn, act)) => {
+                let weak = service != Service::None;
+                self.round(h, &obs, pref, plmn, act, weak).await
+            }
+        }
+    }
+
+    /// 「自动不稳」: after a weak-signal try registered and went back to automatic, the modem is
+    /// weak again on another network for [`rr::WEAK_HOLD_S`], starting within
+    /// [`rr::UNSTABLE_WINDOW_S`]. Weak-signal tries leave that network alone for the rest of this
+    /// boot and the owner is told it can be picked by hand.
+    fn watch_settled<H: Host>(&mut self, h: &H, obs: &Obs) {
+        let Some(s) = self.settled.as_mut() else {
+            return;
+        };
+        let now = h.mono();
+        if obs.identity != s.identity || obs.boot != s.boot {
+            self.settled = None;
+            return;
+        }
+        let (Some(sample), Some(serving)) = (obs.sample, obs.serving.as_deref()) else {
+            return;
+        };
+        if sample != Sample::Weak || same_plmn(serving, &s.plmn) {
+            s.weak_from = None;
+            if now.saturating_sub(s.at) > rr::UNSTABLE_WINDOW_S {
+                self.settled = None;
+            }
+            return;
+        }
+        let from = *s.weak_from.get_or_insert(now);
+        if from.saturating_sub(s.at) > rr::UNSTABLE_WINDOW_S {
+            self.settled = None;
+            return;
+        }
+        if now.saturating_sub(from) < rr::WEAK_HOLD_S {
+            return;
+        }
+        let Some(s) = self.settled.take() else {
+            return;
+        };
+        let at = h.unix();
+        let new = reg_rejects::update(&self.files.rejects, |v| {
+            v.ledger.mark_unstable(&s.identity, &s.plmn, &s.boot, at)
+        });
+        eprintln!(
+            "reg: back on automatic {} fell back to a weak {serving}: automatic is unstable, not tried again this boot",
+            s.plmn
+        );
+        if new == Some(true) {
+            let plmn = &s.plmn;
+            h.notice(
+                format!(
+                    "手动试 {plmn} 能注册上，但切回自动选网后又回到信号弱的 {serving}。这次开机不再自动试 {plmn}；想一直用它，请在「运营商选择」手动选。"
+                ),
+                format!(
+                    "{plmn} registered when tried by hand, but automatic selection went back to the weak {serving}. It won't be tried again automatically until the next restart; to stay on it, pick it by hand under Operator selection."
+                ),
+                false,
+            );
         }
     }
 
@@ -503,12 +578,14 @@ impl Guard {
         pref: String,
         plmn: String,
         act: Option<u8>,
+        weak: bool,
     ) -> Tick {
         // the ledger's spelling may have lost an MNC's leading zero; the modem gets its own
         let Some(cmd) = rr::cops_manual(&rr::cops_form(&plmn, &h.seen()), act) else {
             return Tick::Refused("not a network code".into());
         };
         let _hold = h.hold();
+        self.settled = None;
         let now = h.unix();
         let marker = Marker {
             original: pref,
@@ -561,6 +638,15 @@ impl Guard {
         self.files.save_marker(&marker);
         let pass = self.finish(h, marker).await;
         if result == Result_::Registered && pass == Pass::Done {
+            if weak {
+                self.settled = Some(Settled {
+                    identity: obs.identity.clone(),
+                    plmn: plmn.clone(),
+                    boot: obs.boot.clone(),
+                    at: h.mono(),
+                    weak_from: None,
+                });
+            }
             h.notice(
                 format!("手动试了 {plmn}，已注册上，现在切回自动选网"),
                 format!("Tried {plmn} by hand and it registered; back to automatic"),
@@ -999,6 +1085,31 @@ impl Host for Real {
             }
             false
         });
+    }
+}
+
+/// PUT /api/netinfo/reg-recovery `{"on": bool}`: the owner's switch (`reg` in the roaming
+/// guard's file). Off stops new tries; a try already running is still put back.
+pub async fn put(
+    axum::extract::State(c): axum::extract::State<Compat>,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    if let Some(r) = roam_guard::owners_only(&req) {
+        return r;
+    }
+    let Some(on) = roam_guard::body(req).await["on"].as_bool() else {
+        return super::reply(400, json!({"ok": false, "error": "need on"}));
+    };
+    let f = Files::of(&c);
+    match roam_guard::set_switch(&f.config, "reg", on) {
+        Ok(()) => super::reply(200, json!({"ok": true, "data": {"on": f.enabled()}})),
+        Err(e) => {
+            eprintln!("reg: {}: {e}", roam_guard::CONFIG);
+            super::reply(
+                500,
+                json!({"ok": false, "error": "没存下来", "error_en": "Not saved"}),
+            )
+        }
     }
 }
 

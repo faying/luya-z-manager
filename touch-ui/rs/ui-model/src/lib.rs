@@ -57,6 +57,10 @@ pub struct Model {
     pub chill_profile_raw: Option<String>,
     pub chill_profile_effective_raw: Option<String>,
     pub chill_thermal_eco: i32,
+    /// chill.sh's reason while CHILL stands down and goes direct (`idle` = screen-off pause,
+    /// `overheat`, …); None = running or not said
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chill_paused: Option<String>,
     pub chill_delay_pending: i32,
     pub chill_home: Option<chill_home_t>,
     /// 🤖 AI and 📞 VoWiFi (Home's pinned line); empty = not read

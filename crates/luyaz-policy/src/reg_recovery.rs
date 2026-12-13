@@ -165,7 +165,30 @@ pub struct Ledger {
     pub identity_since: Option<(String, String, u64)>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub served: Vec<Served>,
+    /// networks a weak-signal try registered on but automatic selection left again (§3 step 2)
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub unstable: Vec<Unstable>,
 }
+
+/// A try on `plmn` registered, and after going back to automatic selection the modem fell back
+/// to a weak network that is not `plmn` within [`UNSTABLE_WINDOW_S`] (§3 step 2, 「自动不稳」):
+/// weak-signal tries leave `plmn` alone for the rest of `boot`. Restricted-service rounds don't
+/// look at it (the owner wants every network tried in turn there).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Unstable {
+    pub identity: String,
+    pub plmn: String,
+    pub boot: String,
+    /// host seconds
+    pub at: u64,
+}
+
+/// A weak reading that starts this soon after a successful try went back to automatic counts as
+/// falling back.
+pub const UNSTABLE_WINDOW_S: u64 = 30 * 60;
+/// Unstable marks kept (other boots' are dropped when one is added).
+pub const UNSTABLE_KEEP: usize = 20;
 
 impl Ledger {
     /// Adds one reject seen at `now` for `identity` in `boot`. Transient rejects are kept too
@@ -244,6 +267,32 @@ impl Ledger {
     }
 }
 
+impl Ledger {
+    /// Marks `plmn` 「自动不稳」 for `identity` in `boot`; false when it already was.
+    pub fn mark_unstable(&mut self, identity: &str, plmn: &str, boot: &str, now: u64) -> bool {
+        if self.is_unstable(identity, plmn, boot) {
+            return false;
+        }
+        self.unstable.retain(|u| u.boot == boot);
+        self.unstable.push(Unstable {
+            identity: identity.to_string(),
+            plmn: plmn.to_string(),
+            boot: boot.to_string(),
+            at: now,
+        });
+        if self.unstable.len() > UNSTABLE_KEEP {
+            self.unstable.remove(0);
+        }
+        true
+    }
+
+    pub fn is_unstable(&self, identity: &str, plmn: &str, boot: &str) -> bool {
+        self.unstable
+            .iter()
+            .any(|u| u.identity == identity && u.boot == boot && same_plmn(&u.plmn, plmn))
+    }
+}
+
 // ── one try ─────────────────────────────────────────────────────────────────
 
 /// How bad the current service is, as the host reads it.
@@ -312,6 +361,8 @@ pub enum Hold {
     /// try leaves behind: only a restart helps (the owner decides)
     CantRestore,
     NoCandidate,
+    /// the only worthwhile networks were marked 「自动不稳」 this boot
+    Unstable,
     Budget,
 }
 
@@ -350,6 +401,7 @@ pub fn pick(
         _ => None,
     };
     let mut best: Option<&Row> = None;
+    let mut unstable = false;
     for r in ledger
         .rows
         .iter()
@@ -370,12 +422,20 @@ pub fn pick(
             }
             Kind::Area => r.identity == identity && now.saturating_sub(r.last) >= AREA_RETRY_S,
         };
+        if worth && ledger.is_unstable(identity, &r.plmn, boot) {
+            unstable = true;
+            continue;
+        }
         if worth && best.is_none_or(|b| r.last > b.last) {
             best = Some(r);
         }
     }
     let Some(row) = best else {
-        return Err(Hold::NoCandidate);
+        return Err(if unstable {
+            Hold::Unstable
+        } else {
+            Hold::NoCandidate
+        });
     };
     if over_budget(tried, identity, &row.plmn, now) {
         return Err(Hold::Budget);

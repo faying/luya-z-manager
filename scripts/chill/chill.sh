@@ -24,6 +24,7 @@ CHILL_DIR=/data/chill
 BIN="$CHILL_DIR/bin/mihomo"
 TEMPLATE="$CHILL_DIR/template.yaml"
 RUN_DIR="$CHILL_DIR/run"
+RELOAD_DIRTY="$RUN_DIR/reload.dirty"   # 热重载失败过：监督循环下一拍先恢复模式（do_reload）
 CONFIG="$RUN_DIR/config.yaml"
 ENV_FILE="$CHILL_DIR/chill.env"
 CN_LIST="$CHILL_DIR/ruleset/cn.list"
@@ -32,11 +33,14 @@ DHCP_BACKUP="$CHILL_DIR/dhcp.backup"
 # 它是 flush 的第一步，决定降级时是「直连」还是「全屋断网」，不能只靠替身测。
 DHCP_CONF="${DHCP_CONF:-/etc/config/dhcp}"
 DNSMASQ_INIT="${DNSMASQ_INIT:-/etc/init.d/dnsmasq}"
+# dnsmasq 正在用的配置（init 按 uci 生成）。核心判「DNS 在不在 mihomo」看的也是它（chill_ai_gate.rs）。
+DNSMASQ_RUN="${DNSMASQ_RUN:-/var/etc/dnsmasq.conf.lan_dns}"
 # 运营商下发的 DNS（netifd 写的，v4、v6 都在）。/etc/resolv.conf 是原厂另写的，可能只剩 v6。
 RESOLV_AUTO="${RESOLV_AUTO:-/tmp/resolv.conf.d/resolv.conf.auto}"
 RESOLV_SYS="${RESOLV_SYS:-/etc/resolv.conf}"
 EVENTS="$CHILL_DIR/events.log"
 DISABLED="$CHILL_DIR/disabled"
+SAFE_FLAG="${SAFE_FLAG:-/data/luyaz/SAFE}"   # 1209X-J1 安全模式：chill.init 什么都不起
 GAVEUP="$CHILL_DIR/gaveup"
 LEGACY_PAUSE="$CHILL_DIR/pause_until"
 PAUSE_UNTIL="$CHILL_DIR/pause.v2"
@@ -72,6 +76,7 @@ CN_MARK=0x1000000
 CN_PRIO=8998
 CN_NFT=/tmp/chill.cn.nft
 CN_SET_MARK=/tmp/chill.cnset          # 有它 = CN 段由 nft 集合绕开，render 不再把 CN 段写进 route-exclude-address
+CN_FOLLOW=/tmp/chill.cn-follow        # mode_sync 上次按哪个模式摆的国内直连（cn_set_up 重建集合时删掉）
 # 按设备（MAC）绕行：nft 表 inet chillbyp 的集合给名单里的 MAC 打这一位，8996 把它送回 main。
 # 名单只改集合元素（luyaz-core bypass_set），规则本身核心起来时建一次；位避开 CN_MARK、0xff0000、0xC0。
 BYP_MARK=0x2000000
@@ -254,6 +259,7 @@ AI_LIST="$CHILL_DIR/ruleset/ai_domain.list"
 AI_BLOCK="${AI_BLOCK:-/tmp/dnsmasq.d/luyaz-ai-block.conf}"
 AI_OK="${AI_OK:-/tmp/chill.ai-ok}"
 AI_LOCK="${AI_LOCK:-/tmp/chill.ai-gate.lock}"
+AI_BOOT_MARK="${AI_BOOT_MARK:-/tmp/chill.ai-boot}"
 # 闸门模式（核心 PUT /api/services/chill/ai-gate 写）：strict（默认）= 直连落地要等于 🤖 AI 的地区；
 # floor（底线）= 落地不在「不支援 AI 的地区」就放。文件缺了、读不懂都当 strict。
 AI_MODE_FILE="${AI_MODE_FILE:-$CHILL_DIR/ai-gate-mode}"
@@ -303,10 +309,23 @@ ai_want_down() {
   ai_strict || { echo off; return; }
   ai_ok_direct && echo off || echo on
 }
+# dnsmasq 正在用的配置里有没有 server=127.0.0.1（和核心 chill_ai_gate.rs 的 dns_on_mihomo 同一条判据）。
+# 文件读不到时说不准，算在（核心那边这时改看 chill.state，CHILL 在跑就算在）。
+dns_taken() {
+  [ -r "$DNSMASQ_RUN" ] || return 0
+  # 和 Rust 一样先去掉行首尾空白再整行比
+  awk '{ gsub(/^[ \t\r]+|[ \t\r]+$/, "") } $0 == "server=127.0.0.1" { f = 1; exit } END { exit !f }' \
+    "$DNSMASQ_RUN" 2>/dev/null
+}
+
 # CHILL 刚接管 DNS、或运行中复查：rule 模式放开；direct 同上；global 先封，由核心经 7894 确认后放
 # （运行中复查时 global 交给核心，返回 keep）。
+# DNS 其实没交给 mihomo（起核心时 dns.listen 没答、或被外部改回）时 AI 网域走的是运营商 DNS，
+# 按 CHILL 没在跑算（1212-D3，和核心一致；以前这里放、核心封，每分钟两次 dnsmasq restart）。
+# 第二个参数 taking = apply_dns 刚写完 uci、dnsmasq 还没重新生成配置，不看 dns_taken。
 ai_want_up() {
   ai_strict || { echo off; return; }
+  [ "${2:-}" = taking ] || dns_taken || { ai_want_down; return; }
   case "$(cat "$MODE_FILE" 2>/dev/null)" in
     direct) ai_want_down ;;
     global) echo "${1:-on}" ;;
@@ -344,6 +363,19 @@ ai_gate_write_locked() {
 
 dnsmasq_restart() {
   "$DNSMASQ_INIT" restart >/dev/null 2>&1
+}
+
+# 开机先封（1212-D2③、D12）：封锁文件在 /tmp，开机就没了。luyaz-recover.sh 在 rc.local 最前面调这里，
+# 不管安全模式（核心和 CHILL 都不起，没人再封）、CHILL 关着还是开着：有核心对这次开机这条连线的确认才放，
+# 否则先封；之后放不放照旧由 CHILL 接管 DNS（apply_dns）和核心的闸门决定。
+# 一次开机只做一次（$AI_BOOT_MARK 记 boot_id）：核心或 CHILL 已经放开的闸门，不会被再跑一次关上。
+ai_gate_boot() {
+  ai_strict || return 0
+  _bb=$(boot_id) || return 0
+  [ "$(cat "$AI_BOOT_MARK" 2>/dev/null)" = "$_bb" ] && return 0
+  printf '%s\n' "$_bb" > "$AI_BOOT_MARK" 2>/dev/null
+  ai_gate_write "$(ai_want_down)" && dnsmasq_restart
+  return 0
 }
 
 # 运行中每分钟一次：封锁文件和现在的模式对不上就改（核心刚好在 CHILL 起来时写了封锁的那种竞态）。
@@ -399,7 +431,8 @@ restore_dns() {
 # 开机孤儿检查（1204-N1）：uci 的 dhcp 上游还指着 mihomo（noresolv=1 + server 127.0.0.1），
 # 而 CHILL 不会再起来（disabled 在，或 chill.sh / bin/mihomo 不可执行），mihomo 也没在跑 → 回滚 DNS，
 # 否则整屋 DNS 断着，重启也不好（stop 是先写 disabled 再 init stop，中间断电就这样）。
-# disabled 不在且两个程序都可执行时 rc.local 稍后会起它，一律不动。没有 dhcp.backup 只报不动。
+# disabled 不在、不在安全模式、两个程序都可执行时 rc.local 稍后会起它，一律不动。没有 dhcp.backup 只报不动。
+# 安全模式（/data/luyaz/SAFE）下核心也不起，由 chill.init 在返回前调这里一次（1212-D2）。
 # 核心开机时调一次（engines/chill_dns_orphan.rs，同一套判断）；dhcp 本来正常时零写入零重启。
 restore_dns_if_orphan() {
   [ -f "$DHCP_CONF" ] || return 0
@@ -411,7 +444,8 @@ restore_dns_if_orphan() {
   ' "$DHCP_CONF" || return 0
   _pid=$(cat "$CORE_PID" 2>/dev/null)
   [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null && return 0
-  if [ ! -f "$DISABLED" ] && [ -x "$CHILL_DIR/chill.sh" ] && [ -x "$BIN" ]; then
+  # 安全模式下 chill.init 直接返回，CHILL 不会起来（1212-D2）
+  if [ ! -f "$DISABLED" ] && [ ! -e "$SAFE_FLAG" ] && [ -x "$CHILL_DIR/chill.sh" ] && [ -x "$BIN" ]; then
     return 0
   fi
   if [ ! -f "$DHCP_BACKUP" ]; then
@@ -432,7 +466,7 @@ apply_dns() {
   uci -q delete dhcp.lan_dns.server 2>/dev/null
   uci -q add_list dhcp.lan_dns.server=127.0.0.1
   uci -q commit dhcp
-  if ai_gate_write "$(ai_want_up)"; then
+  if ai_gate_write "$(ai_want_up on taking)"; then
     dnsmasq_restart
   else
     "$DNSMASQ_INIT" reload >/dev/null 2>&1
@@ -440,9 +474,33 @@ apply_dns() {
   log "apply_dns: dnsmasq 上游已指向 mihomo"
 }
 
+# 确认 mihomo 的 dns.listen 真的能应答，再动 dnsmasq。探的网域在模板 fake-ip-filter 的第一条里
+# 指定走 fake-ip（$DNS_PROBE），mihomo 本地就答，不问上游：弱网、断网、上游 DNS 挂了都不影响
+# （1212-D3，判活要用它；以前探 www.gstatic.com，要是落进 real-ip 的规则就得靠上游）。
+DNS_PROBE="dns-probe.luyaz-chill.invalid"
 dns_answers() {
-  # 确认 mihomo 的 dns.listen 真的能应答，再动 dnsmasq
-  nslookup www.gstatic.com 127.0.0.1 >/dev/null 2>&1
+  nslookup "$DNS_PROBE" 127.0.0.1 >/dev/null 2>&1
+}
+
+# 运行中每分钟一次（1212-D3）：CHILL 在跑、DNS 却没交给 mihomo（起核心时 dns.listen 没答，或被外部
+# 改回）→ dns.listen 能答就接管；不答就记一笔，AI 闸门按没在跑算（ai_want_up 看 dns_taken）。
+# 状态的 reason 随之写 dns_not_taken / 清掉。只在变化时记事件。
+dns_take_tick() {
+  if dns_taken; then
+    [ "${run_why:-}" = dns_not_taken ] && { run_why=""; event "dns -> taken"; }
+    return 0
+  fi
+  if dns_answers; then
+    log "DNS 没在 mihomo 上，重新接管"
+    event "dns_not_taken -> apply"
+    apply_dns
+    run_why=""
+  elif [ "${run_why:-}" != dns_not_taken ]; then
+    log "DNS 没在 mihomo 上，dns.listen 也不答：先不接管，AI 网域照封"
+    event "dns -> not_taken"
+    run_why=dns_not_taken
+  fi
+  return 0
 }
 
 # 核心建好 chill0 后补它的 RPS（manager docs/designs/net-performance.md 1b）。chill0 每次启动
@@ -732,17 +790,73 @@ save_mode() {
         event "mode_seen -> $_m"
       fi
       [ "$_m" = direct ] || rm -f "$DIRECT_TOLD" 2>/dev/null
+      mode_sync "$_m"
       ;;
   esac
 }
 restore_mode() {
   _m=$(cat "$MODE_FILE" 2>/dev/null)
-  case "$_m" in global|direct) ;; *) return 0 ;; esac
-  [ "$(api_mode)" = "$_m" ] && return 0
-  curl -s -m 3 -o /dev/null -X PATCH -H "Authorization: Bearer ${CHILL_SECRET:-}" \
-    --data "{\"mode\":\"$_m\"}" http://127.0.0.1:9999/configs 2>/dev/null
-  log "出口模式恢复为 $_m"
-  [ "$_m" = direct ] && direct_tell
+  case "$_m" in global|direct) ;; *) mode_sync rule; return 0 ;; esac
+  if [ "$(api_mode)" != "$_m" ]; then
+    curl -s -m 3 -o /dev/null -X PATCH -H "Authorization: Bearer ${CHILL_SECRET:-}" \
+      --data "{\"mode\":\"$_m\"}" http://127.0.0.1:9999/configs 2>/dev/null
+    log "出口模式恢复为 $_m"
+    [ "$_m" = direct ] && direct_tell
+  fi
+  mode_sync "$_m"
+  return 0
+}
+
+# ── 全局 = 真的全部走节点（12-13 用户定）─────────────────────────────────────────
+# mihomo 的 global 模式把进 TUN 的连接都交给内置的 GLOBAL 组；没人指过它就停在 DIRECT（或面板上
+# 点过的某个节点），所以「全局」常常其实是直连。这里让 GLOBAL 跟着 🚀 节点选择走；
+# 国内段原本在内核层绕开 TUN（chillcn 集合打标 + 规则 8998），全局时把打标那条拿掉，国内也进 TUN、
+# 走节点。规则 8998 和集合不动：动了 tun_rules_ok 会当成规则丢了去重启核心。
+# 只在 cn_set=nft 时做得到；CN 段写在 route-exclude-address 里（CHILL_CN_SET=0 或集合没建成）
+# 要重渲染 + 重启核心才改得了，这里只记一笔。私网、tailnet、按设备绕行、本机自己的连接照旧不进 TUN。
+# AI 跟着节点走，闸门照管（落地不在 🤖 AI 的地区就封）。
+GLOBAL_TO="🚀 节点选择"
+global_follow() {
+  _gnow=$(curl -s -m 3 -H "Authorization: Bearer ${CHILL_SECRET:-}" http://127.0.0.1:9999/proxies/GLOBAL 2>/dev/null \
+    | grep -o '"now":"[^"]*"' | head -n 1)
+  [ "$_gnow" = "\"now\":\"$GLOBAL_TO\"" ] && return 0
+  if curl -s -m 3 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer ${CHILL_SECRET:-}" \
+    --data "{\"name\":\"$GLOBAL_TO\"}" http://127.0.0.1:9999/proxies/GLOBAL 2>/dev/null | grep -q '^2'; then
+    log "全局：GLOBAL 组指向 ${GLOBAL_TO}（原来 ${_gnow:-?}）"
+  else
+    log "全局：GLOBAL 组没指过去（原来 ${_gnow:-?}）"
+  fi
+}
+cn_mark_rule() { # 打标规则在不在：0 = 在
+  nft list chain inet chillcn pre 2>/dev/null | grep -q '@cn4'
+}
+cn_follow_mode() { # $1 = global 时国内也进 TUN；其他模式国内直连
+  _want=direct; [ "$1" = global ] && _want=tun
+  [ "$(cat "$CN_FOLLOW" 2>/dev/null)" = "$_want" ] && return 0
+  if [ ! -e "$CN_SET_MARK" ]; then
+    [ "$_want" = tun ] && log "全局：国内段写在 route-exclude-address 里（cn_set 不是 nft），国内仍直连"
+    echo "$_want" > "$CN_FOLLOW"
+    return 0
+  fi
+  if [ "$_want" = tun ]; then
+    if ! cn_mark_rule || nft flush chain inet chillcn pre 2>/dev/null; then
+      echo tun > "$CN_FOLLOW"; log "全局：国内也进 TUN、走节点"
+    else
+      log "全局：清不掉国内打标规则"
+    fi
+  else
+    if cn_mark_rule || nft add rule inet chillcn pre iifname "br-lan" ip daddr @cn4 counter meta mark set meta mark or "$CN_MARK" 2>/dev/null; then
+      echo direct > "$CN_FOLLOW"; log "国内直连（打标规则在）"
+    else
+      log "加不回国内打标规则"
+    fi
+  fi
+}
+mode_sync() { # $1 = mihomo 现在的模式（rule/global/direct）；空 = 问 mihomo
+  _ms=${1:-$(api_mode)}
+  case "$_ms" in rule|global|direct) ;; *) return 0 ;; esac
+  [ "$_ms" = global ] && global_follow
+  cn_follow_mode "$_ms"
   return 0
 }
 
@@ -760,15 +874,45 @@ direct_tell() {
 }
 
 # 热重载：渲染 → PUT /configs。渲染不过就保留旧配置。模式先记后恢复。
+# 成功才记账（1212-D1）：PUT 没回 2xx 时 RENDERED_DNS_EXTRA 退回原值，监督循环过一阵再试；模式不管
+# 成没成都恢复一次。mihomo 可能在 curl 超时之后才做完重载、模式回到模板默认的 rule，要是下一拍
+# save_mode 先读到，就会把 rule 当成用户选的，「全部直连 / 全局」被悄悄换掉；所以失败时留个记号，
+# 监督循环下一拍先 restore_mode 再 save_mode（`chill.sh reload` 是另一个进程，记号放文件）。
 do_reload() {
   save_mode
+  _rd_prev="${RENDERED_DNS_EXTRA:-}"
   render || return 1
-  curl -s -m 5 -o /dev/null -w '%{http_code}' -X PUT \
+  if curl -s -m 5 -o /dev/null -w '%{http_code}' -X PUT \
     -H "Authorization: Bearer ${CHILL_SECRET:-}" \
     --data "{\"path\":\"$CONFIG\"}" "http://127.0.0.1:9999/configs?force=true" \
-    | grep -q '^2' || return 1
+    | grep -q '^2'; then
+    restore_mode
+    return 0
+  fi
+  RENDERED_DNS_EXTRA="$_rd_prev"
+  : > "$RELOAD_DIRTY" 2>/dev/null
   restore_mode
-  return 0
+  return 1
+}
+
+# 监督循环里运营商 DNS 变了的热重载：失败了 1 / 2 / 4 / 5 分钟后再试（以前失败一次就记成已重载，
+# 之后再也不试，直连解析一直用旧运营商的 DNS）。reload_at = 下次可以试的开机秒数，0 = 随时。
+dns_reload_tick() {
+  _d4=$(direct_dns4)
+  [ -n "$_d4" ] && [ "$_d4" != "${RENDERED_DNS_EXTRA:-}" ] || return 0
+  if [ "${reload_at:-0}" != 0 ]; then
+    _rn=$(boot_now) || return 0
+    [ "$_rn" -ge "$reload_at" ] || return 0
+  fi
+  if do_reload; then
+    reload_fail_n=0; reload_at=0
+    event "direct_dns -> reload"
+    return 0
+  fi
+  reload_fail_n=$(( ${reload_fail_n:-0} + 1 ))
+  case "$reload_fail_n" in 1) _w=60 ;; 2) _w=120 ;; 3) _w=240 ;; *) _w=300 ;; esac
+  _rn=$(boot_now) && reload_at=$((_rn + _w)) || reload_at=0
+  log "运营商 DNS 变了，但热重载失败（第 ${reload_fail_n} 次），${_w} 秒后再试"
 }
 
 # 直连用的 DNS 里补上运营商的 IPv4 DNS，输出 `, "a.b.c.d", ...`（没有就输出空）。
@@ -901,7 +1045,7 @@ cn_nft_file() { # 输出 nft 脚本；元素按文件读，不拼 shell 变量�
 # 核心启动前调用（flush 之后）。成功：留下 CN_SET_MARK，cn_set=nft；
 # 没开：cn_set=routes；失败：清掉半成品，cn_set=failed，render 照旧写 CN 段。
 cn_set_up() {
-  rm -f "$CN_SET_MARK"
+  rm -f "$CN_SET_MARK" "$CN_FOLLOW"
   cn_set=routes
   [ "$CHILL_CN_SET" = "1" ] || return 0
   nft delete table inet chillcn 2>/dev/null || true
@@ -1000,7 +1144,7 @@ start_blocked() {
   sleep "$CHILL_BUSY_RECHECK"
   _busy=$(core_slots_busy) || return 1
   log "起核心前发现被占：${_busy}（别的程序在用，不算崩溃）"
-  case "$_busy" in tun:*) enter_direct tun_busy ;; *) enter_direct port_busy ;; esac
+  case "$_busy" in tun:*) outer_direct tun_busy ;; *) outer_direct port_busy ;; esac
   return 0
 }
 
@@ -1186,6 +1330,38 @@ enter_direct() {
   event "$reason -> direct"
   write_state direct "$reason"
   log "进入直连：$reason"
+  direct_why="$reason"
+}
+
+# 外层停在直连（1212-D5）：同一个原因只进一次。以前 gaveup / 暂停 / 缺规则集 / 没蜂窝 / 渲染失败
+# 每 5–30 秒重调一次 enter_direct，每次扫一遍 /proc、重写状态文件、写一行日志（外层不截断日志），
+# gaveup 跨重启，能这样空转好几天。enter_direct 是幂等的，少调不改语义；直连期间 AI 闸门的变化
+# 由核心经 `chill.sh ai-gate` 推过来。起核心时清掉（run 里 direct_why=）。
+outer_direct() {
+  [ "${direct_why:-}" = "$1" ] && return 0
+  enter_direct "$1"
+}
+
+# 外层一拍：不该起核心时停在直连，返回 0，要睡的秒数放进 hold；该往下走（退避、起核心）时返回 1。
+# 外层每 12 拍截一次日志（内层每分钟截，外层以前不截）。
+outer_hold() {
+  hold=5
+  outer_n=$(( ${outer_n:-0} + 1 ))
+  [ $((outer_n % 12)) -eq 1 ] && truncate_log
+  if ! woken; then
+    # 定位唤醒租约在跑：关着、暂停、息屏都照开（放弃了的不开）。租约到期后回到原样；
+    # 关着的那种由核心再 stop 一次，核心中途死掉也只是在这里停回直连
+    if [ -f "$DISABLED" ]; then outer_direct disabled; return 0; fi
+  fi
+  if [ -f "$GAVEUP" ]; then outer_direct gaveup; return 0; fi
+  if ! woken; then
+    if manual_paused; then outer_direct paused; return 0; fi
+    [ -e "$PAUSE_UNTIL" ] && rm -f "$PAUSE_UNTIL"
+    if idle_paused; then outer_direct idle; return 0; fi
+  fi
+  if ! rulesets_ok; then outer_direct ruleset_missing; hold=30; return 0; fi
+  if ! wan_is_cellular; then outer_direct captive_wan; hold=15; return 0; fi
+  return 1
 }
 
 # ── 崩溃计数 / 退避 / 日志截断（提取出来是为了能被单测直接调用）───────────────
@@ -1288,34 +1464,12 @@ run() {
 
   started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   rules_drift=false; mem_pressure=false; bypass_stale_json='[]'
-  crash_n=0; crash_t0=-1; backoff=0; direct_since=0; degrade_n=0; state_idle=0; state_off=0
-  heal_n=0; heal_t0=-1
+  crash_n=0; crash_t0=-1; backoff=0; direct_since=0; degrade_n=0; direct_why=""; outer_n=0
+  heal_n=0; heal_t0=-1; reload_fail_n=0; reload_at=0
 
   while :; do
-    # ---- 不该启动的情形，保持进程存活、停在直连 ----
-    # 定位唤醒租约在跑：关着、暂停、息屏都照开（放弃了的不开）。租约到期后回到原样；
-    # 关着的那种由核心再 stop 一次，核心中途死掉也只是在这里停回直连
-    if ! woken; then
-      # 关着：只在进入时记一次（服务通常已被 stop 掉；在跑只会是唤醒租约刚到期）
-      if [ -f "$DISABLED" ]; then
-        [ "$state_off" = 1 ] || { enter_direct disabled; state_off=1; }
-        sleep 5; continue
-      fi
-    fi
-    state_off=0
-    if [ -f "$GAVEUP" ];   then enter_direct gaveup;   sleep 5; continue; fi
-    if ! woken; then
-      if manual_paused; then enter_direct paused; sleep 5; continue; fi
-      [ -e "$PAUSE_UNTIL" ] && rm -f "$PAUSE_UNTIL"
-      # 息屏暂停：只在进入时记一次（每 5 秒一行的日志没有用）
-      if idle_paused; then
-        [ "$state_idle" = 1 ] || { enter_direct idle; state_idle=1; }
-        sleep 5; continue
-      fi
-    fi
-    state_idle=0
-    if ! rulesets_ok; then enter_direct ruleset_missing; sleep 30; continue; fi
-    if ! wan_is_cellular; then enter_direct captive_wan; sleep 15; continue; fi
+    # ---- 不该启动的情形，保持进程存活、停在直连（同一个原因只进一次）----
+    if outer_hold; then sleep "$hold"; continue; fi
     if [ "$backoff" != 0 ]; then
       _rn=$(boot_now) || { sleep 5; continue; }
       [ "$backoff" = unknown ] && { next_backoff; sleep 5; continue; }
@@ -1329,9 +1483,10 @@ run() {
     # ---- 启动核心 ----
     if start_blocked; then sleep 30; continue; fi
     cn_set_up
-    render || { enter_direct render_failed; sleep 30; continue; }
+    render || { outer_direct render_failed; sleep 30; continue; }
     [ "$CHILL_API_LAN" = "1" ] && rebuild_api_guard
     ip route del unreachable "$FAKE_IP_NET" 2>/dev/null || true
+    direct_why=""
 
     # render() 刚按当前档位设过 GMP（eco = 2 核）
     if [ -n "$GMP" ]; then
@@ -1352,13 +1507,16 @@ run() {
     net_tune_chill0
 
     # DNS 与绕行都要在核心确认可用之后才施加
-    if dns_answers; then apply_dns; else log "dns.listen 无应答，跳过 apply_dns"; fi
+    # dns.listen 不答就先不接管（接管了全屋 DNS 会断），状态写 running + dns_not_taken，
+    # 监督循环每分钟再试（1212-D3，以前起核心时错过一次就一直不接管）。
+    run_why=""
+    if dns_answers; then apply_dns; else log "dns.listen 无应答，跳过 apply_dns"; run_why=dns_not_taken; fi
     apply_bypass
     restore_mode
 
     event "started -> running"
-    write_state running ""
-    direct_since=0; tick=0; wan_other=0; wan_was=$(ip route show default 2>/dev/null)
+    write_state running "$run_why"
+    direct_since=0; tick=0; wan_other=0; wan_was=$(ip route show default 2>/dev/null); dns_bad=0
     owned_rules > "$TUN_SNAP"
 
     # ---- 监督循环 ----
@@ -1379,12 +1537,12 @@ run() {
 
       if ! woken; then
         # 唤醒租约到期（或被核心删掉）后回到原样
-        if [ -f "$DISABLED" ]; then enter_direct disabled; state_off=1; break; fi
+        if [ -f "$DISABLED" ]; then enter_direct disabled; break; fi
         if manual_paused; then enter_direct paused; break; fi
 
         # 息屏暂停：停核心回直连（不算崩溃：在「子进程消失」之前处理），外层循环等租约到期
         if idle_paused; then
-          enter_direct idle; state_idle=1
+          enter_direct idle
           break
         fi
       fi
@@ -1396,10 +1554,15 @@ run() {
         break
       fi
 
+      # 热重载失败过（这个进程或 `chill.sh reload`）：每拍（5 秒）都看，先把模式恢复了，下面的
+      # save_mode 和核心（每 10 分钟记一次 mihomo 的模式）才不会把模板默认的 rule 记成用户选的（1212-D1）
+      if [ -e "$RELOAD_DIRTY" ]; then rm -f "$RELOAD_DIRTY"; restore_mode; fi
+
       [ "$tick" -lt 60 ] && continue
       tick=0
 
       truncate_log
+      dns_take_tick
       ai_gate_tick
 
       # API 连续 2 次失败按崩溃处理。**必须计数**：此前这条路径只 flush 后
@@ -1412,6 +1575,20 @@ run() {
           note_crash || { : > "$GAVEUP"; enter_direct gaveup; }
           break
         fi
+      fi
+      # dns.listen 也要活着（1212-D3）：探的网域由模板指定走 fake-ip（dns_answers），mihomo 本地
+      # 就答，不靠上游，弱网、断网都不影响。连着两分钟（各再隔 3 秒复查一次）都不答才按崩溃处理，同一套计数。
+      if ! dns_answers && { sleep 3; ! dns_answers; }; then
+        dns_bad=$((dns_bad + 1))
+        log "dns.listen 无应答（连续第 ${dns_bad} 分钟）"
+        if [ "$dns_bad" -ge 2 ]; then
+          log "dns.listen 连续 2 分钟无应答，按崩溃处理"
+          flush
+          note_crash || { : > "$GAVEUP"; enter_direct gaveup; }
+          break
+        fi
+      else
+        dns_bad=0
       fi
 
       t=$(max_temp)
@@ -1462,13 +1639,10 @@ run() {
       check_rules_drift
 
       # 运营商 DNS 变了（换卡、重新拨号）就热重载，让直连用上新的。拿不到 v4 时
-      # （断网中）不动，留着上次的。
-      d4=$(direct_dns4)
-      if [ -n "$d4" ] && [ "$d4" != "${RENDERED_DNS_EXTRA:-}" ]; then
-        if do_reload; then event "direct_dns -> reload"; else log "运营商 DNS 变了，但热重载失败"; fi
-      fi
+      # （断网中）不动，留着上次的。失败了退避再试（dns_reload_tick）。
+      dns_reload_tick
 
-      write_state running ""
+      write_state running "$run_why"
     done
   done
 }
@@ -1593,13 +1767,19 @@ case "${1:-}" in
     [ -f "$CHILL_DIR/deadman.pid" ] && kill "$(cat "$CHILL_DIR/deadman.pid")" 2>/dev/null
     echo "已确认"
     ;;
+  mode-sync)
+    # 核心改了出口模式后叫（ops::chill::mode_sync_soon）：不等监督循环下一分钟。核心没在跑就什么都不做。
+    grep -q '"state":"running"' "$STATE" 2>/dev/null && mode_sync
+    exit 0
+    ;;
   ai-gate)
     # 核心（engines/chill_ai_gate.rs）用：on = 封、off = 放；status 打印 blocked / open。
     case "${2:-}" in
       on|off) if ai_gate_write "$2"; then dnsmasq_restart; echo changed; else echo same; fi ;;
+      boot) ai_gate_boot ;;
       status) [ -e "$AI_BLOCK" ] && echo blocked || echo open ;;
-      *) echo "usage: $0 ai-gate {on|off|status}" >&2; exit 2 ;;
+      *) echo "usage: $0 ai-gate {on|off|status|boot}" >&2; exit 2 ;;
     esac
     ;;
-  *) echo "usage: $0 {run|start|stop|restart|reload|status|flush|pause <min>|safe-start|confirm|profile [eco|standard|perf]|ai-gate on|off|status}"; exit 1 ;;
+  *) echo "usage: $0 {run|start|stop|restart|reload|status|flush|pause <min>|safe-start|confirm|profile [eco|standard|perf]|mode-sync|ai-gate on|off|status|boot}"; exit 1 ;;
 esac

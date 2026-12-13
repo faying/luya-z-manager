@@ -35,6 +35,7 @@ macro_rules! eprint {
     }};
 }
 
+mod battery_health;
 mod crashwatch;
 mod diag;
 mod doctor;

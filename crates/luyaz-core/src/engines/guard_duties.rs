@@ -181,7 +181,8 @@ impl sms::SmsIo for Host {
                 "device rejected (result={})",
                 result["result"]
             ))),
-            Reply::Failed { error, .. } => Err(Rejected(format!("ubus: {error}"))),
+            // a timeout here is the sentinel's NotSent too (D15, 1207-S2)
+            Reply::Failed { error, .. } => Err(sms::ubus_failure(format!("ubus: {error}"))),
             Reply::Invalid(e) => Err(Rejected(format!("refused by /control: {e}"))),
             Reply::Fallback => Err(NotSent("/control fell back".into())),
             Reply::Busy { .. } => Err(NotSent("/control busy".into())),

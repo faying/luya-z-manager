@@ -121,6 +121,11 @@ fn every_known_shape_reads_in_chinese() {
             "已暂缓 10 分钟，等设备时间重新可信",
         ),
         (
+            "sms-stuck",
+            "alert SMS 7 not sent for 10 min: the device does not answer; 2 more waiting",
+            "第 7 条 10 分钟没发出去（设备不回应，会一直重试），后面还有 2 条在等",
+        ),
+        (
             "home-exit-down",
             "home exit silent 15 min; Rest via home turned off",
             "家里出口 15 分钟没回应，「其余都走家里」已关",

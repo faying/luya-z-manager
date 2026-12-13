@@ -265,7 +265,16 @@ pub(super) fn battery_at(root: &Path) -> Option<Value> {
         "health": read_trim(&bat.join("health")),
         "voltage_max_uv": num("voltage_max"),
         "charger": charger,
+        "health_zte": zte_health(root),
     }))
+}
+
+/// The vendor's long-run battery records (`crate::battery_health`, 1213-P1): `battery_zte` under
+/// `root`, `qcom-battery` beside it (`/sys/class`). Null when neither has anything.
+fn zte_health(root: &Path) -> Value {
+    let qcom = root.parent().map_or_else(|| root.join("qcom-battery"), |p| p.join("qcom-battery"));
+    let h = crate::battery_health::read(&root.join("battery_zte"), &qcom);
+    if h.is_empty() { Value::Null } else { h.to_json() }
 }
 
 /// GET /api/battery (the agent's `handlers::battery`): the supply nodes plus u60d's own battery

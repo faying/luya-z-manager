@@ -9,6 +9,9 @@
 //! 拿着锁的这段在执行者里是「写的上下文」（`executor::write_scope`）：调用超时会关闸（V2-33）。
 //! `LUYAZ_WRITE_LOCK` 指定路径，空串 = 不用锁。
 //! 哨兵、`luyaz-fallback.sh` 拿同一个文件（Luya-Z 改名 E2 前叫 `/var/run/u60-write.lock`，过渡期拿过一对，已去旧）。
+//! **写栅栏**（1212-A1）：事务引擎用 [`fenced`] 把「这次写还算不算数」带进写调用；拿到锁之后、
+//! 第一个 ubus 调用之前问一次，不算数了（等锁期间事务被人的写取消、被安全类写打断）就什么都不写，
+//! 回 [`Refused::Superseded`]。没有栅栏的写（情景、旧 `/control`、哨兵）照旧。
 
 use fs2::FileExt;
 use std::{
@@ -34,13 +37,38 @@ impl Drop for WriteLock {
     }
 }
 
-/// 没拿到锁，什么都没写。
+/// 这次写还算不算数（1212-A1）：在引擎锁里看事务仍在、代数没变。
+pub type Fence = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+tokio::task_local! {
+    static FENCE: Fence;
+}
+
+/// 在 `fence` 下做 `fut`：里面经 [`run`] / [`run_control`] 的写，拿到锁后先问栅栏。
+pub async fn fenced<F: Future>(fence: Fence, fut: F) -> F::Output {
+    FENCE.scope(fence, fut).await
+}
+
+/// 当前任务的栅栏还放不放行（没有栅栏 = 放行）。自己等别的锁、不经 [`run`] 的写（射频模式切换）
+/// 在拿到那把锁之后问它；测试里的假设备在「等完锁」时问它。
+pub fn fence_holds() -> bool {
+    FENCE.try_with(|f| f()).unwrap_or(true)
+}
+
+/// 交给执行者之前取出来：执行者任务里没有调用方的 task-local。
+fn current_fence() -> Option<Fence> {
+    FENCE.try_with(Clone::clone).ok()
+}
+
+/// 没拿到锁，或拿到了但这次写已经不算数，什么都没写。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refused {
     /// 等满还被别人拿着。
     Contended { waited_ms: u64 },
     /// 锁文件打不开（错误原文，不含私人信息）。
     Open(String),
+    /// 等锁期间发起这次写的事务已经结束或换了阶段（1212-A1）。
+    Superseded,
 }
 
 impl Refused {
@@ -49,6 +77,7 @@ impl Refused {
         match self {
             Refused::Contended { .. } => "contended",
             Refused::Open(_) => "open_failed",
+            Refused::Superseded => "superseded",
         }
     }
 }
@@ -60,6 +89,9 @@ impl std::fmt::Display for Refused {
                 write!(f, "write lock busy after {waited_ms} ms; nothing written")
             }
             Refused::Open(e) => write!(f, "write lock cannot be opened ({e}); nothing written"),
+            Refused::Superseded => {
+                write!(f, "the change was superseded while waiting for the write lock; nothing written")
+            }
         }
     }
 }
@@ -120,7 +152,11 @@ enum Try<T, F> {
 }
 
 /// 一次尝试的执行者任务：拿到锁就在这个任务里把 `fut` 做完（拿锁和写之间没有空当）。
-async fn attempt<T, F>(path: Option<String>, fut: F) -> Result<Try<T, F>, Refused>
+async fn attempt<T, F>(
+    path: Option<String>,
+    fut: F,
+    fence: Option<Fence>,
+) -> Result<Try<T, F>, Refused>
 where
     F: Future<Output = T>,
 {
@@ -129,6 +165,10 @@ where
     crate::executor::progress();
     match lock {
         Some(lock) => {
+            // 1212-A1：锁拿着了，写之前最后问一次（被拒就放锁、什么都不写）
+            if fence.is_some_and(|f| !f()) {
+                return Err(Refused::Superseded);
+            }
             let out = fut.await;
             drop(lock);
             Ok(Try::Done(out))
@@ -158,9 +198,11 @@ where
     T: Send + 'static,
     F: Future<Output = T> + Send + 'static,
 {
+    let fence = current_fence();
     let r = waiting(path.clone(), wait, fut, |p, f| {
         let exec = exec.clone();
-        async move { Ok::<_, crate::executor::Busy>(exec.task(attempt(p, f)).await) }
+        let fence = fence.clone();
+        async move { Ok::<_, crate::executor::Busy>(exec.task(attempt(p, f, fence)).await) }
     })
     .await;
     r.expect("internal tasks are unbounded")
@@ -190,9 +232,11 @@ where
     T: Send + 'static,
     F: Future<Output = T> + Send + 'static,
 {
+    let fence = current_fence();
     waiting(path, wait, fut, |p, f| {
         let exec = exec.clone();
-        async move { exec.control(attempt(p, f)).await }
+        let fence = fence.clone();
+        async move { exec.control(attempt(p, f, fence)).await }
     })
     .await
 }

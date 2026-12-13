@@ -782,5 +782,23 @@ boots 3 a
 check "$CASE: left alone, failed" '[ "$(md5 "$P1")" = "$N1" ] && grep -q "^phase=failed" "$R/$W/txn"'
 teardown
 
+setup
+CASE="AI gate closed at boot (1212-D2③/D12)"
+mkdir -p "$R/data/chill"
+printf '#!/bin/sh\necho "$*" >>"%s/ai-calls"\n' "$T" >"$R/data/chill/chill.sh"
+chmod +x "$R/data/chill/chill.sh"
+U60R_BG=1 sh "$REC" >/dev/null 2>&1
+_i=0; while [ ! -s "$T/ai-calls" ] && [ $_i -lt 20 ]; do sleep 0.1; _i=$((_i + 1)); done
+check "$CASE: chill.sh ai-gate boot asked once" '[ "$(cat "$T/ai-calls" 2>/dev/null)" = "ai-gate boot" ]'
+rm -f "$T/ai-calls"
+touch "$R/data/luyaz/SAFE"
+U60R_BG=1 sh "$REC" >/dev/null 2>&1
+_i=0; while [ ! -s "$T/ai-calls" ] && [ $_i -lt 20 ]; do sleep 0.1; _i=$((_i + 1)); done
+check "$CASE: in safe mode too" '[ "$(cat "$T/ai-calls" 2>/dev/null)" = "ai-gate boot" ]'
+rm -f "$R/data/chill/chill.sh" "$T/ai-calls"
+U60R_BG=1 sh "$REC" >/dev/null 2>&1
+check "$CASE: no CHILL installed: boot goes on" '[ $? = 0 ]'
+teardown
+
 echo "u60-recover: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

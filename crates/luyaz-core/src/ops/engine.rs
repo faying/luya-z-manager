@@ -722,6 +722,24 @@ impl<D: Device> Engine<D> {
         self.inner.st.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// 写栅栏（1212-A1）：写在锁外排队期间，这个事务被取消（人的写让 Agent 让开、安全类写插队、
+    /// 被同项新写接替）或换了阶段，拿到锁时就不写。`generation` 是发写那一刻的。
+    /// 退回写被拒后 `send_rollback` 照样调 `rollback_sent`：事务已经不在时那是空操作；
+    /// 退回等锁期间代数只会因事务结束而变（阶段变化、`resume` 都不在这段里），所以不会「没写却记成发过」。
+    /// 只记日志、不进流水账（流水账里那个事务已经记了 cancelled/preempted）。
+    fn fence(&self, op_id: &str, generation: u64) -> super::write_lock::Fence {
+        let inner = self.inner.clone();
+        let op_id = op_id.to_owned();
+        Arc::new(move || {
+            let mut st = inner.st.lock().unwrap_or_else(|e| e.into_inner());
+            let ok = st.live(&op_id).is_some_and(|t| t.generation == generation);
+            if !ok {
+                eprintln!("ops: {op_id} was superseded while its write waited; not writing");
+            }
+            ok
+        })
+    }
+
     fn now(&self) -> u64 {
         self.inner.dev.now_ms()
     }
@@ -1048,6 +1066,7 @@ impl<D: Device> Engine<D> {
             return Submit::Refused("the SIM changed since the check; not changing anything".into());
         }
         let now = self.now();
+        let generation;
         {
             let mut st = self.lock();
             // 这次要结束的事务（被取消的 Agent 试用、被覆盖的同一项）的预留由这次接着拿；
@@ -1124,6 +1143,7 @@ impl<D: Device> Engine<D> {
                 now,
             );
             t.begin_apply();
+            generation = t.generation;
             // O6：Agent 的事务先落盘成功（退回材料在里面）才动设备
             if (req.approved_by == Source::Mcp || from_loop) && !self.inner.store.save(&t) {
                 return Submit::Refused(
@@ -1137,11 +1157,13 @@ impl<D: Device> Engine<D> {
             st.hold = hold;
             self.persist(&mut st, true);
         }
-        let result = self
-            .inner
-            .dev
-            .write(req.spec, &req.target, &req.params, from_loop)
-            .await;
+        let result = super::write_lock::fenced(
+            self.fence(&op_id, generation),
+            self.inner
+                .dev
+                .write(req.spec, &req.target, &req.params, from_loop),
+        )
+        .await;
         // 写到了设备（成功，或超时、结果未知）：这一项最后是这个来源写的（D16）。
         let reached = match &result {
             Ok(_) => true,
@@ -1349,9 +1371,11 @@ impl<D: Device> Engine<D> {
             return true;
         };
         let reading = self.inner.dev.read(spec).await;
+        let generation;
         {
             let mut st = self.lock();
             let Some(t) = st.live(op_id) else { return true };
+            generation = t.generation;
             let check = match &reading {
                 Ok(r) => txn::sim_check(&t.sim, &r.sim),
                 Err(_) => txn::SimCheck::Unknown,
@@ -1382,11 +1406,13 @@ impl<D: Device> Engine<D> {
                 return true;
             }
         }
-        if let Err(e) = self
-            .inner
-            .dev
-            .write(spec, &value, &spec.to_params(&value), false)
-            .await
+        if let Err(e) = super::write_lock::fenced(
+            self.fence(op_id, generation),
+            self.inner
+                .dev
+                .write(spec, &value, &spec.to_params(&value), false),
+        )
+        .await
         {
             eprintln!("ops: {op_id} rollback write failed: {}", e.message);
         }

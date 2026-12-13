@@ -153,6 +153,8 @@ impl App {
         if let Some(limit) = crate::watchdog::limit_from_env() {
             crate::watchdog::spawn(exec.clone(), limit);
         }
+        // 1212-M2：自家 AT 命令卡死握着锁 ≥5 分钟、又没在通话：自退交给 procd（不碰基带）
+        crate::at::spawn_stranded_watch();
         // 第一轮之前的占位快照：只在 `Stage::Starting` 时存在，读接口这时先等第一轮（`starting_gate`），不会发出去。
         let placeholder = Snapshot {
             ts: 0,

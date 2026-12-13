@@ -8,7 +8,9 @@
 //!   poll() on touch, key and core until the next timer that still runs (≤ 1 s); a touch, a
 //!   key, or anything invalidated wakes it at once (LUYAZ_UI_QUIET=0: off);
 //! - dark: the same timers pause, the key poll too, refresh() slows to 5 s, and the loop sleeps
-//!   on the same fds (≤ 5 s; a core push is still drawn, but off the panel: it holds a black frame).
+//!   on the same fds (20 ms–5 s, `logic::loop_wait_ms`; a core push is still drawn, but off the
+//!   panel: it holds a black frame). A touch or the key wakes only the readers for one pass
+//!   (`logic::dark_step`); refresh() and the rest wake when the input lit the screen.
 //!
 //! SIGTERM / SIGINT end it cleanly: the core's pace back to 1 s, the backlight off only when we
 //! started a shutdown, the DRM buffer released.
@@ -226,7 +228,13 @@ fn wait_fds(fds: &[i32], data_fd: i32, wake_fd: i32, ms: i32) -> bool {
     }
     // SAFETY: a vector of pollfds
     let r = unsafe { libc::poll(pf.as_mut_ptr(), pf.len() as libc::nfds_t, ms) };
-    r > 0 && pf[..input_n].iter().any(|p| p.revents != 0)
+    let woke = logic::poll_woke(r, &pf.iter().map(|p| p.revents).collect::<Vec<_>>(), input_n);
+    if woke.error {
+        // an fd in error (a touch device that went away, a socket reset) stays "ready": never a
+        // busy loop on it (ext-1211 P0-1); the reader that owns it sees the error on its next read
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(logic::DARK_MIN_WAIT_MS)));
+    }
+    woke.input
 }
 
 /// Visible label texts under o (a hidden parent hides them).
@@ -382,7 +390,9 @@ pub fn run(args: &[String]) -> i32 {
     let (mut passes, mut pump_us, mut timer_us, mut over_20ms) = (0u64, 0u128, 0u128, 0u64);
     let (mut dark, mut quiet, mut still) = (false, false, 0);
     let mut last_frames = frames();
-    let (mut quiets, mut wake_input, mut wake_inval) = (0u64, 0u64, 0u64);
+    let (mut quiets, mut wake_input, mut wake_inval, mut wake_dark) = (0u64, 0u64, 0u64, 0u64);
+    // the readers run for one pass after a dark wake (logic::dark_step)
+    let mut dark_drain = false;
     let start = crate::data::util::mono_ms32();
     let mut stats_at = start;
     let pause = |on: bool| {
@@ -397,8 +407,10 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
+    let mut beat = crate::beat::Beat::new();
     while RUN.load(Ordering::Relaxed) {
         let now = crate::data::util::mono_ms32();
+        beat.tick(crate::data::util::mono_ms());
         if exit_after.is_some_and(|ms| now.wrapping_sub(start) >= ms) {
             break;
         }
@@ -431,7 +443,7 @@ pub fn run(args: &[String]) -> i32 {
         if loopstats && crate::data::util::mono_ms32().wrapping_sub(stats_at) >= 10000 {
             stats_at = crate::data::util::mono_ms32();
             eprintln!(
-                "loop: flushes {} pushes {} quiet {quiets} (now {}) wakes input {wake_input} inval {wake_inval}",
+                "loop: flushes {} pushes {} quiet {quiets} (now {}) wakes input {wake_input} inval {wake_inval} dark {wake_dark}",
                 frames(),
                 PUSHES.load(Ordering::Relaxed),
                 quiet as i32
@@ -447,6 +459,7 @@ pub fn run(args: &[String]) -> i32 {
         let want_dark = !lit && !held;
         if want_dark != dark {
             dark = want_dark;
+            dark_drain = false;
             if quiet {
                 quiet = false;
                 still = 0;
@@ -455,13 +468,26 @@ pub fn run(args: &[String]) -> i32 {
             pause(dark);
             ui::with(|u| u.idle(dark));
         }
-        let wait_ms = idle.min(if dark { ui::DARK_REFRESH_MS } else { 1000 }) as i32;
+        let wait_ms = logic::loop_wait_ms(dark, idle, ui::DARK_REFRESH_MS);
         if dark {
+            // ext-1211 P0-1: a touch or the key on a dark screen runs only the readers (touch read,
+            // key poll) for one pass, then they pause again. The lit/dark switch above wakes it all
+            // (refresh() at once) only when the input lit the screen: a double tap, the key.
+            if logic::dark_step(dark_drain, false) == logic::DarkStep::Repause {
+                dark_drain = false;
+                if !read_timer.is_null() {
+                    read_timer.pause();
+                }
+                ui::with(|u| u.dark_input(false));
+            }
             if wait_fds(&[touch_fd, key_fd], data_fd, wake_fd, wait_ms) {
-                // touch or key: let LVGL and the key poll handle it now
-                dark = false;
-                pause(false);
-                ui::with(|u| u.idle(false));
+                wake_dark += 1;
+                dark_drain = logic::dark_step(false, true) == logic::DarkStep::Drain;
+                if !read_timer.is_null() {
+                    read_timer.resume();
+                    read_timer.ready();
+                }
+                ui::with(|u| u.dark_input(true));
             }
             continue;
         }

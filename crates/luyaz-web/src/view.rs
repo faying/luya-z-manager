@@ -44,6 +44,10 @@ pub struct Carrier {
     pub rsrq: Option<f64>,
     pub sinr: Option<f64>,
     pub serving: bool,
+    /// Carrying traffic now. A secondary carrier the network configured but has not activated
+    /// (no downlink demand, MAC-CE) reads the -140 dBm floor in nrca/lteca: not a weak signal, no
+    /// bandwidth in use (ext-1211 P2-2; the touch screen and the core already read it so).
+    pub active: bool,
 }
 
 fn parse_ca(s: &Value, nr: bool) -> Vec<Carrier> {
@@ -66,9 +70,11 @@ fn parse_ca(s: &Value, nr: bool) -> Vec<Carrier> {
             rsrq: None,
             sinr: None,
             serving: false,
+            active: true,
         };
         match f.len() {
             5 => out.push(c(f[0], f[1], f[3], f[4])),
+            11 if f[7] <= -140.0 => out.push(Carrier { active: false, ..c(f[1], f[3], f[4], f[5]) }),
             11 => out.push(Carrier {
                 rsrp: Some(f[7] as i64),
                 rsrq: Some(f[8]),
@@ -143,6 +149,7 @@ pub fn carriers(sig: &Value) -> Vec<Carrier> {
             rsrq: num(&sig["nr_rsrq"]),
             sinr: num(&sig["nr_snr"]),
             serving: true,
+            active: true,
         });
     } else if nonzero(&sig["lte_rsrp"]) {
         out.push(Carrier {
@@ -155,6 +162,7 @@ pub fn carriers(sig: &Value) -> Vec<Carrier> {
             rsrq: num(&sig["lte_rsrq"]),
             sinr: num(&sig["lte_snr"]),
             serving: true,
+            active: true,
         });
     }
     let nrca = if nr_live {
@@ -413,8 +421,8 @@ pub fn signal_view(st: &St, now: Instant, l: Lang) -> SignalView {
         _ => "●",
     };
     let (nr, lte) = (
-        cs.iter().filter(|c| c.nr).count(),
-        cs.iter().filter(|c| !c.nr).count(),
+        cs.iter().filter(|c| c.active && c.nr).count(),
+        cs.iter().filter(|c| c.active && !c.nr).count(),
     );
     let cc = match (nr, lte) {
         (0, 0) => None,
@@ -751,6 +759,25 @@ mod tests {
             (cs[1].nr, cs[1].pci, cs[1].rsrp, cs[1].sinr),
             (false, Some(300), Some(-101), Some(7.0))
         );
+    }
+
+    /// ext-1211 P2-2: a configured SCC at the -140 floor is "not activated", not a -140 dBm carrier;
+    /// it never counts as a carrier in use (counts, bandwidth, /bandlock's bands in use).
+    #[test]
+    fn deactivated_scc_is_not_a_weak_carrier() {
+        let sig = json!({"nr_rsrp":-90,"nr_pci":1,"nr_channel":2,"nr_bandwidth":100,
+            "nrca":"1,1,0,78,2,100,0,-90,-10,12,-70;2,500,0,41,504990,60,0,-140,-20,0,-100"});
+        let cs = carriers(&sig);
+        assert_eq!(cs.len(), 2, "{cs:?}");
+        assert!(cs[0].serving && cs[0].active);
+        let scc = &cs[1];
+        assert!(!scc.active, "{scc:?}");
+        assert_eq!((scc.band.as_str(), scc.rsrp, scc.rsrq, scc.sinr), ("41", None, None, None), "no -140 shown as a reading");
+        assert_eq!(cs.iter().filter(|c| c.active).count(), 1);
+        // just above the floor is a real (weak) carrier
+        let sig = json!({"nr_rsrp":-90,"nr_pci":1,"nr_channel":2,"nrca":"2,500,0,41,504990,60,0,-139,-20,0,-100"});
+        let cs = carriers(&sig);
+        assert!(cs[1].active && cs[1].rsrp == Some(-139));
     }
 
     #[test]

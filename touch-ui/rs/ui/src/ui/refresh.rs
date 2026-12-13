@@ -146,6 +146,9 @@ impl Ui {
         if self.ex.xm_off_arm.expire(crate::lv::tick_get(), super::exit::XM_ARM_MS) {
             self.exit_menu_refresh();
         }
+        if self.cp.mode_arm.expire(crate::lv::tick_get(), super::exit::XM_ARM_MS) {
+            self.chill_page_paint();
+        }
         self.vendor_arm_tick();
         let ah = &m.agent_health;
         // an open incident lights it too, only on fresh data from a live core (design review 3A/4A)

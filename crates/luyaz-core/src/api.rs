@@ -539,6 +539,7 @@ impl Compat {
                 .route("/api/netinfo/roam-guard", axum::routing::put(roam_guard::put))
                 .route("/api/netinfo/roam-guard/forget", post(roam_guard::forget))
                 .route("/api/netinfo/reg-rejects", get(reg_rejects::get))
+                .route("/api/netinfo/reg-recovery", axum::routing::put(reg_recovery::put))
                 .route(
                     "/api/agent/roam-cheap",
                     get(ops::roam_cheap_get).put(ops::roam_cheap_put),

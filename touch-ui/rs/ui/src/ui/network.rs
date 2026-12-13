@@ -106,6 +106,9 @@ pub struct Net {
     pub rej_name: [Obj; NI_MAX_REJS],
     pub rej_det: [Obj; NI_MAX_REJS],
     pub rej_note: Obj,
+    /// the registration recovery's switch row on top of the card (core ≥ 1.136.0)
+    pub rej_sw_row: Obj,
+    pub rej_sw: Obj,
     // two-tap arms
     pub arm_scan: u32,
     pub arm_auto: u32,
@@ -172,6 +175,8 @@ impl Default for Net {
             rej_name: [n; NI_MAX_REJS],
             rej_det: [n; NI_MAX_REJS],
             rej_note: n,
+            rej_sw_row: n,
+            rej_sw: n,
             arm_scan: 0,
             arm_auto: 0,
             arm_op: 0,
@@ -227,6 +232,12 @@ fn net_busy_what(n: &netinfo_t) -> &'static str {
     } else {
         tr("正在忙")
     }
+}
+
+unsafe extern "C" fn net_reg_sw_cb(e: *mut sys::lv_event_t) {
+    // SAFETY: LVGL's event
+    let on = unsafe { lv::event_target(e) }.has_state(lv::LV_STATE_CHECKED);
+    super::with(|u| u.net_send(NiAct::RegSwitch(on)));
 }
 
 unsafe extern "C" fn net_scan_cb(_e: *mut sys::lv_event_t) {
@@ -401,6 +412,13 @@ impl Ui {
         // stays out on a core without them (net_paint)
         let c = kit::card(host[5], MARGIN, 0, CARD_W, NET_REJ_HDR + NET_REJ_NOTE_H);
         net.card[5] = c;
+        let sw = kit::bx(c, 0, 0, CARD_W, ROW_H, th.card, 0);
+        sw.set_style_bg_opa(lv::OPA_TRANSP, 0);
+        kit::label(sw, f.cj14, th.t1, PAD, 11, tr("信号差时自动试别家"));
+        net.rej_sw = kit::toggle(sw, CARD_W - PAD, 7, Some(net_reg_sw_cb), 0);
+        kit::sep(sw, ROW_H - 1);
+        kit::show(sw, false);
+        net.rej_sw_row = sw;
         net.rej_state = kit::label_w(c, f.cj13, th.t2, PAD, 12, CARD_W - 2 * PAD, false, "");
         for i in 0..NI_MAX_REJS {
             let r = kit::bx(c, 0, i as i32 * NET_REJ_H, CARD_W, NET_REJ_H, th.card, 0);
@@ -413,7 +431,7 @@ impl Ui {
             kit::show(r, false);
             net.rej_row[i] = r;
         }
-        net.rej_note = kit::label_w(c, f.cj12, th.t3, PAD, NET_REJ_HDR, CARD_W - 2 * PAD, true, tr("网络拒绝这张卡注册的记录，来自基带日志。只记录，不会因此自动换网。"));
+        net.rej_note = kit::label_w(c, f.cj12, th.t3, PAD, NET_REJ_HDR, CARD_W - 2 * PAD, true, tr("网络拒绝这张卡注册的记录，来自基带日志。开着时，信号差会手动试一次别家，再切回自动选网。"));
         kit::show(net.sec[5], false);
         kit::show(c, false);
 
@@ -610,6 +628,7 @@ impl Ui {
     pub(super) fn net_reflow(&mut self, err_h: i32, scene_rows: i32, exits: i32, ops: i32, cells: i32, rejs: i32) {
         let net = &mut self.net;
         net.nr_last = [err_h, scene_rows, exits, ops, cells, rejs];
+        let rej_sw = if net.rej_sw_row.hidden() { 0 } else { ROW_H };
         let mut y = net.nh_base;
         y[NH_OPER] += err_h;
         let h = [
@@ -618,7 +637,7 @@ impl Ui {
             4 * ROW_H,
             NET_STAT_H + ops * NET_OP_H + NET_BTN_H,
             NET_NBR_HDR + cells * NET_NBR_H + if cells != 0 { 6 } else { 0 },
-            (if rejs == 0 { NET_REJ_HDR } else { rejs * NET_REJ_H }) + NET_REJ_NOTE_H,
+            rej_sw + (if rejs == 0 { NET_REJ_HDR } else { rejs * NET_REJ_H }) + NET_REJ_NOTE_H,
         ];
         for i in 0..6 {
             if net.card[i].hidden() {
@@ -632,7 +651,11 @@ impl Ui {
         }
         net.btns.set_y(NET_STAT_H + ops * NET_OP_H);
         net.sc_note.set_y(scene_rows + 8);
-        net.rej_note.set_y(if rejs == 0 { NET_REJ_HDR } else { rejs * NET_REJ_H } + 2);
+        net.rej_note.set_y(rej_sw + if rejs == 0 { NET_REJ_HDR } else { rejs * NET_REJ_H } + 2);
+        net.rej_state.set_y(rej_sw + 12);
+        for (i, r) in net.rej_row.iter().enumerate() {
+            r.set_y(rej_sw + i as i32 * NET_REJ_H);
+        }
         // the exit tab: 出口 IP, then the CHILL card, then the › rows
         for c in [self.ex.chill_card] {
             if c.hidden() {

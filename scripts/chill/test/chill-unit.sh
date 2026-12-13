@@ -44,6 +44,7 @@ CHILL_DIR=/tmp/chill-unit-fixture
 LOG=/tmp/chill-unit.log
 EVENTS="$CHILL_DIR/events.log"
 STATE="$CHILL_DIR/chill.state"
+CN_FOLLOW="$CHILL_DIR/cn-follow"; CN_SET_MARK="$CHILL_DIR/cnset"
 CORE_PID="$CHILL_DIR/core.pid"
 PROFILE_FILE="$CHILL_DIR/profile"
 MODE_FILE="$CHILL_DIR/mode"
@@ -51,6 +52,8 @@ RESTART_FLAG="$CHILL_DIR/restart"
 THERMAL_ECO="$CHILL_DIR/thermal-eco"
 IDLE_LEASE="$CHILL_DIR/idle"
 CHILL_PROC="$CHILL_DIR/proc"
+DNSMASQ_RUN="$CHILL_DIR/dnsmasq.conf.lan_dns"   # 不存在 = 说不准，算 DNS 在 mihomo
+RELOAD_DIRTY="$CHILL_DIR/run/reload.dirty"
 mkdir -p "$CHILL_PROC/sys/kernel/random"
 printf 'boot-a\n' > "$CHILL_PROC/sys/kernel/random/boot_id"
 printf '10000.00 0.00\n' > "$CHILL_PROC/uptime"
@@ -416,6 +419,12 @@ restore_dns_if_orphan
 eq "没 disabled 且程序都可执行（rc.local 稍后会起）：不动" "$(reloads)/$(events_n)" "0/0"
 has "……dhcp 原样" "$(cat "$DHCP_CONF")" "127.0.0.1"
 
+SAFE_FLAG="$CHILL_DIR/SAFE"
+orphan_fixture "$ORPHAN_BAD"; : > "$SAFE_FLAG"
+restore_dns_if_orphan; rm -f "$SAFE_FLAG"
+eq "安全模式（程序都可执行、没 disabled）：照样回滚（1212-D2）" "$(reloads)/$(events_n)" "1/1"
+if cmp -s "$DHCP_BACKUP" "$DHCP_CONF"; then ok "安全模式：dhcp 与备份逐字节相同"; else ng "安全模式：dhcp 没回滚"; fi
+
 orphan_fixture "$ORPHAN_BAD"; : > "$DISABLED"; rm -f "$DHCP_BACKUP"
 restore_dns_if_orphan
 eq "没有 dhcp.backup：不动，只报一条事件" "$(reloads)/$(events_n)" "0/1"
@@ -573,6 +582,26 @@ flock() { case "$1" in -[sxun]) return 0 ;; *) echo "flock: unrecognized option"
 _fl=$( { ai_gate_write on; ai_gate_write off; } 2>&1 >/dev/null )
 eq "flock 只用 busybox 认得的选项" "$_fl" ""
 unset -f flock
+# 开机先封（1212-D2③/D12）：luyaz-recover.sh 每次开机最先调，安全模式、CHILL 关着时也一样
+AI_BOOT_MARK="$CHILL_DIR/ai-boot"
+rm -f "$AI_BLOCK" "$AI_OK" "$AI_BOOT_MARK"; : > "$RELOAD_LOG"
+ai_gate_boot
+eq "开机、没确认：封，并 restart dnsmasq" "$([ -e "$AI_BLOCK" ] && echo y || echo n)/$(restarts)" "y/1"
+rm -f "$AI_BLOCK"
+ai_gate_boot
+eq "同一次开机再跑：不动已放开的闸门" "$([ -e "$AI_BLOCK" ] && echo y || echo n)/$(restarts)" "n/1"
+printf 'boot-b\n' > "$CHILL_PROC/sys/kernel/random/boot_id"
+ai_gate_boot
+eq "换了一次开机：又封" "$([ -e "$AI_BLOCK" ] && echo y || echo n)" y
+printf 'boot-a\n' > "$CHILL_PROC/sys/kernel/random/boot_id"
+rm -f "$AI_BLOCK" "$AI_BOOT_MARK"
+printf 'v2 boot-a 50 500 direct rmnet_data0 10.20.30.40 TW\n' > "$AI_OK"
+ai_gate_boot
+eq "这次开机这条连线有确认：不封" "$([ -e "$AI_BLOCK" ] && echo y || echo n)" n
+rm -f "$AI_OK" "$AI_BOOT_MARK"
+CHILL_AI_STRICT=0; ai_gate_boot; CHILL_AI_STRICT=1
+eq "闸门没开（CHILL_AI_STRICT=0）：开机不封、不记" "$([ -e "$AI_BLOCK" ] && echo y || echo n)/$([ -e "$AI_BOOT_MARK" ] && echo y || echo n)" n/n
+rm -f "$AI_BOOT_MARK"
 CHILL_AI_STRICT=0
 printf 'direct\n' > "$MODE_FILE"
 ai_gate_tick
@@ -1003,6 +1032,57 @@ case "$(cat "$IP_LOG")" in *'rule add'*) ng "nft 失败后仍加了规则" ;; *)
 render >/dev/null 2>&1; has "nft 失败：退回把 CN 段写进配置" "$(cat "$CONFIG")" '1.0.1.0/24'
 NFT_FAIL=0
 
+# 12-13 全局：GLOBAL 组跟着 🚀 节点选择；国内段打标规则拿掉（规则 8998 和集合不动），离开全局加回
+sec "全局：GLOBAL 跟主代理组、国内也进 TUN"
+CHILL_CN_SET=1; cn_set_up
+eq "重建集合：清掉 mode_sync 的记号" "$([ -f "$CN_FOLLOW" ] && echo y || echo n)" "n"
+NFT_RULE=1; GLOBAL_NOW="DIRECT"; CURL_LOG="$CHILL_DIR/curl.log"; : > "$CURL_LOG"
+nft() { echo "$*" >> "$NFT_LOG"
+  case "$*" in
+    "list chain inet chillcn pre") [ "$NFT_RULE" = 1 ] && echo '    iifname "br-lan" ip daddr @cn4 counter packets 3 bytes 9 meta mark set meta mark | 0x01000000'; return 0 ;;
+    "flush chain inet chillcn pre") NFT_RULE=0; return 0 ;;
+    "add rule inet chillcn pre"*) NFT_RULE=1; return 0 ;;
+  esac; return 0; }
+curl() { echo "$*" >> "$CURL_LOG"
+  case "$*" in
+    *"-X PUT"*proxies/GLOBAL*) printf 204 ;;
+    *proxies/GLOBAL*) printf '{"all":["DIRECT","🚀 节点选择"],"now":"%s","type":"Selector"}' "$GLOBAL_NOW" ;;
+  esac; }
+: > "$NFT_LOG"; : > "$IP_LOG"
+mode_sync global
+has "全局：GLOBAL 指向 🚀 节点选择" "$(cat "$CURL_LOG")" '-X PUT -H Authorization: Bearer  --data {"name":"🚀 节点选择"} http://127.0.0.1:9999/proxies/GLOBAL'
+eq "全局：国内打标规则拿掉" "$NFT_RULE" "0"
+eq "全局：规则 8998 不动" "$(cat "$IP_LOG")" ""
+eq "全局：记号 tun" "$(cat "$CN_FOLLOW")" "tun"
+: > "$NFT_LOG"; : > "$CURL_LOG"; GLOBAL_NOW="🚀 节点选择"
+mode_sync global
+eq "全局没变：nft 不再动" "$(cat "$NFT_LOG")" ""
+case "$(cat "$CURL_LOG")" in *"-X PUT"*) ng "GLOBAL 已经指好还 PUT" ;; *) ok "GLOBAL 已经指好：不 PUT" ;; esac
+mode_sync rule
+eq "回到规则：国内打标规则加回" "$NFT_RULE" "1"
+has "回到规则：加回的就是原来那条" "$(cat "$NFT_LOG")" 'add rule inet chillcn pre iifname br-lan ip daddr @cn4 counter meta mark set meta mark or 0x1000000'
+eq "回到规则：记号 direct" "$(cat "$CN_FOLLOW")" "direct"
+: > "$NFT_LOG"; mode_sync direct
+eq "规则 → 全部直连：国内照旧直连、nft 不动" "$(cat "$NFT_LOG")" ""
+: > "$NFT_LOG"; mode_sync ""
+eq "问不到模式：什么都不动" "$(cat "$NFT_LOG")" ""
+rm -f "$CN_SET_MARK" "$CN_FOLLOW"; : > "$LOG"; : > "$NFT_LOG"
+mode_sync global
+eq "国内段在 route-exclude-address 里：不碰 nft" "$(grep -c chillcn "$NFT_LOG")" "0"
+has "国内段在 route-exclude-address 里：记一笔" "$(cat "$LOG")" "国内仍直连"
+echo global > "$MODE_FILE"; CHILL_CN_SET=1; cn_set_up; NFT_RULE=1; GLOBAL_NOW=DIRECT
+API_MODE_OUT='{"mode":"global"}'
+curl() { echo "$*" >> "$CURL_LOG"
+  case "$*" in
+    *"-X PUT"*proxies/GLOBAL*) printf 204 ;;
+    *proxies/GLOBAL*) printf '{"now":"%s"}' "$GLOBAL_NOW" ;;
+    *configs*) printf '%s' "$API_MODE_OUT" ;;
+  esac; }
+restore_mode
+eq "核心重启后恢复全局：国内也进 TUN" "$NFT_RULE" "0"
+unset -f curl
+rm -f "$CN_FOLLOW"
+
 cn_set_up; : > "$NFT_LOG"; flush
 has "flush：删掉 inet chillcn" "$(cat "$NFT_LOG")" 'delete table inet chillcn'
 eq "flush：删掉标记文件" "$([ -f "$CN_SET_MARK" ] && echo y || echo n)" "n"
@@ -1203,6 +1283,138 @@ rm -f "$STATE"; start_blocked; has "TUN 名被占：理由是 tun_busy" "$(cat "
 rm -rf "$SYS_NET/chill0"
 if start_blocked; then ng "都空着却不起核心"; else ok "都空着：照常起核心"; fi
 unset -f kill_core restore_dns ip
+
+# ─────────────────────────────────────────────────────────────────────────────
+sec "DNS 没交给 mihomo：闸门按没在跑算、每分钟再接管（1212-D3）"
+
+# 「国内直连」那节重新 source 过被测脚本，路径常量又回到了 /data/chill/…，这里接回 fixture
+EVENTS="$CHILL_DIR/events.log"; RELOAD_DIRTY="$CHILL_DIR/run/reload.dirty"
+DNSMASQ_RUN="$CHILL_DIR/dnsmasq.conf.lan_dns"; DISABLED="$CHILL_DIR/disabled"; GAVEUP="$CHILL_DIR/gaveup"
+
+AI_BLOCK="$CHILL_DIR/dnsmasq.d/luyaz-ai-block.conf"; AI_OK="$CHILL_DIR/ai-ok"
+AI_LOCK="$CHILL_DIR/ai-gate.lock"; AI_MODE_FILE="$CHILL_DIR/ai-gate-mode"; rm -f "$AI_OK" "$AI_MODE_FILE"
+CHILL_AI_STRICT=1; printf 'rule\n' > "$MODE_FILE"; rm -f "$DNSMASQ_RUN"
+eq "运行配置读不到：照旧按模式（rule 放）" "$(ai_want_up keep)" off
+printf 'conf-file=/etc/dnsmasq.conf\nno-resolv\nserver=127.0.0.1\n' > "$DNSMASQ_RUN"
+eq "运行配置指着 mihomo：rule 放" "$(ai_want_up keep)" off
+printf 'no-resolv\n  server=127.0.0.1 \r\n' > "$DNSMASQ_RUN"
+eq "行首尾有空白也认（和 Rust 的 trim 一样）" "$(ai_want_up keep)" off
+printf 'resolv-file=/tmp/resolv.conf.d/resolv.conf.auto\nserver=127.0.0.1#5353\n' > "$DNSMASQ_RUN"
+eq "DNS 没交给 mihomo：按没在跑算，没确认就封" "$(ai_want_up keep)" on
+printf 'global\n' > "$MODE_FILE"
+eq "全局模式也一样（不交给核心 keep）" "$(ai_want_up keep)" on
+printf 'rule\n' > "$MODE_FILE"
+eq "apply_dns 刚写完 uci（taking）：不看运行配置，rule 放" "$(ai_want_up on taking)" off
+printf 'v2 boot-a 50 500 direct rmnet_data0 10.20.30.40 TW\n' > "$AI_OK"
+mkdir -p "$CHILL_PROC/net"
+printf 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\nrmnet_data0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\n' > "$CHILL_PROC/net/route"
+ip() { [ "$*" = "-4 -o addr show dev rmnet_data0" ] && echo "9: rmnet_data0    inet 10.20.30.40/30 scope global rmnet_data0"; }
+printf '100.00 0.00\n' > "$CHILL_PROC/uptime"
+eq "DNS 没交给 mihomo 但核心确认过这条连线：放（和核心同一套）" "$(ai_want_up keep)" off
+rm -f "$AI_OK"; unset -f ip; printf '10000.00 0.00\n' > "$CHILL_PROC/uptime"
+
+# dns_take_tick：替身记下 apply_dns 和事件
+APPLIED=0; DA=0
+apply_dns() { APPLIED=$((APPLIED + 1)); printf 'conf-file=x\nserver=127.0.0.1\n' > "$DNSMASQ_RUN"; }
+dns_answers() { return "$DA"; }
+: > "$EVENTS"; last_event=""; run_why=""
+printf 'resolv-file=x\n' > "$DNSMASQ_RUN"; DA=1
+dns_take_tick
+eq "没接管、dns.listen 不答：不接管、reason 写 dns_not_taken" "$APPLIED/$run_why" "0/dns_not_taken"
+dns_take_tick
+eq "同样情形下一分钟：不重复记事件" "$(grep -c 'dns -> not_taken' "$EVENTS")" 1
+DA=0
+dns_take_tick
+eq "dns.listen 能答了：接管一次、reason 清掉" "$APPLIED/$run_why" "1/"
+dns_take_tick
+eq "已经接管：不再动" "$APPLIED" 1
+run_why=dns_not_taken
+dns_take_tick
+eq "别处已接管好：reason 清掉、不重复 apply" "$APPLIED/$run_why" "1/"
+unset -f apply_dns dns_answers
+rm -f "$DNSMASQ_RUN" "$AI_BLOCK"; CHILL_AI_STRICT=0
+
+# ─────────────────────────────────────────────────────────────────────────────
+sec "热重载：成功才记账、模式照样恢复、失败退避再试（1212-D1）"
+
+mkdir -p "$CHILL_DIR/run"
+render() { RENDERED_DNS_EXTRA="$NEW_D4"; return 0; }
+# mihomo 的模式放文件里：PUT 在管道的子 shell 里跑，重载把模式打回模板默认的 rule
+PUT_CODE=204; PATCHED=""; API_MODE_F="$CHILL_DIR/api-mode"
+curl() {
+  case "$*" in
+    *PUT*) echo rule > "$API_MODE_F"; printf '%s' "$PUT_CODE" ;;
+    *PATCH*) PATCHED="$*" ;;
+    *) printf '{"mode":"%s"}' "$(cat "$API_MODE_F")" ;;
+  esac
+}
+echo direct > "$API_MODE_F"
+printf 'direct\n' > "$MODE_FILE"; rm -f "$RELOAD_DIRTY"
+RENDERED_DNS_EXTRA=', "10.0.0.1"'; NEW_D4=', "10.0.0.2"'; PUT_CODE=000
+if do_reload; then ng "PUT 失败却报成功"; else ok "PUT 失败：返回失败"; fi
+eq "PUT 失败：RENDERED_DNS_EXTRA 退回原值（下次还会试）" "$RENDERED_DNS_EXTRA" ', "10.0.0.1"'
+has "PUT 失败：模式照样恢复（全部直连不丢）" "$PATCHED" '{"mode":"direct"}'
+eq "PUT 失败：留下记号让监督循环下一拍先恢复模式" "$([ -e "$RELOAD_DIRTY" ] && echo y || echo n)" y
+eq "PUT 失败：记下的模式还是 direct" "$(cat "$MODE_FILE")" direct
+rm -f "$RELOAD_DIRTY"; PATCHED=""; PUT_CODE=204; echo direct > "$API_MODE_F"
+do_reload
+eq "PUT 成功：记下新值" "$RENDERED_DNS_EXTRA" ', "10.0.0.2"'
+has "PUT 成功：模式恢复" "$PATCHED" '{"mode":"direct"}'
+eq "PUT 成功：不留记号" "$([ -e "$RELOAD_DIRTY" ] && echo y || echo n)" n
+
+# dns_reload_tick：退避 1 / 2 / 4 / 5 分钟
+RL=0; RL_OK=1
+do_reload() { RL=$((RL + 1)); [ "$RL_OK" = 0 ]; }
+direct_dns4() { printf '%s' "$NEW_D4"; }
+boot_now() { echo "$FAKE_NOW"; }
+RENDERED_DNS_EXTRA=', "10.0.0.1"'; reload_fail_n=0; reload_at=0; FAKE_NOW=1000
+dns_reload_tick; eq "运营商 DNS 变了：试一次" "$RL" 1
+FAKE_NOW=1030; dns_reload_tick; eq "失败后 1 分钟内不试" "$RL" 1
+FAKE_NOW=1060; dns_reload_tick; eq "1 分钟到：再试" "$RL" 2
+FAKE_NOW=1179; dns_reload_tick; eq "第二次失败后 2 分钟内不试" "$RL" 2
+FAKE_NOW=1180; dns_reload_tick; eq "2 分钟到：再试" "$RL" 3
+FAKE_NOW=1420; dns_reload_tick; eq "4 分钟到：再试" "$RL" 4
+FAKE_NOW=1720; RL_OK=0; dns_reload_tick; eq "5 分钟封顶：再试并成功" "$RL/$reload_fail_n/$reload_at" "5/0/0"
+RENDERED_DNS_EXTRA="$NEW_D4"
+FAKE_NOW=1725; dns_reload_tick; eq "没变化：不试" "$RL" 5
+NEW_D4=''; dns_reload_tick; eq "拿不到 v4（断网中）：不试" "$RL" 5
+unset -f render curl do_reload direct_dns4 boot_now
+rm -f "$MODE_FILE"
+
+# ─────────────────────────────────────────────────────────────────────────────
+sec "外层直连态只进一次、外层也截日志（1212-D5）"
+
+ENTERED=""; TRUNC=0
+enter_direct() { ENTERED="$ENTERED $1"; direct_why="$1"; }
+truncate_log() { TRUNC=$((TRUNC + 1)); }
+woken() { return 1; }; manual_paused() { return 1; }; idle_paused() { return 1; }
+rulesets_ok() { return 0; }; WC=0; wan_is_cellular() { return "$WC"; }
+DISABLED="$CHILL_DIR/disabled"; GAVEUP="$CHILL_DIR/gaveup"; rm -f "$DISABLED" "$GAVEUP"
+direct_why=""; outer_n=0
+: > "$GAVEUP"
+for i in 1 2 3 4 5; do outer_hold; done
+eq "gaveup 停五拍：只进一次直连" "$ENTERED" " gaveup"
+eq "gaveup：每拍 5 秒" "$hold" 5
+rm -f "$GAVEUP"; WC=1
+outer_hold; outer_hold
+eq "原因变了（没蜂窝）：再进一次" "$ENTERED" " gaveup captive_wan"
+eq "captive_wan：每拍 15 秒" "$hold" 15
+WC=0
+if outer_hold; then ng "都好了却还停着"; else ok "都好了：往下起核心"; fi
+direct_why=""   # run 起核心时清掉
+WC=1; outer_hold
+eq "核心起过之后又没蜂窝：再进一次" "$ENTERED" " gaveup captive_wan captive_wan"
+: > "$DISABLED"; outer_hold
+eq "关着：进一次" "$ENTERED" " gaveup captive_wan captive_wan disabled"
+outer_hold; outer_hold
+eq "关着停几拍：不重复" "$ENTERED" " gaveup captive_wan captive_wan disabled"
+woken() { return 0; }; WC=0
+if outer_hold; then ng "唤醒租约在跑却停在关着"; else ok "唤醒租约：关着也起"; fi
+woken() { return 1; }; rm -f "$DISABLED"
+outer_n=0; TRUNC=0
+i=0; while [ $i -lt 25 ]; do i=$((i+1)); WC=1; outer_hold; done
+eq "外层 25 拍截 3 次日志（每 12 拍一次）" "$TRUNC" 3
+unset -f enter_direct truncate_log woken manual_paused idle_paused rulesets_ok wan_is_cellular
 
 # ─────────────────────────────────────────────────────────────────────────────
 printf '\n=== 结果：%d 通过 / %d 失败\n' "$PASS" "$FAIL"

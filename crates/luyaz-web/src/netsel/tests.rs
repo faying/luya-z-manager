@@ -162,3 +162,25 @@ fn rejects_show_the_sim_in_now_newest_first() {
     let e = hub.read(|st| net_view(st, Some(&empty), Lang::Zh));
     assert!(NetLeaves { v: &e }.render().unwrap().contains("最近没有网络拒绝这张卡"));
 }
+
+#[test]
+fn the_registration_recovery_switch_reads_back_from_the_core() {
+    let v = json!({"rows": [], "enabled": false, "unstable": [{"plmn": "46000", "at": 1}, {"plmn": "<b>"}]});
+    assert_eq!(reg_switch_of(&v), (Some(false), vec!["46000".to_string()]));
+    // an older core: no switch
+    assert_eq!(reg_switch_of(&json!({"rows": []})), (None, vec![]));
+    let hub = hub_with(json!({}));
+    let render = |on: Option<bool>, unstable: Vec<String>| {
+        let j = Ok(Jobs { rejects: Some(vec![]), reg_on: on, reg_unstable: unstable, ..Jobs::default() });
+        let view = hub.read(|st| net_view(st, Some(&j), Lang::Zh));
+        NetLeaves { v: &view }.render().unwrap()
+    };
+    let off = render(Some(false), vec![]);
+    assert!(off.contains("信号差时自动试别家：关") && off.contains(r#"name="on" value="1""#), "{off}");
+    let on = render(Some(true), vec!["46000".into()]);
+    assert!(on.contains("信号差时自动试别家：开") && on.contains(r#"name="on" value="0""#));
+    assert!(on.contains("46000") && on.contains("自动不稳"));
+    assert!(on.contains(r#"action="/router/mobile-network/reg-recovery""#));
+    let old = render(None, vec![]);
+    assert!(!old.contains("reg-recovery") && old.contains("被拒记录"));
+}

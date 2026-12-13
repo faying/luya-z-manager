@@ -97,6 +97,8 @@ pub enum NiAct {
     Scan,
     Auto,
     Register(usize),
+    /// the registration recovery's switch (被拒记录)
+    RegSwitch(bool),
 }
 
 /// esim_select's answers.

@@ -375,6 +375,7 @@ pub fn app(
         .route("/router/network-mode/cancel", post(netsel::mode_cancel))
         .route("/router/mobile-network", get(netsel::net_page))
         .route("/router/mobile-network/events", get(netsel::net_events))
+        .route("/router/mobile-network/reg-recovery", post(netsel::reg_recovery_set))
         .route("/router/mobile-network/data/ask", post(netsel::data_ask))
         .route("/router/mobile-network/data/set", post(netsel::data_set))
         .route("/router/mobile-network/data/cancel", post(netsel::data_cancel))

@@ -5,7 +5,8 @@
 //! The stateless reads are on demand, with a timeout, as `sys_reads.rs`; the writes and the AT
 //! port's routes only with u60d's writes on. The writes go through u60d's own `/control` as the caller's
 //! source, with these actions: `device.poweroff`,
-//! `usb.set`, and `vendor.call` for the rest. The process monitor's kill is a signal, as in the agent.
+//! `usb.set`, and `vendor.call` for the rest. The process monitor's kill stops through init.d where
+//! it can (procd starts a killed daemon again).
 //!
 //! The scheduler's forbidden list and the scenario's allow-list keep refusing factory reset, power
 //! off, kill-bloat and the AT terminal now that these routes exist here (`tests_device_admin.rs`).
@@ -26,20 +27,30 @@ use super::{Compat, charge, reply, sys_reads};
 pub(super) mod phone;
 pub(super) mod procs;
 
+/// `<init script> stop`, waited on at most the given time; true when it succeeded.
+pub type InitStop = dyn Fn(&std::path::Path, std::time::Duration) -> bool + Send + Sync;
+
 /// What the routes reach besides ubus and `/control` (tests swap these).
 #[derive(Clone)]
 pub struct Host {
     /// the AT port (`None`: `LUYAZ_AT_LOCK` / `LUYAZ_AT_PORT`, as the core's own commands)
     pub at: Option<crate::at::Target>,
-    /// SIGKILL to one pid (kill-bloat)
-    pub kill: Arc<dyn Fn(u32) -> bool + Send + Sync>,
+    /// a signal to one pid (kill-bloat, for a daemon with no init script)
+    pub signal: Arc<dyn Fn(u32, i32) -> bool + Send + Sync>,
+    /// `<init script> stop`, waited on at most the given time (kill-bloat)
+    pub stop: Arc<InitStop>,
+    /// how long kill-bloat waits for its targets to go and a respawn to show (the web asks with
+    /// a 10 s timeout)
+    pub settle: std::time::Duration,
 }
 
 impl Default for Host {
     fn default() -> Self {
         Host {
             at: None,
-            kill: Arc::new(procs::sigkill),
+            signal: Arc::new(procs::send_signal),
+            stop: Arc::new(procs::init_stop),
+            settle: std::time::Duration::from_secs(6),
         }
     }
 }

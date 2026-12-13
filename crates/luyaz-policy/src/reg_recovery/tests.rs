@@ -593,3 +593,42 @@ fn a_three_digit_mnc_compares_and_is_sent_padded() {
     l.see_served("A|1", "334020", 200);
     assert_eq!(l.served.len(), 1);
 }
+
+#[test]
+fn an_unstable_network_is_left_alone_on_weak_signal_this_boot_only() {
+    let me = "A|46011";
+    let mut l = Ledger::default();
+    // China Mobile refused the area (#13) long enough ago to be worth a try
+    l.record(me, "b", 0, &parse_line(&line(8, 2, 13, "460", "0")).unwrap());
+    let now = 2 * COOLDOWN_S;
+    let weak = |l: &Ledger, boot: &str| {
+        pick(l, &[], me, boot, Service::Weak, Some("46001"), &open(), now)
+    };
+    assert_eq!(weak(&l, "b"), Ok(("46000".into(), None)));
+    assert!(l.mark_unstable(me, "46000", "b", now));
+    // the same network spelled with the padded MNC is the same mark
+    assert!(!l.mark_unstable(me, "460000", "b", now));
+    assert_eq!(weak(&l, "b"), Err(Hold::Unstable));
+    // another identity is not held by it
+    assert!(!l.is_unstable("B|46000", "46000", "b"));
+    // restricted service still goes round it (12-07 owner: every network in turn)
+    assert_eq!(
+        pick_restricted(&l, &[], me, Some("46001"), &[], &open(), now),
+        Ok(("46000".into(), None))
+    );
+    // a new boot drops the old boot's marks when it adds one, and never reads them
+    assert!(!l.is_unstable(me, "46000", "c"));
+    assert!(l.mark_unstable(me, "46003", "c", now));
+    assert_eq!(l.unstable.len(), 1);
+}
+
+#[test]
+fn unstable_marks_are_capped() {
+    let mut l = Ledger::default();
+    for i in 0..(UNSTABLE_KEEP + 5) {
+        assert!(l.mark_unstable("A|1", &format!("{}", 46000 + i), "b", i as u64));
+    }
+    assert_eq!(l.unstable.len(), UNSTABLE_KEEP);
+    assert!(!l.is_unstable("A|1", "46000", "b"));
+    assert!(l.is_unstable("A|1", &format!("{}", 46000 + UNSTABLE_KEEP + 4), "b"));
+}

@@ -288,9 +288,18 @@ pub async fn get(State(c): State<Compat>) -> Response {
     let mut rows: Vec<&rr::Row> = s.ledger.rows.iter().collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.last));
     let rows: Vec<Value> = rows.into_iter().map(|r| row_view(r, &mine, boot)).collect();
+    // 「自动不稳」 networks of this card, this boot (weak-signal tries leave them alone)
+    let unstable: Vec<Value> = s
+        .ledger
+        .unstable
+        .iter()
+        .filter(|u| u.boot == boot && u.identity == mine)
+        .map(|u| json!({"plmn": u.plmn, "at": u.at}))
+        .collect();
+    let enabled = super::reg_recovery::Files::of(&c).enabled();
     reply(
         200,
-        json!({"ok": true, "data": {"rows": rows, "scanning": s.anchor.is_some(), "last_try": s.last_try}}),
+        json!({"ok": true, "data": {"rows": rows, "scanning": s.anchor.is_some(), "last_try": s.last_try, "enabled": enabled, "unstable": unstable}}),
     )
 }
 

@@ -1018,3 +1018,123 @@ fn ipa_tx_queue_stalls_are_counted_across_queues() {
     assert!(ipa_txq(&c).is_none(), "none this boot: no row");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_battery_health_row_says_the_vendor_records_and_nothing_without_them() {
+    use crate::battery_health::Health;
+    assert!(battery_health_text(&Health::default()).is_none());
+    let h = Health {
+        soh: Some(100),
+        cycles: Some(31),
+        high_min: Some(38257),
+        high_warm_min: Some(8218),
+        recorded_min: Some(60559),
+        customer_mode: Some(1),
+        ui_chg_policy_mode: Some(5),
+        charger_type: Some("DCP".into()),
+        ..Health::default()
+    };
+    let (zh, en) = battery_health_text(&h).unwrap();
+    assert_eq!(
+        zh,
+        "原厂估算 100%、原厂记录充电循环 31 次、高电量时间累计 26.6 天（共记录 42.1 天）、原厂长充保护未开、充电器 DCP"
+    );
+    assert!(en.contains("26.6 days at high charge") && en.contains("charger DCP"), "{en}");
+    assert!(!zh.contains("停充") && !zh.contains("直供"), "mode 5 is our stops too: not shown");
+    let only = Health { cycles: Some(3), ..Health::default() };
+    assert_eq!(battery_health_text(&only).unwrap().0, "原厂记录充电循环 3 次");
+    let dir = std::env::temp_dir().join(format!("doctor-bh-{}", std::process::id()));
+    let d = dir.to_string_lossy().into_owned();
+    let c = Cfg::from(&|k| match k {
+        "DOC_BATTERY_ZTE" | "DOC_QCOM_BATTERY" => Some(d.clone()),
+        _ => None,
+    });
+    assert!(battery_health(&c).is_none(), "no nodes, no row");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("soh"), "98\n").unwrap();
+    let r = battery_health(&c).unwrap();
+    assert_eq!((r.level, r.id, r.detail.as_str()), ("ok", "battery-health", "原厂估算 98%"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_screen_row_warns_when_the_ui_loop_stands_still() {
+    let dir = std::env::temp_dir().join(format!("doctor-uibeat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("proc/40")).unwrap();
+    std::fs::write(dir.join("proc/40/comm"), "luyaz-ui\n").unwrap();
+    std::fs::create_dir_all(dir.join("proc/41")).unwrap();
+    std::fs::write(dir.join("proc/41/comm"), "sh\n").unwrap();
+    let (beat, proc) = (
+        dir.join("ui.beat").to_string_lossy().into_owned(),
+        dir.join("proc").to_string_lossy().into_owned(),
+    );
+    let cfg = Cfg::from(&|k| match k {
+        "DOC_UI_BEAT" => Some(beat.clone()),
+        "DOC_PROC" => Some(proc.clone()),
+        _ => None,
+    });
+    assert_eq!(ui_still_s(&cfg, 50_000), None, "no heartbeat (an older UI)");
+    std::fs::write(&beat, format!("{:>10} {:>19}\n", 40, 10_000)).unwrap();
+    assert_eq!(ui_still_s(&cfg, 14_000), Some(4));
+    assert_eq!(ui_still_s(&cfg, 45_500), Some(35));
+    std::fs::write(&beat, format!("{:>10} {:>19}\n", 41, 10_000)).unwrap();
+    assert_eq!(ui_still_s(&cfg, 45_500), None, "the pid is no luyaz-ui");
+    std::fs::write(&beat, "x").unwrap();
+    assert_eq!(ui_still_s(&cfg, 45_500), None);
+    // the row itself, against the live clock: a beat from long ago warns
+    std::fs::write(&beat, format!("{:>10} {:>19}\n", 40, 0)).unwrap();
+    let r = screen(&cfg);
+    if crate::evlog::mono_ms() >= 30_000 {
+        assert_eq!(r.level, "warn", "{}", r.detail);
+        assert!(r.detail.contains("画面循环") && r.detail_en.contains("main loop"));
+    }
+    std::fs::write(
+        &beat,
+        format!("{:>10} {:>19}\n", 40, crate::evlog::mono_ms()),
+    )
+    .unwrap();
+    assert_eq!(screen(&cfg).level, "ok");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_sms_row_says_what_waits_and_warns_once_the_inbox_was_told() {
+    let (lv, zh, en) = sms_backlog_text(0, false, Some((300, "sent".into())));
+    assert_eq!(
+        (lv, zh.as_str(), en.as_str()),
+        (
+            "ok",
+            "已配置；最近一次已发出（5 分钟前）",
+            "Set up; last sent (5 min ago)"
+        )
+    );
+    assert_eq!(sms_backlog_text(0, false, None).1, "已配置");
+    assert_eq!(
+        sms_backlog_text(0, false, Some((38 * 3600, "suppressed-abroad".into()))).1,
+        "已配置；最近一次在国外没发（38 小时前）"
+    );
+    let (lv, zh, _) = sms_backlog_text(2, false, None);
+    assert_eq!((lv, zh.as_str()), ("ok", "已配置，2 条在排队"));
+    let (lv, zh, en) = sms_backlog_text(3, true, Some((4 * 3600, "failed".into())));
+    assert_eq!(lv, "warn");
+    assert!(
+        zh.starts_with("3 条发不出去") && zh.ends_with("最近一次被拒（4 小时前）"),
+        "{zh}"
+    );
+    assert!(
+        en.contains("3 waiting") && en.ends_with("last failed (4 h ago)"),
+        "{en}"
+    );
+}
+
+/// 1212-M2: the AT row says how long and what, and is absent when nothing is stranded.
+#[test]
+fn a_stranded_at_command_gets_a_row() {
+    let raw = r#"[{"command":"AT+CLCC","lock":"/tmp/at.lock","port":"/dev/smd11","since_uptime":1000}]"#;
+    let (zh, en) = super::at_stranded_text(raw, 1300).unwrap();
+    assert!(zh.contains("300 秒") && zh.contains("AT+CLCC"), "{zh}");
+    assert!(en.contains("300 s") && en.contains("modem untouched"), "{en}");
+    assert!(super::at_stranded_text("[]", 1300).is_none());
+    assert!(super::at_stranded_text("garbage", 1300).is_none());
+}

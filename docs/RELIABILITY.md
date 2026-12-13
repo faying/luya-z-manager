@@ -138,6 +138,7 @@ Design and full table: `docs/designs/fault-injection.md`. Each test was checked 
 | Screen: burst of opposite requests, two writers at once (1185 rule) | `crates/luyaz-sentinel/test/real.sh` |
 | Kit rc.local write: cat / sync / mv fails; stale temp file | `onboard/test/kit-rc.sh` |
 | Ship / update crash at every step, trial and check failure | `touch-ui/scripts/test/luyaz-ship*/` |
+| Engine write queued for a lock while its transaction is cancelled or preempted (1212-A1) | `crates/luyaz-core/src/ops/engine/tests.rs`, `ops/write_lock/tests.rs` |
 
 Not covered: real power cuts and real Wi-Fi reloads on the device (`touch-ui/scripts/chaos.sh` only kills services, each run with the owner's consent).
 
@@ -172,5 +173,22 @@ Detectors in the core's long-term thread (`crates/luyaz-core/src/longterm/regres
 An auto-rollback that could not finish (`phase=failed`) does not write it by itself: that boot counts like any
 other, so a loop that goes on reaches SAFE through the count.
 Not touched: stock services, dropbear, Tailscale, the sentinel, `rc.local`. Removed only by the owner
-(`tools/luyaz safe off`). While it exists the core is down, so no alert SMS: `doctor` (a subcommand of the
-core binary, reads files) shows a `safe` row first. Details: touch-ui/docs/SHIP.md「全局安全模式」.
+(`tools/luyaz safe off`). While it exists the core is down on purpose: the sentinel opens no
+`regress-core-down` and restarts nothing, and queues one `safe-mode` alert per SAFE mark (its line as the
+text), which its own SMS round sends since the core cannot (1212-L2). `doctor` (a subcommand of the core
+binary, reads files) shows a `safe` row first. Details: touch-ui/docs/SHIP.md「全局安全模式」.
+
+## 14. Stale completions (1212)
+
+Two rules for anything that lands later than it was decided:
+
+1. **A queued write checks it still counts once it holds the lock.** The transaction engine runs each write
+   under a fence (`write_lock::fenced`): after the write lock is taken and before the first ubus call, the
+   transaction must still be the active one with the same `generation`. Otherwise nothing is written
+   (`Refused::Superseded`, logged as "superseded while its write waited"). This covers first writes and
+   rollback writes; radio-mode switches check once after the Wi-Fi lock and then run to the end (a switch
+   cut halfway would leave half a layout). CHILL profile/exit writes never queue, so they have no fence.
+   Writes without a fence (scenarios, legacy `/control`, the sentinel) are unchanged.
+2. **A background restore compares before it writes back.** It writes the old value only while the current
+   value is still the one it wrote itself (DFS guard: channel and htmode both; otherwise it drops its
+   override and logs `kept`).

@@ -276,3 +276,93 @@ fn notice_logged_when_set_not_when_cleared() {
     m.tick(&o(1120, "DIRECT"), &mut io);
     assert_eq!(notice_set(&before.p, &m.p), None);
 }
+
+/// A host whose mihomo is the given loopback port.
+struct PortHost(u16);
+
+impl Host for PortHost {
+    fn mihomo_api(&self) -> String {
+        format!("http://127.0.0.1:{}", self.0)
+    }
+    fn chill_running(&self) -> bool {
+        true
+    }
+    fn cell_alive(&self) -> bool {
+        true
+    }
+    fn direct_dns_ms(&self) -> Option<u32> {
+        Some(50)
+    }
+    fn tick(&self, _record: Value) {}
+    fn active(&self) -> bool {
+        false
+    }
+    fn sleep(&self, _d: Duration) {}
+}
+
+/// A mihomo that answers by request line (first match wins) and records each request line and body.
+fn fake_mihomo(answers: Vec<(&'static str, &'static str)>) -> (u16, Arc<Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s2 = Arc::clone(&seen);
+    thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { break };
+            let mut r = BufReader::new(c.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            let mut len = 0;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; len];
+            let _ = r.read_exact(&mut body);
+            let line = line.trim_end().to_string();
+            s2.lock().unwrap().push(format!("{line} {}", String::from_utf8_lossy(&body)));
+            let a = answers.iter().find(|(p, _)| line.starts_with(p)).map_or("{}", |(_, a)| a);
+            let _ = c.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{a}", a.len())
+                    .as_bytes(),
+            );
+        }
+    });
+    (port, seen)
+}
+
+/// 1211-M1: the region group's pin survives the retest (mihomo drops it when the group test
+/// starts); a group without a pin gets the test and nothing else.
+#[test]
+fn retest_puts_the_region_pin_back() {
+    let g = format!("/proxies/{}", luyaz_api::chill::enc(JP));
+    let (port, seen) = fake_mihomo(vec![
+        ("GET /group/", r#"{"JP 01":90,"JP 02":70}"#),
+        ("GET /proxies/", r#"{"name":"🇯🇵 日本","now":"JP 01","fixed":"JP 01","type":"URLTest"}"#),
+    ]);
+    let host: Arc<dyn Host> = Arc::new(PortHost(port));
+    let mut m = Mihomo::new(&host, &dir("retest-pin").join("state.json"));
+    assert_eq!(m.retest(JP), Some(("JP 01".into(), true)));
+    let rq = seen.lock().unwrap().clone();
+    assert_eq!(rq.len(), 4, "{rq:?}");
+    assert!(rq[0].starts_with(&format!("GET {g} ")));
+    assert!(rq[1].starts_with("GET /group/"));
+    assert!(rq[2].starts_with(&format!("PUT {g} ")), "{}", rq[2]);
+    let body: Value = serde_json::from_str(rq[2].split_once(" HTTP/1.1 ").unwrap().1).unwrap();
+    assert_eq!(body, json!({"name": "JP 01"}));
+
+    let (port, seen) = fake_mihomo(vec![
+        ("GET /group/", r#"{"JP 02":70}"#),
+        ("GET /proxies/", r#"{"name":"🇯🇵 日本","now":"JP 02","fixed":"","type":"URLTest"}"#),
+    ]);
+    let host: Arc<dyn Host> = Arc::new(PortHost(port));
+    let mut m = Mihomo::new(&host, &dir("retest-nopin").join("state.json"));
+    assert_eq!(m.retest(JP), Some(("JP 02".into(), true)));
+    assert!(!seen.lock().unwrap().iter().any(|r| r.starts_with("PUT")));
+}

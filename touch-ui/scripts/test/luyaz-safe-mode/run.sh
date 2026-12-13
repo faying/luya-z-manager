@@ -235,7 +235,10 @@ for f in luyaz-core luyaz-web luyaz-phone luyaz-audio chill; do
         echo "rc=$?"
     )
     check "$f init: SAFE exists → start_service returns 0 before anything else" '[ "$out" = "rc=0" ]'
-    check "$f init: guard is the first line of start_service" '[ "$(sed -n "/^start_service() {/,+2p" "$T/$f.init" | sed -n 3p)" = "    [ -e $T/SAFE ] && return 0" ]'
+    # the first statement (comments skipped); chill's opens an if: in safe mode it first puts an
+    # orphaned DNS back (1212-D2), then returns
+    _g=$(sed -n "/^start_service() {/,/^}/p" "$T/$f.init" | sed -n '2,$p' | grep -v '^ *#' | head -n 1)
+    check "$f init: guard is the first statement of start_service" '[ "$_g" = "    [ -e $T/SAFE ] && return 0" ] || [ "$_g" = "    if [ -e $T/SAFE ]; then" ]'
 done
 rm -rf "$T"
 

@@ -482,6 +482,10 @@ pub struct Jobs {
     pub airplane: Option<bool>,
     /// The SIM in now's registration rejects, newest first; None = not read (a core without it).
     pub rejects: Option<Vec<Rej>>,
+    /// The registration recovery's switch; None = a core without it (before 1.136.0).
+    pub reg_on: Option<bool>,
+    /// Networks marked 「自动不稳」 for the SIM in now, this boot.
+    pub reg_unstable: Vec<String>,
 }
 
 /// One row of the core's registration rejects ledger (`/api/netinfo/reg-rejects`).
@@ -499,6 +503,34 @@ pub struct Rej {
 
 /// Rows shown at most.
 pub const REJ_SHOWN: usize = 8;
+
+/// The registration recovery's switch and its 「自动不稳」 networks from `/api/netinfo/reg-rejects`
+/// (an older core has neither: no switch shown).
+pub fn reg_switch_of(v: &Value) -> (Option<bool>, Vec<String>) {
+    let unstable = v["unstable"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|u| u["plmn"].as_str())
+        .map(|p| p.chars().filter(char::is_ascii_digit).collect::<String>())
+        .filter(|p| !p.is_empty())
+        .collect();
+    (v["enabled"].as_bool(), unstable)
+}
+
+/// POST /router/mobile-network/reg-recovery (`on` = 1 / 0): the registration recovery's switch.
+/// The page that follows reads it back from the core.
+pub async fn reg_recovery_set(State(app): State<Shared>, req: axum::extract::Request) -> Response {
+    let who = Caller::of(&app, &req);
+    let Some(on) = crate::apn::fields(req).await.and_then(|f| f.get("on").map(|v| v == "1")) else {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    };
+    if let Err(e) = crate::agent::put_raw(&app, &who, "/api/netinfo/reg-recovery", &json!({"on": on})).await {
+        eprintln!("[netsel] registration recovery switch not saved: {e:?}");
+    }
+    axum::response::Redirect::to(NET_PATH).into_response()
+}
 
 /// The rows of the SIM in now (`mine`), newest first, at most [`REJ_SHOWN`].
 pub fn rejects_of(v: &Value, l: Lang) -> Vec<Rej> {
@@ -566,6 +598,8 @@ impl Jobs {
             guard_at: g["started_at"].as_i64().unwrap_or(0),
             airplane: None,
             rejects: None,
+            reg_on: None,
+            reg_unstable: Vec::new(),
         }
     }
     pub fn scanning(&self) -> bool {
@@ -612,6 +646,9 @@ pub struct NetView {
     pub ni_err: Option<String>,
     /// The registration rejects of the SIM in now; None = not read yet, or a core without them.
     pub rejects: Option<Vec<Rej>>,
+    /// The registration recovery's switch; None = not read, or a core without it.
+    pub reg_on: Option<bool>,
+    pub reg_unstable: Vec<String>,
 }
 
 pub fn net_view(st: &St, jobs: Option<&Result<Jobs, Fail>>, l: Lang) -> NetView {
@@ -692,10 +729,18 @@ pub fn net_view(st: &St, jobs: Option<&Result<Jobs, Fail>>, l: Lang) -> NetView 
         why: st.stuck.then(|| stuck_reason(l).to_string()),
         ni_err: jobs.and_then(|r| r.as_ref().err()).map(|e| e.text(l)),
         rejects: j.and_then(|j| j.rejects.clone()),
+        reg_on: j.and_then(|j| j.reg_on),
+        reg_unstable: j.map(|j| j.reg_unstable.clone()).unwrap_or_default(),
     }
 }
 
 impl NetView {
+    pub fn reg_shown(&self) -> bool {
+        self.reg_on.is_some()
+    }
+    pub fn reg_is_on(&self) -> bool {
+        self.reg_on == Some(true)
+    }
     pub fn rat(&self, r: &str) -> String {
         rat_name(r)
     }
@@ -737,7 +782,10 @@ async fn fetch_jobs(app: &Shared, who: &Caller, l: Lang) -> Result<Jobs, Fail> {
     );
     let mut j = Jobs::of(&ni?, l);
     j.airplane = ms.ok().and_then(|m| m["operate_mode"].as_str().map(|s| s != "ONLINE"));
-    j.rejects = rj.ok().map(|v| rejects_of(&v, l));
+    if let Ok(v) = rj {
+        j.rejects = Some(rejects_of(&v, l));
+        (j.reg_on, j.reg_unstable) = reg_switch_of(&v);
+    }
     Ok(j)
 }
 

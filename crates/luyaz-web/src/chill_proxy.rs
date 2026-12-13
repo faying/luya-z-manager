@@ -271,6 +271,26 @@ fn strip_token(query: &str) -> String {
         .join("&")
 }
 
+/// `%XX` decoded (bytes, lossy UTF-8); a `%` without two hex digits stays as it is.
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The upstream path and query for `/chill-api…`, or the refusal.
 fn target(path: &str, query: Option<&str>) -> Result<String, Response> {
     let rest = path.strip_prefix(API_PREFIX).unwrap_or("");
@@ -278,9 +298,20 @@ fn target(path: &str, query: Option<&str>) -> Result<String, Response> {
     if rest.split('/').any(|s| s == "..") {
         return Err(text(StatusCode::BAD_REQUEST, "bad path"));
     }
+    // What goes upstream is the path as the URL parser leaves it: it drops `.` and `%2e` segments,
+    // so `/./upgrade` reached mihomo as `/upgrade` past a check on the raw text (ext-1211 H1).
+    // Check and send that same path (encoded `..` is resolved by the parser like a literal one would
+    // be, staying inside mihomo's API); empty segments do not count.
+    let Ok(url) = reqwest::Url::parse(&format!("http://upstream{rest}")) else {
+        return Err(text(StatusCode::BAD_REQUEST, "bad path"));
+    };
+    let rest = url.path().to_owned();
+    let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     // mihomo's /upgrade, /upgrade/ui, /upgrade/geo would pull a new core or panel from GitHub. The
     // core is pinned by sha256 in the kit, so the dashboard may not replace it.
-    if rest == "/upgrade" || rest.starts_with("/upgrade/") {
+    // compared decoded too: whether mihomo's router routes on the raw or the decoded path, a
+    // `%75pgrade` must not be the one spelling that gets through
+    if segs.first().is_some_and(|s| pct_decode(s).eq_ignore_ascii_case("upgrade")) {
         return Err(text(
             StatusCode::FORBIDDEN,
             "updates come from the install kit",
@@ -508,6 +539,31 @@ mod tests {
             target("/chill-api/a/../b", None).err().unwrap().status(),
             StatusCode::BAD_REQUEST
         );
+        // ext-1211 H1: spellings the URL parser turns into /upgrade are refused too, and what is
+        // sent is the parsed path
+        for p in [
+            "/chill-api/upgrade",
+            "/chill-api/./upgrade",
+            "/chill-api/%2e/upgrade",
+            "/chill-api/%2E/upgrade/geo",
+            "/chill-api//upgrade",
+            "/chill-api/./././upgrade/ui",
+            "/chill-api/Upgrade",
+            "/chill-api/%75pgrade",
+            "/chill-api/%55PGRADE/ui",
+            "/chill-api/%2e/%75%70%67%72%61%64%65",
+        ] {
+            assert_eq!(target(p, None).err().map(|r| r.status()), Some(StatusCode::FORBIDDEN), "{p}");
+        }
+        assert_eq!(target("/chill-api/a/%2e%2e/upgrade", None).err().map(|r| r.status()), Some(StatusCode::FORBIDDEN));
+        assert_eq!(target("/chill-api/a/%2E%2e/b", None).ok().unwrap(), "/b", "resolved, still inside the API");
+        assert_eq!(target("/chill-api/./proxies/x", None).ok().unwrap(), "/proxies/x");
+        assert_eq!(target("/chill-api/proxies/%F0%9F%9A%80", None).ok().unwrap(), "/proxies/%F0%9F%9A%80");
+        assert_eq!(target("/chill-api/upgrades", None).ok().unwrap(), "/upgrades", "only the upgrade routes");
+        assert_eq!(pct_decode("%75pgrade"), "upgrade");
+        assert_eq!(pct_decode("a%7"), "a%7", "a cut escape stays");
+        assert_eq!(pct_decode("%zz%"), "%zz%");
+        assert_eq!(pct_decode("%F0%9F%9A%80"), "🚀");
         assert!(ours("/chill-ui") && ours("/chill-ui/") && ours("/chill-api/version"));
         assert!(!ours("/chill-uix") && !ours("/services/chill"));
     }

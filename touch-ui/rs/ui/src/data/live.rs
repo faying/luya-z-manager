@@ -161,6 +161,7 @@ impl Live {
             chill_profile_raw: Some(self.chill.profile_raw().into()),
             chill_profile_effective_raw: Some(self.chill.profile_effective_raw().into()),
             chill_thermal_eco: self.chill.thermal_eco() as i32,
+            chill_paused: Some(self.chill.paused_why()).filter(|w| !w.is_empty()).map(str::to_owned),
             chill_delay_pending: self.chill.delay_pending() as i32,
             chill_home: Some(self.chill.home().clone()),
             chill_pins: self.chill.pins(),
@@ -597,6 +598,7 @@ impl Source for Live {
             NiAct::Scan => self.netinfo.scan(ag),
             NiAct::Auto => self.netinfo.auto(ag),
             NiAct::Register(i) => self.netinfo.register(ag, i),
+            NiAct::RegSwitch(on) => self.netinfo.reg_switch(ag, on),
         }
     }
     fn netinfo_pin(&mut self, id: &str) {

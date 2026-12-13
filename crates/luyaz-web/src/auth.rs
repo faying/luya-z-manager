@@ -100,7 +100,16 @@ impl Sessions {
             .map(|(k, s)| format!("{k} {}\n", s.expires_unix))
             .collect();
         let tmp = f.with_extension("tmp");
-        if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, f)) {
+        // owner-only (ext-1211 P1): the hashes are not the cookies, but nobody else needs the list
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::PermissionsExt;
+            let mut o = std::fs::File::create(&tmp)?;
+            o.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            o.write_all(text.as_bytes())?;
+            std::fs::rename(&tmp, f)
+        };
+        if let Err(e) = write() {
             eprintln!("[auth] {}: {e}; sessions will not outlive a restart", f.display());
         }
     }

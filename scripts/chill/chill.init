@@ -24,7 +24,13 @@ PROG=$DIR/chill.sh
 
 start_service() {
     # 1209X-J1 global safe mode: the owner's switch (or luyaz-recover.sh's boot breaker) says start nothing of ours
-    [ -e /data/luyaz/SAFE ] && return 0
+    # In safe mode the core does not start either, so its boot-time orphan check does not run: put
+    # dnsmasq back here if a hard reset left it pointing at the mihomo that won't start (1212-D2).
+    # One shot; chill.sh re-checks everything and does nothing when DNS is already normal.
+    if [ -e /data/luyaz/SAFE ]; then
+        [ -x "$PROG" ] && "$PROG" restore-dns-if-orphan >/dev/null 2>&1
+        return 0
+    fi
     [ -x "$PROG" ] || return 1
     [ -x "$DIR/bin/mihomo" ] || return 1
 

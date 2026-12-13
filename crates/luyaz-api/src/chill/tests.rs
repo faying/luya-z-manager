@@ -385,6 +385,21 @@ fn exit_plans_as_the_agent_switches() {
             .mode,
         "global"
     );
+    // 全局 from 直连 · AI 不动: the main group goes back to a node, or GLOBAL → it is all direct
+    assert_eq!(
+        exit_plan("global", "DIRECT", &opts, Some("🇹🇼 台湾"), "").unwrap(),
+        ExitPlan {
+            member: Some("🇹🇼 台湾".into()),
+            remember: None,
+            mode: "global"
+        }
+    );
+    assert_eq!(
+        exit_plan("global", "🇯🇵 日本", &opts, None, "")
+            .unwrap()
+            .member,
+        None
+    );
     assert_eq!(exit_wanted(&json!({"state": "x"})).unwrap_err().0, 400);
     assert_eq!(exit_wanted(&json!({"state": "proxy"})).unwrap(), "proxy");
 }

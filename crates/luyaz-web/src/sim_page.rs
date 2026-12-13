@@ -102,6 +102,10 @@ pub struct Info {
     pub iccid: String,
     pub pin_left: String,
     pub puk_left: String,
+    /// `support_dual_sim` = "1": `sim_*` above are slot 1's, whichever slot carries data.
+    pub dual: bool,
+    /// `current_sim_slot` (0 = not reported).
+    pub data_slot: u8,
 }
 
 fn txt(v: &Value) -> String {
@@ -121,6 +125,8 @@ pub fn parse_info(v: &Value) -> Info {
         iccid: txt(&v["sim_iccid"]),
         pin_left: txt(&v["pinnumber"]),
         puk_left: txt(&v["puknumber"]),
+        dual: txt(&v["support_dual_sim"]) == "1",
+        data_slot: txt(&v["current_sim_slot"]).parse().unwrap_or(0),
     }
 }
 
@@ -132,6 +138,19 @@ impl Info {
     fn in_state(&self, states: &[&str]) -> bool {
         let (a, b) = (self.states.to_lowercase(), self.modem.to_lowercase());
         states.iter().any(|s| a == *s || b == *s)
+    }
+    /// The verdict comes from the card's own state (`sim_states`), not only from the
+    /// device-wide `modem_main_state`: only then can it be named as slot 1's.
+    fn card_says(&self) -> bool {
+        let a = self.states.to_lowercase();
+        if a.is_empty() {
+            return false;
+        }
+        if self.pin_locked() || self.puk_locked() {
+            PIN_STATES.contains(&a.as_str()) || PUK_STATES.contains(&a.as_str())
+        } else {
+            true
+        }
     }
     pub fn pin_locked(&self) -> bool {
         self.in_state(&PIN_STATES)
@@ -685,6 +704,30 @@ impl Poll {
                 )
             }
         };
+        // dual-slot unit: `get_sim_info`'s `sim_*` fields (this block, the rows below, the
+        // attempts) are always slot 1's, whichever slot carries data (1212 P0-1). A verdict
+        // from the device-wide modem state alone is not named as any slot's.
+        let data_slot = i.filter(|i| i.dual).map(|i| i.data_slot);
+        let state = match (data_slot, i) {
+            (Some(_), Some(i)) if i.card_says() => match l {
+                Lang::En => format!("Slot 1 · {state}"),
+                Lang::Zh => format!("卡槽 1 · {state}"),
+            },
+            _ => state,
+        };
+        let reason = match (data_slot, i) {
+            (Some(2), Some(_)) => {
+                let warn = l.pick(
+                    "Data is on slot 2. This status and the PIN/PUK attempts are slot 1's; the firmware's PIN interface names no slot and which card it acts on now is not verified, so don't enter a PUK now.",
+                    "上网卡在卡槽 2。这里的状态和 PIN/PUK 次数是卡槽 1 的；固件的 PIN 接口不分卡槽，现在会作用于哪张卡还没实测，这时先别输 PUK。",
+                );
+                Some(match reason {
+                    Some(r) => format!("{r} {warn}"),
+                    None => warn.to_owned(),
+                })
+            }
+            _ => reason,
+        };
         let mut meta: Vec<String> = Vec::new();
         if stale {
             tone = "stale";
@@ -942,8 +985,8 @@ pub fn slots_html(cards: Option<&Value>, l: Lang) -> String {
         "<section id=\"sim-slots\" aria-labelledby=\"sim-slots-t\"><h2 id=\"sim-slots-t\" class=\"nd-group-title\">{}</h2><div class=\"nd-group\">{rows}</div>{acts}<p class=\"nd-aux sim-note\">{}</p></section>",
         esc(l.pick("Slots", "卡槽")),
         esc(l.pick(
-            "Status only for slot 2's card: the firmware has no PIN interface per slot, so PIN and PUK below act on the card above.",
-            "卡槽 2 的卡在这里只显示状态：固件没有按卡槽的 PIN 接口，下面的 PIN、PUK 只对上面那张卡操作。",
+            "Status only for slot 2's card: the firmware has no PIN interface per slot. The status, attempts and PIN/PUK above are read from slot 1's fields.",
+            "卡槽 2 的卡在这里只显示状态：固件没有按卡槽的 PIN 接口。上面的状态、次数和 PIN/PUK 读的是卡槽 1 的字段。",
         )),
     )
 }

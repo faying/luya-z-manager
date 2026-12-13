@@ -62,7 +62,10 @@ fn ubus(o: &str, m: &str, a: &Value) -> Result<Value, String> {
 struct Rig {
     root: std::path::PathBuf,
     log: Log,
-    killed: Arc<Mutex<Vec<u32>>>,
+    /// what kill-bloat did: `term <pid>`, `kill <pid>`, `stop <name>`
+    acts: Arc<Mutex<Vec<String>>>,
+    /// what a stopped or signalled fake daemon does next
+    after: Arc<Mutex<After>>,
     addr: std::net::SocketAddr,
 }
 
@@ -81,8 +84,9 @@ async fn rig_failing(
     fs::create_dir_all(&root).unwrap();
     let log: Log = Arc::default();
     let url = control_server(log.clone(), fail).await;
-    let killed: Arc<Mutex<Vec<u32>>> = Arc::default();
-    let k = killed.clone();
+    let acts: Arc<Mutex<Vec<String>>> = Arc::default();
+    let after: Arc<Mutex<After>> = Arc::default();
+    fake_conf(&root, U60G_CONF);
     let src = Sources {
         ubus: Arc::new(|o, m, a| {
             let r = ubus(o, m, &a);
@@ -91,12 +95,38 @@ async fn rig_failing(
         control: Arc::new(control::Client::new(url, None)),
         ..Sources::none()
     };
+    let (a1, a2, f1, f2) = (acts.clone(), acts.clone(), after.clone(), after.clone());
+    let (proc1, proc2) = (root.join("proc"), root.join("proc"));
     let host = Host {
         at,
-        kill: Arc::new(move |pid| {
-            k.lock().unwrap().push(pid);
+        signal: Arc::new(move |pid, sig| {
+            let word = if sig == libc::SIGKILL { "kill" } else { "term" };
+            a1.lock().unwrap().push(format!("{word} {pid}"));
+            let after = *f1.lock().unwrap();
+            if after != After::Stuck {
+                let _ = fs::remove_dir_all(proc1.join(pid.to_string()));
+            }
             true
         }),
+        stop: Arc::new(move |script, _| {
+            let name = script.file_name().unwrap().to_str().unwrap().to_string();
+            a2.lock().unwrap().push(format!("stop {name}"));
+            let after = *f2.lock().unwrap();
+            if after == After::Stuck {
+                return false;
+            }
+            for d in fs::read_dir(&proc2).unwrap().flatten() {
+                let argv = fs::read_to_string(d.path().join("cmdline")).unwrap_or_default();
+                if argv.split('\0').next() == Some(&format!("/usr/bin/{name}")) {
+                    fs::remove_dir_all(d.path()).unwrap();
+                }
+            }
+            if after == After::Respawn {
+                fake_daemon(&proc2, 900, &name);
+            }
+            true
+        }),
+        settle: Duration::from_millis(300),
     };
     let c = Compat::new(root.to_str().unwrap(), src)
         .with_writes(writes)
@@ -105,7 +135,8 @@ async fn rig_failing(
     Rig {
         root,
         log,
-        killed,
+        acts,
+        after,
         addr,
     }
 }
@@ -219,7 +250,7 @@ async fn the_writes_are_not_served_with_writes_off() {
         );
     }
     assert!(r.log.lock().unwrap().is_empty(), "wrote");
-    assert!(r.killed.lock().unwrap().is_empty(), "killed");
+    assert!(r.acts.lock().unwrap().is_empty(), "killed");
 }
 
 #[tokio::test]
@@ -465,27 +496,121 @@ fn fake_proc(root: &std::path::Path, total: u64, procs: &[(u32, &str, &str, u64,
     }
 }
 
+/// What a fake daemon does once stopped or signalled.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum After {
+    /// goes
+    #[default]
+    Exit,
+    /// goes, and procd starts it again (pid 900)
+    Respawn,
+    /// ignores it (and `stop` fails)
+    Stuck,
+}
+
+/// The CN main device's daemon.conf (16 sync lines).
+const U60_CONF: &str = "####Begin processes to be sync by zte_topsw_daemon ####
+#key  product_type process_name
+sync    ALL        zte_topsw_mc
+sync    ALL        zte_router
+sync    ALL        zte_topsw_data
+sync    ALL        zte_topsw_nwinfo
+sync    ALL        zte_topsw_mdm
+sync    ALL        zte_topsw_sleep_faw
+sync    ALL        zte_topsw_apn
+sync    ALL        zte_topsw_wms
+sync    ALL        zte_topsw_key
+sync    ALL        zte_topsw_led
+sync    ALL        zte_topsw_tr098db
+sync    ALL        zte_dm
+sync    ALL        zte_topsw_fota_result
+sync    ALL        zte_topsw_devui
+sync    ALL        zte_topsw_wlan
+sync    ALL        zte_smart_manage
+####End   processes to be sync by zte_topsw_daemon####
+";
+
+/// The global device's: the same and `zte_topsw_tr069_sub`, which is on the kill list.
+const U60G_CONF: &str = "####Begin processes to be sync by zte_topsw_daemon ####
+sync    ALL        zte_topsw_mc
+sync    ALL        zte_router
+sync    ALL        zte_topsw_data
+sync    ALL        zte_topsw_nwinfo
+sync    ALL        zte_topsw_mdm
+sync    ALL        zte_topsw_sleep_faw
+sync    ALL        zte_topsw_apn
+sync    ALL        zte_topsw_wms
+sync    ALL        zte_topsw_key
+sync    ALL        zte_topsw_led
+sync    ALL        zte_topsw_tr098db
+sync    ALL        zte_dm
+sync    ALL        zte_topsw_fota_result
+sync    ALL        zte_topsw_devui
+sync    ALL        zte_topsw_wlan
+sync    ALL        zte_smart_manage
+sync    ALL        zte_topsw_tr069_sub
+####End   processes to be sync by zte_topsw_daemon####
+";
+
+/// daemon.conf (`""`: none) and the init scripts both devices have for the kill list.
+fn fake_conf(root: &std::path::Path, conf: &str) {
+    let etc = root.join("etc");
+    let _ = fs::remove_file(etc.join("config/zte_topsw_daemon.conf"));
+    fs::create_dir_all(etc.join("config")).unwrap();
+    fs::create_dir_all(etc.join("init.d")).unwrap();
+    if !conf.is_empty() {
+        fs::write(etc.join("config/zte_topsw_daemon.conf"), conf).unwrap();
+    }
+    for n in [
+        "zte-topsw-tunnel",
+        "zte_mqtt_sdk_st",
+        "zte_topsw_tr069_sub",
+        "zte_topsw_diag",
+        "zte_topsw_get_brand",
+        "zte_topsw_jwxk_query",
+        "zte_topsw_nfc",
+        "zte_topsw_samba",
+    ] {
+        fs::write(etc.join("init.d").join(n), "#!/bin/sh /etc/rc.common\n").unwrap();
+    }
+}
+
+/// One more running `name` at `pid` in a fake /proc.
+fn fake_daemon(proc: &std::path::Path, pid: u32, name: &str) {
+    let d = proc.join(pid.to_string());
+    fs::create_dir_all(&d).unwrap();
+    let f: Vec<&str> = std::iter::once("S")
+        .chain(std::iter::repeat_n("0", 21))
+        .collect();
+    fs::write(d.join("stat"), format!("{pid} ({name}) {}", f.join(" "))).unwrap();
+    fs::write(d.join("cmdline"), format!("/usr/bin/{name}\0")).unwrap();
+}
+
+fn acts(r: &Rig) -> Vec<String> {
+    std::mem::take(&mut *r.acts.lock().unwrap())
+}
+
 #[tokio::test]
 async fn kill_bloat_kills_only_the_listed_daemons() {
     let r = rig("bloat", true, None).await;
-    fake_proc(
-        &r.root,
-        1000,
-        &[
-            (10, "/usr/bin/zte_topsw_tr069", "tr069", 5, 100),
-            (11, "/usr/bin/zte_topsw_mc", "zte_topsw_mc", 5, 100),
-            (12, "", "zte_dua", 5, 50),
-            (13, "/data/luyaz/luyaz-web", "luyaz-web", 5, 10),
-        ],
-    );
+    let procs = [
+        (10, "/usr/bin/zte_topsw_tr069", "tr069", 5, 100),
+        (11, "/usr/bin/zte_topsw_mc", "zte_topsw_mc", 5, 100),
+        (12, "", "zte_dua", 5, 50),
+        (13, "/data/luyaz/luyaz-web", "luyaz-web", 5, 10),
+        (14, "/usr/bin/zte_topsw_nfc", "zte_topsw_nfc", 5, 25),
+    ];
+    fake_proc(&r.root, 1000, &procs);
     let (st, b) = call(r.addr, "POST", "/api/system/kill-bloat", r#"{"all":true}"#).await;
     assert_eq!(st, 200, "{b}");
-    let mut killed = r.killed.lock().unwrap().clone();
-    killed.sort();
-    assert_eq!(killed, vec![10, 12]);
-    assert_eq!(b["data"]["freed_rss_kb"], 600);
-    // asked by pid: a sync-barrier daemon and an unknown pid are never signalled
-    r.killed.lock().unwrap().clear();
+    // no init script: SIGTERM; one: stopped through it
+    let mut done = acts(&r);
+    done.sort();
+    assert_eq!(done, ["stop zte_topsw_nfc", "term 10", "term 12"]);
+    assert_eq!(b["data"]["freed_rss_kb"], 700);
+    assert_eq!(b["data"]["skipped"], json!([]));
+    // asked by pid: a sync-barrier daemon and an unknown pid are never touched
+    fake_proc(&r.root, 1000, &procs);
     let (_, b) = call(
         r.addr,
         "POST",
@@ -493,10 +618,11 @@ async fn kill_bloat_kills_only_the_listed_daemons() {
         r#"{"pids":[11,13,99,10]}"#,
     )
     .await;
-    assert_eq!(*r.killed.lock().unwrap(), vec![10]);
+    assert_eq!(acts(&r), ["term 10"]);
     assert_eq!(
         b["data"]["skipped"],
-        json!([{"pid": 11, "name": "zte_topsw_mc"}, {"pid": 13, "name": "luyaz-web"}])
+        json!([{"pid": 11, "name": "zte_topsw_mc", "reason": "not_listed"},
+            {"pid": 13, "name": "luyaz-web", "reason": "not_listed"}])
     );
     for body in ["{}", r#"{"pids":[]}"#, "x"] {
         let (st, _) = call(r.addr, "POST", "/api/system/kill-bloat", body).await;
@@ -504,11 +630,129 @@ async fn kill_bloat_kills_only_the_listed_daemons() {
     }
 }
 
+#[tokio::test]
+async fn a_daemon_the_boot_gate_waits_for_on_this_device_is_never_stopped() {
+    let r = rig("bloat-gate", true, None).await;
+    let procs = [
+        (
+            20,
+            "/usr/bin/zte_topsw_tr069_sub",
+            "zte_topsw_tr069_",
+            5,
+            100,
+        ),
+        (21, "/usr/bin/zte_topsw_samba", "zte_topsw_samba", 5, 100),
+    ];
+    // the global device lists tr069_sub in daemon.conf: protected, and no kill button for it
+    fake_proc(&r.root, 1000, &procs);
+    let (_, top) = call(r.addr, "GET", "/api/system/top", "").await;
+    let row = |name: &str| {
+        top["data"]["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap()["is_bloat"]
+            .clone()
+    };
+    assert_eq!(row("zte_topsw_tr069_sub"), json!(false));
+    assert_eq!(row("zte_topsw_samba"), json!(true));
+    let (_, b) = call(r.addr, "POST", "/api/system/kill-bloat", r#"{"all":true}"#).await;
+    assert_eq!(acts(&r), ["stop zte_topsw_samba"]);
+    assert_eq!(
+        b["data"]["skipped"],
+        json!([{"pid": 20, "name": "zte_topsw_tr069_sub", "reason": "protected"}])
+    );
+    // the main device does not: stopped through its init script
+    fake_conf(&r.root, U60_CONF);
+    fake_proc(&r.root, 1000, &procs);
+    let (_, b) = call(r.addr, "POST", "/api/system/kill-bloat", r#"{"all":true}"#).await;
+    let mut done = acts(&r);
+    done.sort();
+    assert_eq!(done, ["stop zte_topsw_samba", "stop zte_topsw_tr069_sub"]);
+    assert_eq!(b["data"]["killed"].as_array().unwrap().len(), 2, "{b}");
+    // daemon.conf unreadable: refused whole, nothing touched, nothing offered
+    fake_conf(&r.root, "");
+    fake_proc(&r.root, 1000, &procs);
+    let (st, b) = call(r.addr, "POST", "/api/system/kill-bloat", r#"{"all":true}"#).await;
+    assert_eq!(st, 503, "{b}");
+    assert!(acts(&r).is_empty());
+    let (_, top) = call(r.addr, "GET", "/api/system/top", "").await;
+    assert_eq!(top["data"]["bloat_count"], 0, "{top}");
+}
+
+#[tokio::test]
+async fn kill_bloat_reports_a_daemon_that_came_back_or_stayed_as_not_killed() {
+    let r = rig("bloat-back", true, None).await;
+    let procs = [
+        (30, "/usr/bin/zte_topsw_nfc", "zte_topsw_nfc", 5, 100),
+        (31, "", "zte_dua", 5, 50),
+    ];
+    // procd started it again under a new pid
+    *r.after.lock().unwrap() = After::Respawn;
+    fake_proc(&r.root, 1000, &procs[..1]);
+    let (_, b) = call(r.addr, "POST", "/api/system/kill-bloat", r#"{"all":true}"#).await;
+    assert_eq!(b["data"]["killed"], json!([]), "{b}");
+    assert_eq!(
+        b["data"]["skipped"],
+        json!([{"pid": 30, "name": "zte_topsw_nfc", "reason": "restarted"}])
+    );
+    assert_eq!(b["data"]["freed_rss_kb"], 0);
+    // the init script fails and SIGTERM is ignored: SIGKILL halfway, still there at the end
+    *r.after.lock().unwrap() = After::Stuck;
+    fake_proc(&r.root, 1000, &procs);
+    acts(&r);
+    let (_, b) = call(r.addr, "POST", "/api/system/kill-bloat", r#"{"all":true}"#).await;
+    let mut done = acts(&r);
+    done.sort();
+    assert_eq!(
+        done,
+        [
+            "kill 30",
+            "kill 31",
+            "stop zte_topsw_nfc",
+            "term 30",
+            "term 31"
+        ]
+    );
+    let reasons: Vec<&str> = b["data"]["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(reasons, ["still_running", "still_running"], "{b}");
+}
+
+#[tokio::test]
+async fn kill_bloat_by_pid_does_not_take_a_second_instance_for_a_respawn() {
+    let r = rig("bloat-two", true, None).await;
+    // two tunnels; the init script stops both, only the one asked for is reported
+    fake_proc(
+        &r.root,
+        1000,
+        &[
+            (40, "/usr/bin/zte-topsw-tunnel", "zte-topsw-tunne", 5, 10),
+            (41, "/usr/bin/zte-topsw-tunnel", "zte-topsw-tunne", 5, 10),
+        ],
+    );
+    let (_, b) = call(r.addr, "POST", "/api/system/kill-bloat", r#"{"pids":[40]}"#).await;
+    assert_eq!(
+        b["data"]["killed"],
+        json!([{"pid": 40, "name": "zte-topsw-tunnel"}]),
+        "{b}"
+    );
+    assert_eq!(b["data"]["skipped"], json!([]));
+}
+
 #[test]
-fn the_bloat_list_never_names_a_sync_barrier_daemon() {
-    for d in procs::BLOAT {
-        assert!(!procs::SYNC_BARRIER.contains(d), "{d} is in daemon.conf");
-    }
+fn daemon_conf_names_only_the_sync_lines() {
+    let n = procs::sync_names(U60G_CONF).unwrap();
+    assert_eq!(n.len(), 17);
+    assert!(n.contains("zte_topsw_tr069_sub") && n.contains("zte_dm"));
+    assert!(!n.contains("product_type"));
+    assert_eq!(procs::sync_names(U60_CONF).unwrap().len(), 16);
+    assert!(procs::sync_names("# nothing\n\n").is_none());
 }
 
 #[tokio::test]
@@ -601,23 +845,52 @@ async fn the_at_routes_use_u60ds_port_and_the_agents_shapes() {
     assert_eq!(interrupts, vec![json!("web"), json!("screen")]);
     while sent.try_recv().is_ok() {}
     // a +CFUN= set is refused before the port (owner 10-13), the test form is not a set
-    for body in [r#"{"command":"AT+CFUN=0"}"#, r#"{"command":"at+cfun = 4"}"#, r#"{"command":"AT+CF;UN=1,1"}"#] {
+    for body in [
+        r#"{"command":"AT+CFUN=0"}"#,
+        r#"{"command":"at+cfun = 4"}"#,
+        r#"{"command":"AT+CF;UN=1,1"}"#,
+    ] {
         let (st, b) = call(r.addr, "POST", "/api/at/send", body).await;
         assert_eq!(st, 403, "{body}: {b}");
     }
-    assert!(sent.recv_timeout(Duration::from_millis(300)).is_err(), "nothing reached the port");
+    assert!(
+        sent.recv_timeout(Duration::from_millis(300)).is_err(),
+        "nothing reached the port"
+    );
     for c in ["AT+CFUN?", "AT+CFUN=?", "ATI"] {
         assert!(!super::device_admin::phone::radio_set(c), "{c}");
     }
     // calls are refused too (A2); `AT&D2` sanitizes to `ATD2`, a dial: refused on purpose
     // basic commands chain (V.250): a dial after another one is still a dial
-    for c in ["ATD10086;", "atd 112", "ata", "AT+CHUP", "AT&D2", "ATE0D10086", "atz d112", "ATE0&D2"] {
+    for c in [
+        "ATD10086;",
+        "atd 112",
+        "ata",
+        "AT+CHUP",
+        "AT&D2",
+        "ATE0D10086",
+        "atz d112",
+        "ATE0&D2",
+    ] {
         let body = json!({ "command": c }).to_string();
         let (st, b) = call(r.addr, "POST", "/api/at/send", &body).await;
         assert_eq!(st, 403, "{c}: {b}");
     }
-    assert!(sent.recv_timeout(Duration::from_millis(300)).is_err(), "nothing reached the port");
-    for c in ["AT+CHUP=?", "ATI", "AT+CSQ", "AT+CLCC", "AT&F", "ATE0", "AT+CGDCONT?", "AT^SYSINFO", "AT#ADC"] {
+    assert!(
+        sent.recv_timeout(Duration::from_millis(300)).is_err(),
+        "nothing reached the port"
+    );
+    for c in [
+        "AT+CHUP=?",
+        "ATI",
+        "AT+CSQ",
+        "AT+CLCC",
+        "AT&F",
+        "ATE0",
+        "AT+CGDCONT?",
+        "AT^SYSINFO",
+        "AT#ADC",
+    ] {
         assert!(!super::device_admin::phone::call_control(c), "{c}");
     }
     // USSD: the +CUSD after the OK, decoded (UCS-2)
@@ -765,5 +1038,5 @@ async fn a_scheduled_job_never_reaches_the_dangerous_routes() {
         "{:?}",
         r.log.lock().unwrap()
     );
-    assert!(r.killed.lock().unwrap().is_empty());
+    assert!(r.acts.lock().unwrap().is_empty());
 }

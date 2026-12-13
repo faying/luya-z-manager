@@ -229,6 +229,66 @@ pub fn launch_argv(l: &Launch) -> Vec<String> {
     v
 }
 
+/// A dark screen's poll() never waits less than this (ext-1211 P0-1): every LVGL timer that could
+/// be due dark is paused or slowed, so a 0 from `lv_timer_handler` is a one-off; the floor keeps a
+/// timer that misbehaves from turning into a busy loop behind a black panel (≤ 50 passes a second).
+pub const DARK_MIN_WAIT_MS: u32 = 20;
+/// Lit: at most a second between passes (the clock, the 1 s refresh).
+pub const LIT_MAX_WAIT_MS: u32 = 1000;
+
+/// The main loop's poll() timeout: LVGL's next timer (`u32::MAX` = none ready), at most a second lit;
+/// dark between [`DARK_MIN_WAIT_MS`] and `dark_max` (the dark refresh).
+pub fn loop_wait_ms(dark: bool, lvgl_idle: u32, dark_max: u32) -> i32 {
+    let ms = if dark {
+        lvgl_idle.clamp(DARK_MIN_WAIT_MS, dark_max.max(DARK_MIN_WAIT_MS))
+    } else {
+        lvgl_idle.min(LIT_MAX_WAIT_MS)
+    };
+    ms.min(i32::MAX as u32) as i32
+}
+
+/// What one poll() in the main loop saw: `input` = touch or key has data (POLLIN on one of the first
+/// `input_n` fds); `error` = some fd reported only an error/hang-up (no POLLIN) and would make the
+/// next poll() return at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollWoke {
+    pub input: bool,
+    pub error: bool,
+}
+
+pub fn poll_woke(r: i32, revents: &[i16], input_n: usize) -> PollWoke {
+    if r <= 0 {
+        return PollWoke::default();
+    }
+    let bad = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+    PollWoke {
+        input: revents.iter().take(input_n).any(|&e| e & libc::POLLIN != 0),
+        error: revents.iter().any(|&e| e & bad != 0 && e & libc::POLLIN == 0),
+    }
+}
+
+/// One pass on a dark screen (ext-1211 P0-1), from what the last pass did and what woke this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DarkStep {
+    /// nothing to do: poll() again
+    Sleep,
+    /// a touch or the key woke it: run only the input readers (touch read, key poll) on the next
+    /// pass; refresh() and drawing stay asleep until the input lights the screen
+    Drain,
+    /// the input was read and the screen stayed dark: pause the readers again, then poll()
+    Repause,
+}
+
+/// `draining`: the last pass ran the readers for a dark wake; `input`: poll() saw touch or the key.
+/// A screen the input lit is not dark any more and never gets here (the lit/dark switch wakes it all).
+pub fn dark_step(draining: bool, input: bool) -> DarkStep {
+    match (draining, input) {
+        (true, _) => DarkStep::Repause,
+        (false, true) => DarkStep::Drain,
+        (false, false) => DarkStep::Sleep,
+    }
+}
+
 /// The main loop's wait for the first frame (dark until then, issue #11), one pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FirstFrame {
@@ -891,6 +951,68 @@ mod tests {
         assert_eq!(first_frame(true, true), FirstFrame::Release);
         assert_eq!(first_frame(true, false), FirstFrame::Release, "pushed: a release is harmless when the hold already ended");
         assert_eq!(first_frame(false, false), FirstFrame::Done, "a key or the timeout ended it");
+    }
+
+    /// ext-1211 P0-1 (the blanked-screen busy loop another U60 panel had): a dark screen never polls
+    /// with 0, never sleeps past the dark refresh; lit keeps LVGL's own deadline up to a second.
+    #[test]
+    fn loop_wait_dark_never_spins() {
+        const NONE: u32 = u32::MAX; // LV_NO_TIMER_READY
+        for (dark, idle, max, want) in [
+            (true, 0, 5000, DARK_MIN_WAIT_MS as i32),
+            (true, 1, 5000, DARK_MIN_WAIT_MS as i32),
+            (true, 19, 5000, DARK_MIN_WAIT_MS as i32),
+            (true, 20, 5000, 20),
+            (true, 800, 5000, 800),
+            (true, 4999, 5000, 4999),
+            (true, 5000, 5000, 5000),
+            (true, 9999, 5000, 5000),
+            (true, NONE, 5000, 5000),
+            (true, 0, 0, DARK_MIN_WAIT_MS as i32), // a nonsense dark refresh still never spins
+            (false, 0, 5000, 0),                   // lit: a due timer runs at once (drawing, touch)
+            (false, 8, 5000, 8),
+            (false, 1500, 5000, 1000),
+            (false, NONE, 5000, 1000),
+        ] {
+            assert_eq!(loop_wait_ms(dark, idle, max), want, "dark {dark} idle {idle} max {max}");
+        }
+    }
+
+    #[test]
+    fn poll_error_is_not_input_and_never_spins() {
+        use libc::{POLLERR, POLLHUP, POLLIN, POLLNVAL};
+        assert_eq!(poll_woke(0, &[0, 0, 0], 2), PollWoke::default(), "timeout");
+        assert_eq!(poll_woke(-1, &[POLLIN, 0], 2), PollWoke::default(), "EINTR");
+        assert_eq!(poll_woke(1, &[POLLIN, 0, 0], 2), PollWoke { input: true, error: false });
+        assert_eq!(poll_woke(1, &[0, 0, POLLIN], 2), PollWoke { input: false, error: false }, "core data: pump drains it");
+        assert_eq!(poll_woke(1, &[POLLERR, 0], 2), PollWoke { input: false, error: true }, "touch gone");
+        assert_eq!(poll_woke(1, &[0, POLLNVAL], 2), PollWoke { input: false, error: true });
+        assert_eq!(poll_woke(1, &[0, 0, POLLHUP], 2), PollWoke { input: false, error: true }, "core socket hung up");
+        assert_eq!(poll_woke(2, &[POLLIN | POLLHUP, 0], 2), PollWoke { input: true, error: false }, "data first, the read sees the end");
+    }
+
+    /// A touch (a palm, a pocket) or the key on a dark screen runs only the readers for one pass,
+    /// then pauses them again: never a refresh per touch report.
+    #[test]
+    fn dark_input_drains_then_repauses() {
+        assert_eq!(dark_step(false, false), DarkStep::Sleep);
+        assert_eq!(dark_step(false, true), DarkStep::Drain);
+        assert_eq!(dark_step(true, false), DarkStep::Repause, "the readers ran: pause them before sleeping");
+        assert_eq!(dark_step(true, true), DarkStep::Repause, "the flag is from the last pass; this poll has not run yet");
+        // a stream of touch reports: drain, repause, drain, repause … each report costs one reader pass
+        let mut draining = false;
+        let mut drains = 0;
+        for _ in 0..10 {
+            match dark_step(draining, true) {
+                DarkStep::Drain => {
+                    drains += 1;
+                    draining = true;
+                }
+                DarkStep::Repause => draining = false,
+                DarkStep::Sleep => unreachable!(),
+            }
+        }
+        assert_eq!(drains, 5);
     }
 
     #[test]

@@ -1202,7 +1202,7 @@ pub async fn agent_roam_set(State(app): State<Shared>, req: axum::extract::Reque
 }
 
 /// The fields of one of this page's plain forms (digits and letters only: no decoding needed).
-async fn fields(req: axum::extract::Request) -> Option<HashMap<String, String>> {
+pub(crate) async fn fields(req: axum::extract::Request) -> Option<HashMap<String, String>> {
     let b = axum::body::to_bytes(req.into_body(), 4096).await.ok()?;
     Some(
         std::str::from_utf8(&b)

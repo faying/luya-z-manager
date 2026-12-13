@@ -50,7 +50,7 @@ X
     export DOC_UBUS=$T/bin/ubus DOC_UCI=$T/bin/uci DOC_PS=$T/bin/ps DOC_WGET=$T/bin/wget DOC_RC=$T/rc \
         DOC_INITD=$T/initd DOC_UPTIME=$T/uptime DOC_HEARTBEAT=$T/hb DOC_MARKER=$T/marker DOC_ALERTS=$T/alerts DOC_REGRESS_SMS_OFF=$T/regress-sms-off DOC_SAFE=$T/safe \
         DOC_CRASH=$T/crash DOC_UID_STATE=$T/uid DOC_OVERLAY_RCD=$T/rcd DOC_HOSTS=$T/hosts DOC_CLOUD_DIR=$T/cloud DOC_CACHE_DIR=$T/cache DOC_FOTA_BUSY=$T/fota-busy DOC_DAEMON_CONF=$T/daemon.conf DOC_DATA=/ DOC_PROC=$T/proc \
-        DOC_DATE=$T/bin/date DOC_DF=$T/bin/df DOC_UID_WANT=$T/uid.want DOC_CLOCK_OK=$T/clock-ok DOC_WALL_LAST=$T/wall.last \
+        DOC_DATE=$T/bin/date DOC_DF=$T/bin/df DOC_UID_WANT=$T/uid.want DOC_UI_BEAT=$T/ui.beat DOC_CLOCK_OK=$T/clock-ok DOC_WALL_LAST=$T/wall.last \
         DOC_FP=$T/fp DOC_FP_CHANGED=$T/fp-changed DOC_TS_TUNING=$T/tuning.env DOC_DEVICE_ID=$T/devid \
         DOC_ESIM_DIR=$T/esim
     export DOC_CHILL_TEMPLATE=$T/tpl DOC_CHILL_ENV=$T/chill.env DOC_LAN_V6_FLAG=$T/lan-ipv6-off DOC_LAN_V6_SYS=$T/lanv6

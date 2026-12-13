@@ -367,12 +367,28 @@ pub fn fall_back(h: &dyn RadioHost, _lk: &WifiLock, htmode: &str, now: u64) -> R
     Ok((ov, up))
 }
 
-/// Put the override back.
-pub fn restore(h: &dyn RadioHost, _lk: &WifiLock, ov: &Override, reload: bool) -> Result<bool, String> {
+/// Put the override back, but only over what the fallback wrote (1212-A2): channel
+/// [`FALLBACK_CHANNEL`] at `htmode_80(ov.htmode)`. Anything else in uci means somebody set the
+/// 5 GHz channel or width since (the owner from the web or the touch screen, a radio-mode
+/// change): that stays, and `Ok(None)` says so (the override is spent). `Ok(Some(up))` = written.
+pub fn restore(h: &dyn RadioHost, _lk: &WifiLock, ov: &Override, reload: bool) -> Result<Option<bool>, String> {
+    if !still_ours(h, ov)? {
+        return Ok(None);
+    }
     if let Some(e) = h.write_radio(&ov.channel, &ov.htmode, reload)? {
         eprintln!("[wifi-dfs] restore reload: {e}");
     }
-    Ok(!reload || wait_up(crate::ON_DEADLINE))
+    Ok(Some(!reload || wait_up(crate::ON_DEADLINE)))
+}
+
+/// uci still holds the fallback's own values (read under the Wi-Fi lock). The fallback wrote
+/// `htmode_80` of the htmode `step` saw; `ov.htmode` is the same uci value read again under the
+/// lock, so a difference means it was changed in between, which also counts as somebody's.
+/// An unreadable key is an error (the next look tries again), not a change.
+fn still_ours(h: &dyn RadioHost, ov: &Override) -> Result<bool, String> {
+    let channel = h.uci_get(CHANNEL_KEY).ok_or("wifi1.channel unreadable")?;
+    let htmode = h.uci_get(HTMODE_KEY).ok_or("wifi1.htmode unreadable")?;
+    Ok(channel == FALLBACK_CHANNEL && htmode == htmode_80(&ov.htmode))
 }
 
 fn wait_up(deadline: Duration) -> bool {

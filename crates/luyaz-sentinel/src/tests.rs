@@ -1650,6 +1650,50 @@ fn the_sentinel_hands_its_duties_to_the_core() {
 }
 
 #[test]
+fn a_ui_that_stops_looping_is_recorded_once_and_never_stopped() {
+    const BEAT: &str = "/tmp/luyaz/ui.beat";
+    let (mut w, mut d) = (wk(), Dev::new());
+    let beat = |d: &mut Dev, pid: i32, ms: i64| {
+        d.files.insert(BEAT.into(), format!("{pid:>10} {ms:>19}\n"));
+    };
+    d.cmdlines.insert(40, "/data/luyaz/ui/luyaz-ui".into());
+    // moving: the beat a few seconds old (dark: up to 5 s)
+    d.mono = 1000;
+    beat(&mut d, 40, 995_000);
+    w.ui_beat_round(&mut d);
+    assert!(d.logs.is_empty(), "{:?}", d.logs);
+    // 30 s still: one line, with the threads; nothing stopped, no alert, no other change
+    d.mono = 1025;
+    w.ui_beat_round(&mut d);
+    d.mono = 1085;
+    w.ui_beat_round(&mut d);
+    assert_eq!(d.logs.len(), 1, "{:?}", d.logs);
+    assert!(
+        d.logs[0].starts_with("luyaz-ui pid 40: main loop has not moved for 30 s (recorded only")
+    );
+    assert_eq!((d.changes, d.alerts.len()), (0, 0));
+    // moving again: said once
+    beat(&mut d, 40, 1_100_000);
+    d.mono = 1101;
+    w.ui_beat_round(&mut d);
+    w.ui_beat_round(&mut d);
+    assert_eq!(d.logs.len(), 2);
+    assert_eq!(
+        d.logs[1],
+        "luyaz-ui pid 40: main loop moving again after about 105 s"
+    );
+    // the beat's pid is no luyaz-ui (exited, pid reused) or the file is from an older UI: nothing
+    d.mono = 2000;
+    beat(&mut d, 41, 1_100_000);
+    w.ui_beat_round(&mut d);
+    d.files.insert(BEAT.into(), "garbage".into());
+    w.ui_beat_round(&mut d);
+    d.files.remove(BEAT);
+    w.ui_beat_round(&mut d);
+    assert_eq!(d.logs.len(), 2, "{:?}", d.logs);
+}
+
+#[test]
 fn power_off_charging_keeps_the_worker_idle() {
     let (mut w, mut d) = (wk(), Dev::new());
     d.charging = true;
@@ -2441,6 +2485,60 @@ fn core_down_ten_minutes_by_no_answer_or_a_bad_answer() {
             "{h:?}: core-down covers the stall"
         );
     }
+}
+
+/// 1212-L2: in global safe mode the inits start no core on purpose. The sentinel says so once
+/// (texting it itself, since the core is down), and opens no core-down and restarts nothing.
+#[test]
+fn safe_mode_is_said_once_and_the_core_is_left_down() {
+    const SAFE: &str = "/data/luyaz/SAFE";
+    let mark = "2026-12-12 09:00:00 连续 3 次开机不到 10 分钟就又重启（不是计划的）\n";
+    let mut w = wk();
+    let mut d = Dev::new();
+    d.up = 1000;
+    d.files.insert(SAFE.into(), mark.into());
+    d.mtimes.insert(SAFE.into(), 1_765_530_000);
+    let down = Some(Health::Down("refused".into()));
+    minutes(&mut w, &mut d, 90, down.clone(), false);
+    let said = ids(&d, "safe-mode");
+    assert_eq!(said.len(), 1, "once: {said:?}");
+    let id = said[0].split(' ').next().unwrap();
+    assert!(luyaz_alerts::valid_event_id(id), "{id}");
+    assert!(
+        d.texts[0].starts_with("2026-12-12 09:00:00 连续 3 次"),
+        "{:?}",
+        d.texts
+    );
+    assert!(
+        ids(&d, "regress-core-down").is_empty(),
+        "no core-down in SAFE"
+    );
+    assert!(d.core_restarts.is_empty(), "no restart in SAFE");
+    assert!(d.sms_rounds > 0, "the sentinel texts it: the core is down");
+    // a sentinel restart, or the next boot with the same mark: the same id (add_once keeps one)
+    let mut w2 = wk();
+    minutes(&mut w2, &mut d, 2, down.clone(), false);
+    let again = ids(&d, "safe-mode");
+    assert!(again.iter().all(|s| s.starts_with(id)), "{again:?}");
+    // the owner leaves SAFE and the core stays down: core-down and the restart as always
+    d.files.remove(SAFE);
+    minutes(&mut w2, &mut d, 12, down, false);
+    assert_eq!(ids(&d, "regress-core-down").len(), 1);
+    assert_eq!(d.core_restarts.len(), 1);
+}
+
+#[test]
+fn a_new_safe_mark_is_a_new_event() {
+    use crate::worker::safe_event_id;
+    let a = safe_event_id("2026-12-12 09:00:00 x", Some(100));
+    assert_eq!(a, safe_event_id("2026-12-12 09:00:00 x\n", Some(100)));
+    assert_ne!(a, safe_event_id("2026-12-13 09:00:00 x", Some(100)));
+    assert_ne!(a, safe_event_id("2026-12-12 09:00:00 x", Some(200)));
+    assert!(luyaz_alerts::valid_event_id(&safe_event_id("", None)));
+    assert!(luyaz_alerts::valid_event_id(&safe_event_id(
+        "y",
+        Some(i64::MAX)
+    )));
 }
 
 /// 10-26: procd gave up on a crash-looping core and nothing brought it back for 50 min.

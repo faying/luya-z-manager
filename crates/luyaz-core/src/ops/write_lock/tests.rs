@@ -179,3 +179,60 @@ async fn wait_forever_gets_it_after_the_other_writer_lets_go() {
     TEST.with(|t| *t.borrow_mut() = None);
     let _ = std::fs::remove_file(&p);
 }
+
+/// 1212-A1：等锁期间栅栏翻了（发起这次写的事务被取消），拿到锁也不写；栅栏一直放行时照常写。
+/// 执行者任务里没有调用方的 task-local，栅栏要在交出去之前取出来（这条同时验这个）。
+#[tokio::test(flavor = "current_thread")]
+async fn a_fence_that_turns_while_waiting_stops_the_write_after_the_lock() {
+    use std::sync::atomic::AtomicBool;
+    let p = lock_path();
+    let other = hold(&p);
+    let (e, _m) = exec().await;
+    let n = Arc::new(AtomicU32::new(0));
+    let live = Arc::new(AtomicBool::new(true));
+    let fence: Fence = {
+        let live = live.clone();
+        Arc::new(move || live.load(Ordering::SeqCst))
+    };
+    let waiting = tokio::spawn({
+        let (e, n, p, fence) = (e.clone(), n.clone(), p.clone(), fence.clone());
+        async move {
+            fenced(
+                fence,
+                run_path(
+                    &e,
+                    Some(p.to_str().unwrap().into()),
+                    Duration::from_secs(5),
+                    job(&n),
+                ),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    live.store(false, Ordering::SeqCst);
+    drop(other);
+    let got = waiting.await.unwrap();
+    assert_eq!(got, Err(Refused::Superseded));
+    assert_eq!(got.unwrap_err().class(), "superseded");
+    assert_eq!(n.load(Ordering::SeqCst), 0, "nothing written");
+    // 栅栏放行：照常写（控制队列那条路也带栅栏）
+    live.store(true, Ordering::SeqCst);
+    let ok = fenced(
+        fence.clone(),
+        run_path(&e, Some(p.to_str().unwrap().into()), Duration::from_secs(1), job(&n)),
+    )
+    .await;
+    assert_eq!(ok, Ok(()));
+    live.store(false, Ordering::SeqCst);
+    let ctl = fenced(
+        fence,
+        run_control_path(&e, Some(p.to_str().unwrap().into()), Duration::from_secs(1), job(&n)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ctl, Err(Refused::Superseded));
+    assert_eq!(n.load(Ordering::SeqCst), 1);
+    // 没有栅栏 = 放行
+    assert!(fence_holds());
+}

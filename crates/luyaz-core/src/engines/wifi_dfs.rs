@@ -255,7 +255,16 @@ fn act(a: Action, now: u64) {
             }
         },
         Action::Restore { ov, reload } => match dfs::restore(&host, &lk, &ov, reload) {
-            Ok(up) => {
+            Ok(None) => {
+                // the 5 GHz channel or width was set by somebody since the fallback: keep it
+                eprintln!("[wifi-dfs] not restoring {ov:?}: wifi1 was changed since the fallback");
+                if let Ok(mut s) = state().lock() {
+                    s.guard.restored();
+                    save(&s.guard);
+                }
+                note("kept", now);
+            }
+            Ok(Some(up)) => {
                 eprintln!("[wifi-dfs] restored {ov:?} (reload {reload}, up {up})");
                 if let Ok(mut s) = state().lock() {
                     s.guard.restored();

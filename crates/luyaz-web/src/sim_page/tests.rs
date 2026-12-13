@@ -293,3 +293,36 @@ fn reread_words_say_each_answer() {
     assert!(reread_words(2, Ok((502, &json!({"error": "reset_failed"}))), Lang::Zh).contains("没有回应"));
     assert!(reread_words(2, Ok((404, &json!({"error": "single_slot"}))), Lang::Zh).contains("不能"));
 }
+
+/// 1212 P0-1: on a dual-slot unit `sim_*` is slot 1's whatever slot carries data, so the status
+/// says so; with data on slot 2 it warns that the unslotted PIN interface's target is unverified.
+/// Keyed on the raw `get_sim_info` the page reads (`support_dual_sim`, `current_sim_slot`).
+#[test]
+fn a_dual_slot_unit_says_whose_status_it_shows() {
+    use serde_json::json;
+    let mut p = Poll::new(Caller { token: None, peer: None, sid: None }, Lang::Zh);
+    let status = |p: &Poll| p.leaves().into_iter().find(|(k, _)| k == "sim-status").unwrap().1;
+    let info = |v: serde_json::Value| Some(parse_info(&v));
+    // single-slot unit: unchanged
+    p.info = info(json!({"sim_states": "sim ready", "pin_status": "0", "support_dual_sim": "0", "current_sim_slot": "1"}));
+    assert!(!status(&p).contains("卡槽"), "{}", status(&p));
+    // dual, data on slot 1: labelled, no warning
+    p.info = info(json!({"sim_states": "sim ready", "pin_status": "0", "support_dual_sim": "1", "current_sim_slot": "1"}));
+    let s = status(&p);
+    assert!(s.contains("卡槽 1 · SIM 已就绪") && !s.contains("先别输 PUK"), "{s}");
+    // dual, data on slot 2: labelled and warned
+    p.info = info(json!({"sim_states": "sim ready", "pin_status": "0", "support_dual_sim": "1", "current_sim_slot": "2"}));
+    assert!(status(&p).contains("上网卡在卡槽 2") && status(&p).contains("先别输 PUK"));
+    // slot 1's own state is a PUK lock: named, and warned next to the lock's own reason
+    p.info = info(json!({"sim_states": "wait puk", "puknumber": "9", "support_dual_sim": "1", "current_sim_slot": "2"}));
+    let s = status(&p);
+    assert!(s.contains("卡槽 1 · SIM 被 PUK 锁定") && s.contains("SIM 要 PUK 才能用") && s.contains("先别输 PUK"), "{s}");
+    // a lock said only by the device-wide modem state is not named as slot 1's (still warned)
+    p.info = info(json!({"sim_states": "sim ready", "modem_main_state": "modem_waitpin", "support_dual_sim": "1", "current_sim_slot": "2"}));
+    let s = status(&p);
+    assert!(s.contains("SIM 被 PIN 锁定") && !s.contains("卡槽 1 ·") && s.contains("先别输 PUK"), "{s}");
+    p.l = Lang::En;
+    p.info = info(json!({"sim_states": "wait puk", "support_dual_sim": "1", "current_sim_slot": "2"}));
+    let s = status(&p);
+    assert!(s.contains("Slot 1 · SIM locked by PUK") && s.contains("Data is on slot 2"), "{s}");
+}

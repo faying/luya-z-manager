@@ -1256,6 +1256,11 @@ async fn chill_exit_write(
             }
         }
     }
+    if plan.mode == "global"
+        && let Err(e) = crate::ops::chill::point_global(&client, &c.src.mihomo, &secret).await
+    {
+        return reply(502, json!({"ok": false, "error": e}));
+    }
     let mode = plan.mode;
     match auth(
         client
@@ -1268,6 +1273,7 @@ async fn chill_exit_write(
     {
         Ok(r) if r.status().as_u16() < 400 => {
             let _ = atomic_write(&c.path(ch::CHILL_MODE_FILE), format!("{mode}\n").as_bytes());
+            crate::ops::chill::mode_sync_soon();
             // a scenario restore putting the exit back is not a change by hand (the listener is
             // loopback only, so the header comes from the agent or u60d's own engine)
             if !headers.contains_key(luyaz_api::headers::RESTORE_HEADER) {

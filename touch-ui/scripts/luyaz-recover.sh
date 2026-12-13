@@ -450,6 +450,18 @@ safe_reason_exempt() {
     return 1
 }
 
+# 1212-D2③/D12: close CHILL's AI gate first thing every boot (its block file lives in /tmp). Nothing of
+# ours may start in safe mode or with CHILL switched off, so nobody else would close it before AI goes
+# out direct; chill.sh opens it again only for a checked way out. Once per boot (chill.sh keeps the
+# mark), in the background with its output dropped: it must never hold up or break the boot.
+ai_gate_boot() {
+    _ch="$ROOT/data/chill/chill.sh"
+    [ -x "$_ch" ] || return 0
+    [ -n "$ROOT" ] && [ -z "$U60R_BG" ] && return 0
+    ("$_ch" ai-gate boot) </dev/null >/dev/null 2>&1 &
+    return 0
+}
+
 safe_check() {
     if [ -e "$SAFE_FILE" ]; then
         log "SAFE 开着（$(head -n 1 "$SAFE_FILE" 2>/dev/null | cut -c1-120)）：Luya-Z 的服务不起"
@@ -950,6 +962,7 @@ case "$1" in
         recover
         boot_watch
         safe_check
+        ai_gate_boot
         if [ -n "$RC_CHANGED" ]; then
             log "rc.local 已换回：返回 10，让正在跑的 rc.local 重新执行换回的那一份"
             exit 10

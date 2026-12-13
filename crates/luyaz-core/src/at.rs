@@ -63,6 +63,9 @@ pub enum ErrorKind {
     Error,
     /// no candidate exists, or none answers "AT"
     NoPort,
+    /// the lock or the port is held by one of our own commands that was left behind and never
+    /// returned (1212-M2): not somebody else's use, and only a core restart frees it
+    Stranded,
 }
 
 impl ErrorKind {
@@ -73,6 +76,7 @@ impl ErrorKind {
             ErrorKind::Timeout => "timeout",
             ErrorKind::Error => "error",
             ErrorKind::NoPort => "no-port",
+            ErrorKind::Stranded => "stranded",
         }
     }
 }
@@ -82,6 +86,9 @@ const BUSY: &str = "AT port busy";
 const IN_CALL: &str = "AT port busy: in a voice call, try again later";
 const HELD: &str = "every AT port is held by another process";
 const NO_PORT: &str = "no AT port found";
+/// Our own left-behind command holds the lock or the port (1212-M2). Not a [`BUSY`] prefix: the
+/// older texts keep theirs.
+const STRANDED: &str = "AT port stranded";
 
 /// The kind of an error this module returned (its texts are stable: the callers show them).
 pub fn error_kind(e: &str) -> ErrorKind {
@@ -91,6 +98,8 @@ pub fn error_kind(e: &str) -> ErrorKind {
         ErrorKind::Held
     } else if e.starts_with(NO_PORT) {
         ErrorKind::NoPort
+    } else if e.starts_with(STRANDED) {
+        ErrorKind::Stranded
     } else if e.contains("stuck") || e.ends_with(": no answer") {
         ErrorKind::Timeout
     } else {
@@ -416,11 +425,226 @@ pub(crate) async fn send_with(
 
 /// Whole-command limit (lock wait 10 s + probes + answer 6 s fit inside).
 const TOTAL_WAIT: Duration = Duration::from_secs(25);
-/// Commands left behind by `TOTAL_WAIT` and still blocked, by lock + port.
-static STUCK: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Commands left behind by `TOTAL_WAIT` and still blocked, by lock + port (`key`). Such a thread
+/// blocks only after taking the cross-process lock (that wait is bounded), so while it is here it
+/// holds `lock`, and the port's turn in the broker when `port` was given (1212-M2).
+static STUCK: Mutex<Vec<Stranded>> = Mutex::new(Vec::new());
 
-fn stuck() -> std::sync::MutexGuard<'static, Vec<String>> {
+#[derive(Clone, Debug)]
+pub(crate) struct Stranded {
+    key: String,
+    lock: Option<String>,
+    port: Option<String>,
+    name: String,
+    since: Instant,
+    /// set by the thread once it has the cross-process lock: only then is the lock (and the
+    /// port's turn, taken after it) ours; before, it was waiting on somebody else
+    holds: Arc<AtomicBool>,
+    /// the thread's kernel id (0 = not known yet): a thread in uninterruptible sleep (`D`) may keep
+    /// the process from exiting, so the self-restart is skipped then
+    tid: Arc<std::sync::atomic::AtomicI32>,
+}
+
+std::thread_local! {
+    /// This AT thread's [`Stranded::holds`] (set in `run_as`'s thread, read in `send_blocking`).
+    static HOLDS: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn stuck() -> std::sync::MutexGuard<'static, Vec<Stranded>> {
     STUCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The oldest left-behind command holding `lock` (the cross-process lock path).
+fn stranded_on_lock(lock: &str) -> Option<Stranded> {
+    oldest(
+        stuck()
+            .iter()
+            .filter(|s| s.lock.as_deref() == Some(lock) && s.holds.load(Ordering::SeqCst)),
+    )
+}
+
+/// The oldest left-behind command that was given `port` (the broker's turn on it).
+pub(crate) fn stranded_on_port(port: &str) -> Option<Stranded> {
+    oldest(
+        stuck()
+            .iter()
+            .filter(|s| s.port.as_deref() == Some(port) && s.holds.load(Ordering::SeqCst)),
+    )
+}
+
+fn oldest<'a>(it: impl Iterator<Item = &'a Stranded>) -> Option<Stranded> {
+    it.min_by_key(|s| s.since).cloned()
+}
+
+fn stranded_text(s: &Stranded) -> String {
+    format!(
+        "{STRANDED}: our own {} has held it for {} s and never returned (a core restart frees it)",
+        s.name,
+        s.since.elapsed().as_secs()
+    )
+}
+
+/// How long the oldest left-behind command that holds the lock has been out, if any (1212-M2).
+pub fn stranded_for() -> Option<Duration> {
+    stuck()
+        .iter()
+        .filter(|s| s.holds.load(Ordering::SeqCst))
+        .map(|s| s.since.elapsed())
+        .max()
+}
+
+/// The left-behind commands for `/api/health` and the doctor: name, lock, port, seconds.
+pub fn stranded_view() -> serde_json::Value {
+    serde_json::Value::Array(
+        stuck()
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "command": s.name,
+                    "lock": s.lock,
+                    "port": s.port,
+                    "secs": s.since.elapsed().as_secs(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Where the doctor (another process) reads them; there only while one is out.
+pub const STRANDED_FILE: &str = "/tmp/luyaz/at-stranded.json";
+
+/// Keep [`STRANDED_FILE`] in step with `list` (called with the registry locked).
+fn publish(list: &[Stranded]) {
+    if cfg!(test) {
+        return;
+    }
+    let path = crate::state::host_path(STRANDED_FILE);
+    if list.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let up = uptime_now();
+    let rows: Vec<serde_json::Value> = list
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "command": s.name, "lock": s.lock, "port": s.port,
+                "since_uptime": up.saturating_sub(s.since.elapsed().as_secs()),
+            })
+        })
+        .collect();
+    let _ = std::fs::create_dir_all(crate::state::host_path("/tmp/luyaz"));
+    let _ = crate::api::ops::atomic_write(
+        std::path::Path::new(&path),
+        serde_json::Value::Array(rows).to_string().as_bytes(),
+    );
+}
+
+/// How long a left-behind command may hold the AT lock before the core restarts itself to free it
+/// (1212-M2). Nothing else frees a flock held by a thread that never returns; until then every call
+/// command (answer, hang up, CLCC) fails. Conservative start, to be set from X2.
+pub const STRANDED_EXIT: Duration = Duration::from_secs(300);
+/// Exit code for that restart (sysexits EX_TEMPFAIL; the watchdog's stall is 70).
+const EXIT_STRANDED: i32 = 75;
+/// Phone's live-call file: there while it bridges a call (volte-keep's `busy()` reads it too).
+const LIVE_CALL: &str = "/data/luyaz/phone/live-call.json";
+
+/// A call may be on: the core's call state says so, or its call list file is not empty, or phone
+/// bridges one. Not the modem: with AT stranded it cannot be asked, and after CLCC gives up the
+/// core's own list is already cleared (volte-keep `busy()` reads the same two files).
+fn call_may_be_on() -> bool {
+    in_call()
+        || std::path::Path::new(&crate::state::host_path(LIVE_CALL)).exists()
+}
+
+/// Whether the core should restart itself now: a command has been stranded `STRANDED_EXIT` or more
+/// and no call may be on. "No call" means nobody bridges one: after CLCC gave up the modem may still
+/// hold a call nobody hears; the restarted core's startup check hangs such an orphan up (R24), as
+/// it would after any restart.
+pub(crate) fn stranded_exit_due(out: Option<Duration>, call: bool) -> bool {
+    out.is_some_and(|d| d >= STRANDED_EXIT) && !call
+}
+
+/// Marks that this boot's core already restarted itself once for a stranded AT command: a second
+/// time it only reports (a port that stays blocked for a fresh process is not ours to free).
+const STRANDED_EXITED: &str = "/tmp/luyaz/at-stranded.exited";
+
+/// A left-behind AT thread is in uninterruptible sleep (`D` in its stat): exiting might not finish.
+fn stranded_in_d() -> bool {
+    stuck().iter().any(|s| {
+        let tid = s.tid.load(Ordering::SeqCst);
+        tid > 0
+            && std::fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+                .ok()
+                .is_some_and(|st| task_state(&st) == Some('D'))
+    })
+}
+
+/// The state letter in a `/proc/<pid>/task/<tid>/stat` line (after the `(comm)`).
+pub(crate) fn task_state(stat: &str) -> Option<char> {
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
+}
+
+/// Look every 30 s (a plain thread, like the watchdog); see [`stranded_exit_due`]. The exit is
+/// told in the inbox first (`at-stranded`), and procd starts the core again: the flock goes with
+/// the process. Nothing is sent to the modem.
+pub fn spawn_stranded_watch() {
+    // a file left by the previous core (it exited with one out): nothing of this process is
+    let _ = std::fs::remove_file(crate::state::host_path(STRANDED_FILE));
+    let spawned = std::thread::Builder::new()
+        .name("at-stranded".into())
+        .spawn(|| {
+            let boot = crate::longterm::boot::proc_boot_id();
+            let marker = crate::state::host_path(STRANDED_EXITED);
+            let mut told = false;
+            loop {
+                std::thread::sleep(Duration::from_secs(30));
+                let out = stranded_for();
+                if !stranded_exit_due(out, call_may_be_on()) {
+                    continue;
+                }
+                let once = std::fs::read_to_string(&marker).is_ok_and(|b| b.trim() == boot.trim());
+                if once || stranded_in_d() {
+                    if !told {
+                        eprintln!(
+                            "[at] an AT command is stranded but the core does not restart: {}",
+                            if once {
+                                "it already did once this boot"
+                            } else {
+                                "the thread is in uninterruptible sleep"
+                            }
+                        );
+                        told = true;
+                    }
+                    continue;
+                }
+                let what: Vec<String> = stuck()
+                    .iter()
+                    .map(|s| format!("{} ({})", s.name, s.port.as_deref().unwrap_or("probe")))
+                    .collect();
+                let secs = out.map_or(0, |d| d.as_secs());
+                let text = format!(
+                    "AT stuck {secs} s ({}); core restarted to free it, modem untouched",
+                    what.join(", ")
+                );
+                // fixed key: one inbox entry per boot (the restart happens at most once per boot)
+                crate::sim_alerts::note("1", "at-stranded", &text);
+                let _ = std::fs::create_dir_all(crate::state::host_path("/tmp/luyaz"));
+                let _ = std::fs::write(&marker, format!("{}\n", boot.trim()));
+                eprintln!("[at] {text}: exiting for procd to restart the core");
+                std::process::exit(EXIT_STRANDED);
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("[at] stranded watch: cannot start: {e}");
+    }
+}
+
+fn uptime_now() -> u64 {
+    std::fs::read_to_string(crate::state::host_path("/proc/uptime"))
+        .ok()
+        .and_then(|s| s.split('.').next()?.parse().ok())
+        .unwrap_or(0)
 }
 
 async fn send_within(
@@ -468,7 +692,7 @@ async fn run_as(
     }
     let key = format!("{lock:?} {port:?}");
     let name = job.name().to_string();
-    if stuck().contains(&key) {
+    if stuck().iter().any(|s| s.key == key) {
         return Err(format!(
             "{name}: the AT port is still stuck on an earlier command"
         ));
@@ -517,9 +741,17 @@ async fn run_as(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let done = Arc::new(AtomicBool::new(false));
     let (thread_done, thread_key) = (done.clone(), key.clone());
+    let (left_lock, left_port) = (lock.clone(), port.clone());
+    let holds = Arc::new(AtomicBool::new(false));
+    let thread_holds = holds.clone();
+    let tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let thread_tid = tid.clone();
     std::thread::Builder::new()
         .name("at".into())
         .spawn(move || {
+            HOLDS.with(|h| *h.borrow_mut() = Some(thread_holds));
+            // SAFETY: gettid has no preconditions
+            thread_tid.store(unsafe { libc::gettid() }, Ordering::SeqCst);
             let r = send_blocking(job, lock, port, &|| progress.tick(), &|| {
                 // Only an observed radio change stops the attempt; lock waits and unrelated
                 // ubus/USB invalidations do not (they still keep the reply from being proof).
@@ -536,7 +768,12 @@ async fn run_as(
             // `done`, or its entry is already there for us to remove
             let mut s = stuck();
             thread_done.store(true, Ordering::SeqCst);
-            s.retain(|k| *k != thread_key);
+            let before = s.len();
+            s.retain(|x| x.key != thread_key);
+            if s.len() != before {
+                eprintln!("[at] a left-behind AT command returned at last: {thread_key}");
+                publish(&s);
+            }
             drop(s);
             let _ = tx.send(r);
         })
@@ -564,7 +801,16 @@ async fn run_as(
         Err(_) => {
             let mut s = stuck();
             if !done.load(Ordering::SeqCst) {
-                s.push(key);
+                s.push(Stranded {
+                    key,
+                    lock: left_lock,
+                    port: left_port,
+                    name: name.clone(),
+                    since: Instant::now(),
+                    holds,
+                    tid,
+                });
+                publish(&s);
             }
             Err(format!(
                 "{name}: no answer within {} s (the AT port is stuck)",
@@ -611,6 +857,10 @@ fn take_lock_as(path: Option<String>, call: bool) -> Result<Option<File>, String
             return Ok(Some(f));
         }
         if start.elapsed() >= LOCK_WAIT {
+            // our own left-behind command has it: say so, it is not somebody else's use (1212-M2)
+            if let Some(s) = stranded_on_lock(&path) {
+                return Err(stranded_text(&s));
+            }
             return Err(format!("{BUSY} (another command is running)"));
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -625,6 +875,12 @@ fn send_blocking(
     context: &dyn Fn() -> Result<(), String>,
 ) -> Result<Answer, String> {
     let _lock = take_lock_as(lock, job.call)?;
+    // past the lock (or there is none): from here a block holds it and the port's turn (1212-M2)
+    HOLDS.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f.store(true, Ordering::SeqCst);
+        }
+    });
     // a call may have started while this one waited
     if !job.call && in_call() {
         return Err(IN_CALL.into());
@@ -1262,6 +1518,97 @@ pub(crate) mod tests {
         let got = take_lock(lock_path()).unwrap();
         assert!(got.is_some() && t.elapsed() >= Duration::from_millis(250));
         r.join().unwrap();
+    }
+
+    /// 1212-M2: the lock held by one of our own left-behind commands is reported as stranded, not
+    /// as somebody else's busy; a left-behind command that never got the lock does not count.
+    #[test]
+    fn our_own_left_behind_command_on_the_lock_is_stranded_not_busy() {
+        let dir = std::env::temp_dir().join(format!("core-at-stranded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mine = dir.join("mine.lock").to_string_lossy().into_owned();
+        let theirs = dir.join("theirs.lock").to_string_lossy().into_owned();
+        // the left-behind threads' flocks, held here the way they would hold them
+        let held_mine = File::create(&mine).unwrap();
+        held_mine.lock_exclusive().unwrap();
+        let held_theirs = File::create(&theirs).unwrap();
+        held_theirs.lock_exclusive().unwrap();
+        let entry = |lock: &str, holds: bool| Stranded {
+            key: format!("{lock} test"),
+            lock: Some(lock.to_string()),
+            port: Some("/dev/smd7".into()),
+            name: "AT+COPS=0".into(),
+            since: Instant::now(),
+            holds: Arc::new(AtomicBool::new(holds)),
+            tid: Arc::new(std::sync::atomic::AtomicI32::new(0)),
+        };
+        stuck().push(entry(&mine, true));
+        stuck().push(entry(&theirs, false));
+        let (a, b) = (mine.clone(), theirs.clone());
+        let mine_t = std::thread::spawn(move || take_lock(Some(a)).unwrap_err());
+        let theirs_t = std::thread::spawn(move || take_lock(Some(b)).unwrap_err());
+        let e = mine_t.join().unwrap();
+        assert_eq!(error_kind(&e), ErrorKind::Stranded, "{e}");
+        assert!(e.contains("AT+COPS=0") && !e.contains("stuck"), "{e}");
+        let e = theirs_t.join().unwrap();
+        assert_eq!(
+            error_kind(&e),
+            ErrorKind::Busy,
+            "still waiting on somebody else: {e}"
+        );
+        assert!(
+            stranded_on_port("/dev/smd7").is_some_and(|s| s.lock.as_deref() == Some(mine.as_str()))
+        );
+        stuck().retain(|s| {
+            s.lock.as_deref() != Some(mine.as_str()) && s.lock.as_deref() != Some(theirs.as_str())
+        });
+        assert_eq!(ErrorKind::Stranded.name(), "stranded");
+    }
+
+    /// The real wiring: a command past `total` that already holds a free lock is registered as
+    /// holding it, and is gone once it returns.
+    #[tokio::test]
+    async fn a_left_behind_command_past_the_lock_is_registered_as_holding_it() {
+        let dir = std::env::temp_dir().join(format!("core-at-holds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("at.lock").to_string_lossy().into_owned();
+        let (port, _) = fake_modem_after("\r\nOK\r\n", Duration::from_millis(1500));
+        let e = send_within(
+            Cmd::CopsAuto,
+            Some(lock.clone()),
+            Some(port.clone()),
+            Duration::from_millis(400),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("stuck"), "{e}");
+        let s = stranded_on_lock(&lock).expect("registered as holding the lock");
+        assert!(s.tid.load(Ordering::SeqCst) > 0);
+        assert!(stranded_on_port(&port).is_some());
+        let t = Instant::now();
+        while stranded_on_lock(&lock).is_some() {
+            assert!(t.elapsed() < Duration::from_secs(10), "never returned");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[test]
+    fn a_task_state_is_read_after_the_command_name() {
+        assert_eq!(task_state("123 (at) S 1 2 3"), Some('S'));
+        assert_eq!(task_state("123 (a) b) D 1 2"), Some('D'), "a ) in the name");
+        assert_eq!(task_state("garbage"), None);
+    }
+
+    #[test]
+    fn the_core_restarts_itself_only_past_the_limit_and_never_in_a_call() {
+        let past = Some(STRANDED_EXIT);
+        assert!(stranded_exit_due(past, false));
+        assert!(!stranded_exit_due(past, true), "a call may be on: wait");
+        assert!(!stranded_exit_due(
+            Some(STRANDED_EXIT - Duration::from_secs(1)),
+            false
+        ));
+        assert!(!stranded_exit_due(None, false));
     }
 
     #[tokio::test]

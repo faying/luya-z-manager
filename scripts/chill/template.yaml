@@ -149,6 +149,9 @@ dns:
   # 也算），原来的 * 只配一级，所以用 DOMAIN-REGEX。这里不认 AND/OR 这类逻辑规则。
   fake-ip-filter-mode: rule
   fake-ip-filter:
+    # chill.sh 判 dns.listen 活没活着用的探测名（dns_answers）：第一条就定成 fake-ip，mihomo 本地答，
+    # 不问上游，断网时也答得出来。.invalid 是保留顶级域，真实客户端不会查它。
+    - DOMAIN,dns-probe.luyaz-chill.invalid,fake-ip
     - RULE-SET,media_cn,fake-ip  #@home-media
     - RULE-SET,media_iqiyi,fake-ip  #@home-media
     - RULE-SET,media_youku,fake-ip  #@home-media

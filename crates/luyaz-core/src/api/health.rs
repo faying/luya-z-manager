@@ -81,6 +81,8 @@ pub async fn get(State(c): State<Compat>, RawQuery(q): RawQuery) -> Response {
         .collect();
         if let Some(o) = v.as_object_mut() {
             o.insert("notices".into(), notices.into());
+            // 1212-M2: our own AT commands left behind and still holding the lock or a port
+            o.insert("at_stranded".into(), crate::at::stranded_view());
         }
         v
     })

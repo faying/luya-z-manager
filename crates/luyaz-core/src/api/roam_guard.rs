@@ -113,13 +113,7 @@ impl Files {
 
     /// Sets `auto`; the file's other fields (the registration recovery's `reg`) are kept.
     pub fn set_enabled(&self, on: bool) -> std::io::Result<()> {
-        let mut v = std::fs::read(&self.config)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
-        v["auto"] = json!(on);
-        super::ops::atomic_write(&self.config, v.to_string().as_bytes())
+        set_switch(&self.config, "auto", on)
     }
 
     fn read_state(&self) -> Saved {
@@ -781,7 +775,22 @@ pub(super) async fn view(c: &Compat, iccid: &str) -> Value {
     })
 }
 
-fn owners_only(req: &HttpRequest) -> Option<Response> {
+/// The file holds two switches (this guard's `auto`, the registration recovery's `reg`), each
+/// written by its own request: one write at a time, the other switch kept.
+static CONFIG_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn set_switch(config: &std::path::Path, key: &str, on: bool) -> std::io::Result<()> {
+    let _g = CONFIG_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v = std::fs::read(config)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    v[key] = json!(on);
+    super::ops::atomic_write(config, v.to_string().as_bytes())
+}
+
+pub(crate) fn owners_only(req: &HttpRequest) -> Option<Response> {
     (super::charge::source(req) == "mcp").then(|| {
         reply(
             403,
@@ -790,7 +799,7 @@ fn owners_only(req: &HttpRequest) -> Option<Response> {
     })
 }
 
-async fn body(req: HttpRequest) -> Value {
+pub(crate) async fn body(req: HttpRequest) -> Value {
     axum::body::to_bytes(req.into_body(), 4096)
         .await
         .ok()

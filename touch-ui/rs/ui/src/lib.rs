@@ -29,6 +29,7 @@ macro_rules! eprint {
     }};
 }
 
+pub mod beat;
 pub mod cfmt;
 pub mod clock;
 pub mod conf;

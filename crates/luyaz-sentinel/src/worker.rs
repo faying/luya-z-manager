@@ -19,6 +19,8 @@ pub use luyaz_alerts::clock::CLOCK_YEAR_MIN;
 use luyaz_alerts::clock::{BootTime, ClockEvidence, ClockSource, WALL_STEP_TOLERANCE_S};
 
 pub const INTERVAL_S: u64 = 60;
+/// The touch UI's main loop standing still this long is recorded (1209X-G3).
+pub const UI_STILL_S: i64 = 30;
 /// After boot: judge nothing.
 pub const GRACE_S: u64 = 300;
 /// No heartbeat at all this long after boot = the scenario engine never came up.
@@ -85,6 +87,10 @@ pub struct Paths {
     pub watch_rolled: String,
     pub watch_conn_rolled: String,
     pub ui_gave_up: String,
+    /// The touch UI's main-loop heartbeat, `<pid> <CLOCK_MONOTONIC ms>` (1209X-G3).
+    pub ui_beat: String,
+    /// 1209X-J1 global safe mode (`luyaz-recover.sh`): present = the core is down on purpose.
+    pub safe: String,
     /// The core's long-term layer's per-check file (the recorder is alive while it changes).
     pub long_open: String,
     /// The open low-space incidents again, on /data: a full /tmp can't take the state file, and
@@ -117,6 +123,8 @@ impl Default for Paths {
             watch_rolled: s("/data/luyaz/ship/watch-rolled"),
             watch_conn_rolled: s("/data/luyaz/ship/watch-conn-rolled"),
             ui_gave_up: s("/data/luyaz/screen/gave-up"),
+            ui_beat: s("/tmp/luyaz/ui.beat"),
+            safe: s("/data/luyaz/SAFE"),
             long_open: s("/data/luyaz/core/long/open.json"),
             disk_open: s("/data/luyaz/screen/disk-open"),
             // tailscaled writes ~7.5 MB/day and nothing rotates it; start.sh opens it for append.
@@ -213,6 +221,10 @@ pub trait WorkerIo {
     fn alert_sms(&mut self);
     /// `/proc` cannot be read, so no process can be told alive.
     fn proc_blind(&mut self) -> bool;
+    /// `name:wchan` of each thread of `pid`, for the record of a UI that stopped looping.
+    fn thread_wchans(&mut self, _pid: i32) -> String {
+        String::new()
+    }
     /// A normal boot, not power-off charging.
     fn boot_is_normal(&mut self) -> bool;
     /// A file's modification time (any clock: only compared with itself); None = unreadable.
@@ -325,6 +337,16 @@ impl RegressState {
 pub const CORE_DUTIES: &str = "sms\nlanv6\ncore\ncrashcap\nstandby\nfp\n";
 
 /// The boot id's first 8 hex digits (empty when unreadable).
+/// `safe-mode`'s event id, the same for one SAFE mark across reboots and sentinel restarts:
+/// FNV-1a of its content (8 hex) and its mtime (`luyaz_alerts::valid_event_id`).
+pub(crate) fn safe_event_id(mark: &str, mtime: Option<i64>) -> String {
+    let h = mark.trim().bytes().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    let t = mtime.unwrap_or(0).clamp(0, 999_999_999_999);
+    format!("{h:08x}-{t}")
+}
+
 pub(crate) fn boot8(io: &mut dyn WorkerIo) -> String {
     io.read("/proc/sys/kernel/random/boot_id")
         .unwrap_or_default()
@@ -482,6 +504,10 @@ pub struct Worker {
     pub regress: RegressState,
     boot_checked: bool,
     charging_only: bool,
+    /// The UI loop found standing still: its pid and the beat it stopped at (memory only).
+    ui_still: Option<(i32, i64)>,
+    /// The SAFE mark already queued as `safe-mode` (memory only: `add_once` keeps it once).
+    safe_said: Option<String>,
 }
 
 impl Worker {
@@ -544,6 +570,7 @@ impl Worker {
         self.logcap_round(io);
         self.dropbear_round(io);
         self.handover_round(io);
+        self.ui_beat_round(io);
         self.save(io);
     }
 
@@ -557,6 +584,43 @@ impl Worker {
             io.log(
                 "no old guard running: the core runs sms, lanv6, core, crashcap, standby and fp",
             );
+        }
+    }
+
+    /// 1209X-G3, first version records only: a luyaz-ui that runs but whose main loop has not
+    /// written its heartbeat for [`UI_STILL_S`] gets one log line with its threads' wait channels,
+    /// and one more when it moves again. Nothing is stopped. The loop writes at least every 5 s
+    /// (dark), and both clocks stop in suspend, so 30 s is far from a normal pass.
+    pub fn ui_beat_round(&mut self, io: &mut dyn WorkerIo) {
+        let beat = io.read(&self.paths.ui_beat).and_then(|t| {
+            let mut w = t.split_whitespace();
+            Some((
+                w.next()?.parse::<i32>().ok()?,
+                w.next()?.parse::<i64>().ok()?,
+            ))
+        });
+        let Some((pid, ms)) = beat.filter(|&(pid, _)| pid > 0 && io.cmdline_has(pid, "luyaz-ui"))
+        else {
+            // no UI of ours, an older one without the heartbeat, or one that has since exited
+            self.ui_still = None;
+            return;
+        };
+        let still_s = io.mono_s() - ms / 1000;
+        if still_s >= UI_STILL_S {
+            if self.ui_still != Some((pid, ms)) {
+                let threads = io.thread_wchans(pid);
+                io.log(&format!(
+                    "luyaz-ui pid {pid}: main loop has not moved for {still_s} s (recorded only, not stopped); threads: {threads}"
+                ));
+                self.ui_still = Some((pid, ms));
+            }
+        } else if let Some((was, at)) = self.ui_still.take()
+            && was == pid
+        {
+            io.log(&format!(
+                "luyaz-ui pid {pid}: main loop moving again after about {} s",
+                (ms - at) / 1000
+            ));
         }
     }
 
@@ -972,6 +1036,7 @@ impl Worker {
         }
         self.core.unhealthy = unhealthy;
         self.core.last = Some(what);
+        self.safe_round(io);
         self.regress_round(io);
         // §6: the alert SMS while the core cannot send them, except while it is being replaced
         // (D6: its replacement is expected within the trial)
@@ -980,11 +1045,40 @@ impl Worker {
         }
     }
 
+    // ── 1212-L2: global safe mode ──────────────────────────────────────────
+    /// While `/data/luyaz/SAFE` exists the core is down on purpose: say so once per SAFE mark
+    /// (`safe-mode`, sent by this sentinel's SMS round since the core is not running), and
+    /// [`Worker::regress_round`] neither opens core-down nor restarts the core.
+    fn safe_round(&mut self, io: &mut dyn WorkerIo) {
+        let Some(mark) = io.read(&self.paths.safe) else {
+            self.safe_said = None;
+            return;
+        };
+        let id = safe_event_id(&mark, io.mtime(&self.paths.safe));
+        if self.safe_said.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        let why: String = mark
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
+        io.alert_id(&id, "safe-mode", &why);
+        io.log(&format!(
+            "safe mode on ({why}): the core is not started; no core-down, no restart"
+        ));
+        self.safe_said = Some(id);
+    }
+
     // ── regress: the core down, the recorder stalled ────────────────────────
     pub fn regress_round(&mut self, io: &mut dyn WorkerIo) {
         let before = self.regress.clone();
         let up = io.uptime();
-        let replacing = io.core_being_replaced();
+        // SAFE: the inits start no core on purpose; nothing to report or bring back (1212-L2)
+        let replacing = io.core_being_replaced() || self.safe_said.is_some();
         let boot = boot8(io);
         let r = &mut self.regress;
         // F1: unhealthy 10 min in a row (BOOTTIME), not while a ship replaces the core

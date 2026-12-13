@@ -913,7 +913,8 @@ impl Locator {
                     .iter()
                     .map(|e| format!("{e}\n"))
                     .collect();
-                if let Err(e) = luyaz_persist::write(
+                // owner-only: where the device has been (ext-1211 P1)
+                if let Err(e) = luyaz_persist::write_private(
                     &self.dir.join(HISTORY_NAME),
                     text.as_bytes(),
                     luyaz_persist::Tier::Durable,

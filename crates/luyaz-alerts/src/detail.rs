@@ -231,6 +231,14 @@ fn point(kind: &str, b: &str) -> Option<String> {
             let n = c("alert SMS held {} min: the device clock stepped and is not trusted yet")?;
             format!("已暂缓 {} 分钟，等设备时间重新可信", n[0])
         }
+        "sms-stuck" => {
+            let n =
+                c("alert SMS {} not sent for {} min: the device does not answer; {} more waiting")?;
+            format!(
+                "第 {} 条 {} 分钟没发出去（设备不回应，会一直重试），后面还有 {} 条在等",
+                n[0], n[1], n[2]
+            )
+        }
         "home-exit-down" => {
             if b == "home exit silent 15 min; Rest via home turned off" {
                 "家里出口 15 分钟没回应，「其余都走家里」已关".into()

@@ -1,10 +1,17 @@
 //! ui.conf: speed_bits, autooff, bright,
-//! appearance*, lang, usb_attach. Saving writes exactly these keys.
+//! appearance*, lang, usb_attach. Saving writes only the keys the owner has a say in (1213-J2): those
+//! already in the file, those changed since it was read, and any not at the default. A key never set
+//! stays out, so a later release's new default reaches it; a key once written is never dropped, so
+//! an upgrade never changes what the owner chose (even when they chose today's default).
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 use crate::clock;
 use crate::lang;
 use crate::logic::{self, Appear, UsbPref};
+
+/// The file's keys, in the order they are written.
+const KEYS: [&str; 8] =
+    ["speed_bits", "autooff", "bright", "appearance", "appearance_dark_from", "appearance_dark_to", "lang", "usb_attach"];
 
 /// With the program.
 pub const CONF_FILE: &str = "/data/luyaz/ui/ui.conf";
@@ -21,6 +28,22 @@ pub struct Conf {
     pub usb: UsbPref,
     /// where save() writes; None = nowhere (the offscreen harness)
     pub path: Option<String>,
+    /// which keys the file keeps (bookkeeping, not a setting: equal for any two)
+    pub track: Track,
+}
+
+/// Bit `i` of `kept` = key `i` of [`Conf::lines`] stays in the file; `seen` = the lines as last
+/// read or written (None = the defaults'), to spot what the owner changed since.
+#[derive(Clone, Debug, Default)]
+pub struct Track {
+    kept: u8,
+    seen: Option<Vec<String>>,
+}
+
+impl PartialEq for Track {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Default for Conf {
@@ -35,6 +58,7 @@ impl Default for Conf {
             lang_en: false,
             usb: UsbPref::Ask,
             path: None,
+            track: Track::default(),
         }
     }
 }
@@ -67,6 +91,9 @@ impl Conf {
         let mut c = Conf::default();
         for line in text.split_inclusive('\n') {
             // fgets with a 64-byte buffer: longer lines are read in pieces
+            if let Some(i) = KEYS.iter().position(|k| line.strip_prefix(k).is_some_and(|r| r.starts_with('='))) {
+                c.track.kept |= 1 << i;
+            }
             if let Some(v) = line.strip_prefix("speed_bits=").and_then(int_prefix) {
                 c.speed_bits = v != 0;
             } else if let Some(v) = line.strip_prefix("autooff=").and_then(int_prefix) {
@@ -92,6 +119,7 @@ impl Conf {
                 }
             }
         }
+        c.track.seen = Some(c.lines());
         c
     }
 
@@ -102,25 +130,45 @@ impl Conf {
         c
     }
 
-    pub fn text(&self) -> String {
-        format!(
-            "speed_bits={}\nautooff={}\nbright={}\nappearance={}\nappearance_dark_from={}\nappearance_dark_to={}\nlang={}\nusb_attach={}\n",
-            self.speed_bits as i32,
-            self.autooff_ms,
-            self.bright,
-            logic::appear_name(self.appear),
-            self.dark_from,
-            self.dark_to,
-            if self.lang_en { "en" } else { "zh" },
-            logic::usb_pref_name(self.usb)
-        )
+    /// Every key's line, in [`KEYS`] order.
+    fn lines(&self) -> Vec<String> {
+        let v = [
+            (self.speed_bits as i32).to_string(),
+            self.autooff_ms.to_string(),
+            self.bright.to_string(),
+            logic::appear_name(self.appear).to_string(),
+            self.dark_from.clone(),
+            self.dark_to.clone(),
+            (if self.lang_en { "en" } else { "zh" }).to_string(),
+            logic::usb_pref_name(self.usb).to_string(),
+        ];
+        KEYS.iter().zip(v).map(|(k, v)| format!("{k}={v}\n")).collect()
     }
 
-    pub fn save(&self) {
-        if let Some(p) = &self.path
-            && let Err(e) = std::fs::write(p, self.text())
-        {
-            eprintln!("ui: cannot write {p}: {e}");
+    /// Which keys the file keeps now: kept before, changed since last read or written, or not
+    /// at the default.
+    fn kept_now(&self) -> u8 {
+        let (now, def) = (self.lines(), Conf::default().lines());
+        let seen = self.track.seen.as_ref().unwrap_or(&def);
+        (0..KEYS.len()).fold(self.track.kept, |k, i| {
+            if now[i] != seen[i] || now[i] != def[i] { k | 1 << i } else { k }
+        })
+    }
+
+    /// The file's text: the kept keys only.
+    pub fn text(&self) -> String {
+        let k = self.kept_now();
+        self.lines().into_iter().enumerate().filter(|(i, _)| k & 1 << i != 0).map(|(_, l)| l).collect()
+    }
+
+    pub fn save(&mut self) {
+        let Some(p) = &self.path else { return };
+        match write_atomic(p, &self.text()) {
+            Ok(()) => {
+                self.track.kept = self.kept_now();
+                self.track.seen = Some(self.lines());
+            }
+            Err(e) => eprintln!("ui: cannot write {p}: {e}"),
         }
     }
 
@@ -136,9 +184,47 @@ impl Conf {
     }
 }
 
+/// Write `text` to `path` so a reader (or a power cut) sees the old file or the new one, never a
+/// half-written one: a temporary beside it, flushed to disk, then renamed over. The core and the
+/// sentinel read ui.conf too, and a missing key silently falls back to its default.
+fn write_atomic(path: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = format!("{path}.tmp");
+    let res = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_replaces_the_file_whole_and_leaves_no_temporary() {
+        let dir = std::env::temp_dir().join(format!("luyaz-ui-conf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ui.conf");
+        std::fs::write(&path, "bright=120\nlang=en\nusb_attach=share\nleftover=1\n").unwrap();
+        let p = path.to_str().unwrap();
+        let mut c = Conf { bright: 77, path: Some(p.into()), ..Conf::default() };
+        c.save();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, c.text());
+        assert!(!dir.join("ui.conf.tmp").exists());
+        assert_eq!(Conf::load(p).bright, 77);
+        // a directory that is not there: reported, nothing created
+        let gone = dir.join("no-such-dir").join("ui.conf");
+        assert!(write_atomic(gone.to_str().unwrap(), "x").is_err());
+        assert!(!dir.join("no-such-dir").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn reads_the_settings_format() {
@@ -151,14 +237,43 @@ mod tests {
     }
 
     #[test]
-    fn writes_every_key_and_reads_it_back() {
+    fn writes_what_is_not_default_and_reads_it_back() {
         let c = Conf { appear: Appear::Auto, lang_en: true, usb: UsbPref::Fast, autooff_ms: 30000, ..Conf::default() };
         let back = Conf::parse(&c.text());
         assert_eq!(back, c);
-        assert_eq!(
-            c.text(),
-            "speed_bits=1\nautooff=30000\nbright=232\nappearance=auto\nappearance_dark_from=19:00\nappearance_dark_to=07:00\nlang=en\nusb_attach=fast_charge\n"
-        );
+        assert_eq!(c.text(), "autooff=30000\nappearance=auto\nlang=en\nusb_attach=fast_charge\n");
+        assert_eq!(Conf::default().text(), "", "nothing set: nothing written");
+        // a file that has every key (every unit before 1213-J2) keeps every key
+        let all = "speed_bits=1\nautooff=60000\nbright=232\nappearance=light\nappearance_dark_from=19:00\nappearance_dark_to=07:00\nlang=zh\nusb_attach=ask\n";
+        assert_eq!(Conf::parse(all).text(), all);
+    }
+
+    #[test]
+    fn a_key_the_owner_set_stays_even_at_the_default_and_unset_ones_follow_new_defaults() {
+        let dir = std::env::temp_dir().join(format!("luyaz-ui-conf-j2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ui.conf");
+        let p = path.to_str().unwrap();
+        std::fs::write(&path, "bright=120\n").unwrap();
+        let mut c = Conf::load(p);
+        // brightness back to today's default: still written (the owner chose it)
+        c.bright = Conf::default().bright;
+        c.save();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "bright=232\n");
+        // a toggle flipped and flipped back, saving each time: kept too
+        c.speed_bits = false;
+        c.save();
+        c.speed_bits = true;
+        c.save();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "speed_bits=1\nbright=232\n");
+        // after a restart the same: nothing is dropped
+        let mut again = Conf::load(p);
+        again.lang_en = true;
+        again.save();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "speed_bits=1\nbright=232\nlang=en\n");
+        // never set: autooff stays out of the file, so a new default would reach it
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("autooff"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

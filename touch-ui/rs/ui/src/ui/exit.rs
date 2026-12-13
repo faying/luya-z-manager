@@ -639,6 +639,17 @@ impl Ui {
                     bg = th.fill_orange;
                 }
             }
+            let armed = self.ex.xm_off_arm.at != 0 && self.ex.xm_off_arm.id == i as i32;
+            if on && armed && i == XM_GLOBAL {
+                text = tr("再点一下：全局（国内也走节点）");
+                col = 0xffffff;
+                bg = th.fill_orange;
+            }
+            if on && armed && i == XM_ALL {
+                text = tr("再点一下：全部直连（AI 也直连）");
+                col = 0xffffff;
+                bg = th.fill_orange;
+            }
             if i == XM_OFF {
                 if pure {
                     text = tr("退出纯出国，打开 CHILL");
@@ -769,6 +780,12 @@ impl Ui {
         if sc.chill_on == 0 {
             return;
         }
+        let cur = self.model.chill_exit_raw.as_deref() == Some(STATE[i]);
+        if exit_needs_arm(STATE[i]) && !cur && !self.ex.xm_off_arm.tap(i as i32, lv::tick_get(), XM_ARM_MS) {
+            self.exit_menu_refresh();
+            return;
+        }
+        self.ex.xm_off_arm.clear();
         if self.chill_set_exit(STATE[i]) {
             self.exit_menu_set(false);
         } else {
@@ -799,6 +816,12 @@ impl Ui {
 }
 // ---- the CHILL pages ----
 const EXIT_STATE: [&str; 4] = ["proxy", "global", "direct_keep_ai", "direct_all"];
+const EXIT_SUBS: [&str; 4] = [n_("规则分流"), n_("全部走节点"), n_("国外卡用"), n_("AI 也直连")];
+/// The CHILL page's exits that take two taps: everything moves at once (global: China too, through
+/// the node; all direct: AI and VoWiFi too).
+fn exit_needs_arm(state: &str) -> bool {
+    matches!(state, "global" | "direct_all")
+}
 const PROFILE: [&str; 3] = ["eco", "standard", "perf"];
 /// SC_MAX_NODE (a manual group can have 168 nodes)
 pub const CHILL_MAX_NODES: usize = 200;
@@ -826,6 +849,8 @@ pub struct ChillPage {
     traffic: Obj,
     exit_note: Obj,
     opt: [kit::Opt; 4],
+    /// 全局 / 全部直连 take two taps (12-13: switched by stray taps); id = the option
+    pub mode_arm: Arm,
     prof: [kit::Opt; 3],
     prof_sec: Obj,
     prof_note: Obj,
@@ -933,6 +958,7 @@ impl Default for ChillPage {
             hx_y: 0,
             hx_dy: -1,
             hx_arm: Arm::default(),
+            mode_arm: Arm::default(),
             hx_note: Vec::new(),
             hx_note_col: 0,
             hx_note_at: 0,
@@ -947,9 +973,7 @@ impl Default for ChillPage {
 unsafe extern "C" fn chill_mode_cb(e: *mut sys::lv_event_t) {
     // SAFETY: LVGL's event
     let i = unsafe { lv::event_user(e) };
-    super::with(|u| {
-        u.chill_set_exit(EXIT_STATE[i]);
-    });
+    super::with(|u| u.chill_mode_tap(i));
 }
 
 unsafe extern "C" fn chill_node_cb(e: *mut sys::lv_event_t) {
@@ -1394,7 +1418,6 @@ impl Ui {
 
     pub(super) fn build_sub_chill(&mut self, p: Obj) {
         const LABELS: [&str; 4] = [n_("代理"), n_("全局"), n_("直连 · AI 不动"), n_("全部直连")];
-        const SUBS: [&str; 4] = [n_("规则分流"), n_("全部走代理"), n_("国外卡用"), n_("AI 也直连")];
         const PLABELS: [&str; 3] = [n_("省电"), n_("标准"), n_("性能")];
         const PSUBS: [&str; 3] = [n_("更凉更省"), n_("默认"), n_("切换更快")];
         const NAV_CAP: [&str; CHILL_NAV_ROWS] = [n_("节点"), n_("规则 → 节点")];
@@ -1430,7 +1453,7 @@ impl Ui {
         y += 20;
         let md = kit::card(sc, MARGIN, y, CARD_W, 124);
         for i in 0..4 {
-            self.cp.opt[i] = kit::opt(md, 12 + (i as i32 % 2) * 142, 12 + (i as i32 / 2) * 54, tr(LABELS[i]), tr(SUBS[i]), Some(chill_mode_cb), i);
+            self.cp.opt[i] = kit::opt(md, 12 + (i as i32 % 2) * 142, 12 + (i as i32 / 2) * 54, tr(LABELS[i]), tr(EXIT_SUBS[i]), Some(chill_mode_cb), i);
             kit::opt_set(&self.cp.opt[i], false, false);
         }
         y += 124 + 10;
@@ -1549,6 +1572,20 @@ impl Ui {
     }
 
     /// The CHILL pages (M5: on chill_poll, every second).
+    /// A tap on the CHILL page's exit grid: 全局 and 全部直连 arm first and switch on the second
+    /// tap within XM_ARM_MS; the current exit and the other two switch at once.
+    fn chill_mode_tap(&mut self, i: usize) {
+        let st = EXIT_STATE[i];
+        let cur = self.model.chill_exit_raw.as_deref() == Some(st);
+        if exit_needs_arm(st) && !cur && !self.cp.mode_arm.tap(i as i32, lv::tick_get(), XM_ARM_MS) {
+            self.chill_page_paint();
+            return;
+        }
+        self.cp.mode_arm.clear();
+        self.chill_set_exit(st);
+        self.chill_page_paint();
+    }
+
     #[allow(clippy::needless_range_loop)]
     pub(super) fn chill_page_paint(&mut self) {
         let th = t();
@@ -1577,8 +1614,11 @@ impl Ui {
         self.set(cp.conns, s(&m.chill_conn_split));
         self.set(cp.traffic, s(&m.chill_traffic));
         let xraw = s(&m.chill_exit_raw);
+        let now = lv::tick_get();
         for i in 0..4 {
-            kit::opt_set(&cp.opt[i], xraw == EXIT_STATE[i], false);
+            let armed = cp.mode_arm.live(i as i32, now, XM_ARM_MS);
+            kit::opt_set(&cp.opt[i], xraw == EXIT_STATE[i], armed);
+            self.set(cp.opt[i].s, if armed { tr("再点一下确认") } else { tr(EXIT_SUBS[i]) });
         }
         self.set(cp.exit_note, if xraw == "direct_all" { tr("AI、VoWiFi 也直连") } else { "" });
         {

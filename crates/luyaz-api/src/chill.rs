@@ -420,6 +420,10 @@ pub fn probe_exit(
 
 /// mihomo's main group and the manual-first group.
 pub const MAIN_GROUP: &str = "🚀 节点选择";
+/// mihomo's built-in selector that mode `global` sends everything to. Left alone it sits on DIRECT
+/// (its first member) or on whatever node was last picked in a panel; 全局 points it at
+/// [`MAIN_GROUP`] so it goes where the owner's node choice goes.
+pub const GLOBAL_GROUP: &str = "GLOBAL";
 pub const MANUAL_GROUP: &str = "🎯 手动节点";
 /// The main group's member before it went DIRECT ("proxy" goes back to it).
 pub const LAST_MAIN: &str = "/data/chill/last-main";
@@ -492,15 +496,19 @@ pub fn exit_plan(
             }
             Some("DIRECT".to_string())
         }
-        "proxy" if now == "DIRECT" || now.is_empty() => match proxy_member(remembered, options) {
-            Some(m) => Some(m),
-            None => {
-                return Err((
-                    409,
-                    json!({"ok": false, "error": "the main group has no node to go back to"}),
-                ));
+        // 全局 rides GLOBAL → the main group ([`GLOBAL_GROUP`]): a main group on DIRECT would make it
+        // all direct, so it goes back to a node the same way as "proxy"
+        "proxy" | "global" if now == "DIRECT" || now.is_empty() => {
+            match proxy_member(remembered, options) {
+                Some(m) => Some(m),
+                None => {
+                    return Err((
+                        409,
+                        json!({"ok": false, "error": "the main group has no node to go back to"}),
+                    ));
+                }
             }
-        },
+        }
         _ => None,
     };
     let mode = match want {

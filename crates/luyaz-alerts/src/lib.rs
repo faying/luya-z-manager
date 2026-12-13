@@ -642,6 +642,7 @@ pub fn kind_label(kind: &str) -> String {
         ("wifi-restore-failed", "Wi-Fi 看门狗没能打开 Wi-Fi"),
         ("sms-failed", "告警短信发送失败"),
         ("sms-held", "设备时间跳过，告警短信暂缓发送"),
+        ("sms-stuck", "告警短信一直发不出去"),
         ("sms-test", "测试短信"),
         ("agent-silent", "数据服务没有心跳，Wi-Fi 保持打开"),
         ("agent-change", "Agent 改了一项设置"),
@@ -723,6 +724,8 @@ pub fn kind_label(kind: &str) -> String {
         ("regress-core-down", "数据服务停了 10 分钟以上"),
         ("regress-disk", "存储空间快满了（/data 或 /tmp）"),
         ("regress-blind", "有一类情况连续几天看不见"),
+        ("safe-mode", "已进入安全模式，Luya-Z 的服务都没启动"),
+        ("at-stranded", "AT 口被自己卡住，数据服务已自行重启"),
     ];
     T.iter()
         .find(|t| t.0 == kind)
@@ -756,6 +759,7 @@ pub fn kind_label_en(kind: &str) -> String {
         ),
         ("sms-failed", "Alert SMS could not be sent"),
         ("sms-held", "Alert SMS held: the device clock jumped"),
+        ("sms-stuck", "Alert SMS stuck: the device does not answer"),
         ("sms-test", "Test SMS"),
         ("agent-silent", "Data service heartbeat stopped; Wi-Fi kept on"),
         ("agent-change", "The agent changed a setting"),
@@ -875,6 +879,8 @@ pub fn kind_label_en(kind: &str) -> String {
         ("regress-core-down", "Data service down for 10+ min"),
         ("regress-disk", "Storage almost full (/data or /tmp)"),
         ("regress-blind", "One kind of check has been blind for days"),
+        ("safe-mode", "Safe mode on: Luya-Z services not started"),
+        ("at-stranded", "AT port stuck on our own command: core restarted"),
     ];
     T.iter()
         .find(|t| t.0 == kind)
@@ -995,6 +1001,7 @@ mod tests {
             "wifi-restore-failed",
             "sms-failed",
             "sms-held",
+            "sms-stuck",
             "sms-test",
             "sim-changed",
             "sim-stalled",
@@ -1021,6 +1028,8 @@ mod tests {
             "regress-core-down",
             "regress-disk",
             "regress-blind",
+            "safe-mode",
+            "at-stranded",
         ];
         for k in kinds {
             let en = kind_label_en(k);

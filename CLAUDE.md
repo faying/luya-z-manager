@@ -69,7 +69,10 @@ Everything else keeps running normally, which is what makes this so hard to trac
 `zte_topsw_wlan`, `zte_topsw_wms`.
 **Not in daemon.conf — init.d disable is fine** (alphabetical):
 `zte-topsw-tunnel`, `zte_mqtt_sdk_st`, `zte_topsw_diag`, `zte_topsw_dua`, `zte_topsw_get_brand`,
-`zte_topsw_jwxk_query`, `zte_topsw_nfc`, `zte_topsw_samba`, `zte_topsw_tr069_sub`.
+`zte_topsw_jwxk_query`, `zte_topsw_nfc`, `zte_topsw_samba`, and on some devices
+`zte_topsw_tr069_sub`.
+**The file differs between devices**: one B31 lists `zte_topsw_tr069_sub` as a 17th `sync` line.
+Read the device's own file each time (the core's kill-bloat does); never hard-code either list.
 To switch off one of the daemon.conf entries, put `#` in front of its line in
 `/etc/config/zte_topsw_daemon.conf`. `/etc/init.d/<name> disable` is not the way.
 **Whiteouts.** `init.d … disable` also leaves **whiteout character devices** in

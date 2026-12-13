@@ -17,8 +17,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// A token stays valid this long after its last use (sliding window).
+/// A token stays valid this long after its last use (sliding window), counted on the boot clock:
+/// the wall clock jumps (NITZ, SNTP, a time zone change) and must not end or extend a session.
 const SESSION_TTL: u64 = 12 * 60 * 60;
+const SESSION_TTL_MS: u64 = SESSION_TTL * 1000;
 /// At most this many tokens at once; issuing one more drops the stalest.
 const SESSION_LIMIT: usize = 16;
 /// Random bytes per token (rendered as twice as many hex digits).
@@ -28,7 +30,7 @@ const FIELD_MAX: usize = 256;
 /// Upper bound for a stock web token.
 const WEBTOKEN_MAX: usize = 4096;
 
-/// One issued bearer token and the moment it lapses (unix seconds).
+/// One issued bearer token and the moment it lapses (CLOCK_BOOTTIME ms).
 struct Grant {
     secret: String,
     valid_until: u64,
@@ -45,7 +47,11 @@ impl Sessions {
 
     /// True when `token` is a live session; a hit pushes its expiry forward.
     pub fn validate(&mut self, token: &str) -> bool {
-        let at = unix_secs();
+        self.validate_at(token, crate::evlog::boottime_ms())
+    }
+
+    /// [`Self::validate`] at boot-clock `at` (ms).
+    fn validate_at(&mut self, token: &str, at: u64) -> bool {
         self.drop_expired(at);
         // Walk every entry so the time taken does not depend on which one matched.
         let mut found = None;
@@ -56,17 +62,23 @@ impl Sessions {
         }
         match found {
             Some(index) => {
-                self.0[index].valid_until = at + SESSION_TTL;
+                self.0[index].valid_until = at + SESSION_TTL_MS;
                 true
             }
             None => false,
         }
     }
 
-    /// Mint a fresh token and remember it. Returns the token and its expiry.
+    /// Mint a fresh token and remember it. Returns the token and its expiry as unix seconds (for
+    /// display: validity follows the boot clock).
     pub fn issue(&mut self) -> std::io::Result<(String, u64)> {
+        let token = self.issue_at(crate::evlog::boottime_ms())?;
+        Ok((token, unix_secs() + SESSION_TTL))
+    }
+
+    /// [`Self::issue`] at boot-clock `at` (ms): the token.
+    fn issue_at(&mut self, at: u64) -> std::io::Result<String> {
         let token = random_hex(TOKEN_BYTES)?;
-        let at = unix_secs();
         self.drop_expired(at);
         while self.0.len() >= SESSION_LIMIT {
             let stalest = (0..self.0.len())
@@ -74,13 +86,11 @@ impl Sessions {
                 .unwrap_or(0);
             self.0.swap_remove(stalest);
         }
-        let grant = Grant {
-            secret: token,
-            valid_until: at + SESSION_TTL,
-        };
-        let reply = (grant.secret.clone(), grant.valid_until);
-        self.0.push(grant);
-        Ok(reply)
+        self.0.push(Grant {
+            secret: token.clone(),
+            valid_until: at + SESSION_TTL_MS,
+        });
+        Ok(token)
     }
 }
 
@@ -263,5 +273,22 @@ mod tests {
         let (minted, _expiry) = table.issue().unwrap();
         assert_eq!(minted.len(), 48);
         assert!(table.validate(&minted));
+    }
+
+    #[test]
+    fn a_session_lasts_twelve_hours_of_boot_clock_whatever_the_wall_clock_does() {
+        const MIN: u64 = 60_000;
+        let mut table = Sessions::default();
+        let t0 = 5 * MIN;
+        let token = table.issue_at(t0).unwrap();
+        // idle 11 h 59 min: still live (the wall clock is not read at all)
+        assert!(table.validate_at(&token, t0 + 12 * 60 * MIN - MIN));
+        // a use slides the window: 12 h 1 min after the first use, live
+        assert!(table.validate_at(&token, t0 + 12 * 60 * MIN + MIN));
+        // idle past 12 h from the last use: gone, and stays gone
+        let last = t0 + 12 * 60 * MIN + MIN;
+        assert!(!table.validate_at(&token, last + 12 * 60 * MIN + MIN));
+        assert!(!table.validate_at(&token, last));
+        assert!(!table.validate_at("nope", t0));
     }
 }

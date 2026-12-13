@@ -3805,7 +3805,7 @@
     },
     "wifi_dfs": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "The 5 GHz channel guard (`engines::wifi_dfs`, design wifi-dfs-guard): 5 GHz wanted on (uci)\nand serving (`up`) or still in its radar check (`cac`, starting, not down), on which channel\nand width (MHz) and whether that touches a DFS channel;\n`auto`: the owner's fallback switch. `down_since`: wanted on but not serving since (device\nwall clock). `override_*`: the fallback is in place, what goes back and when (`restore_at`,\nno earlier and only with no station and no call). `last_event`: `moved`/`narrowed`/`down`/\n`back`/`fallback`/`restored`, or `\"\"`.",
+      "description": "The 5 GHz channel guard (`engines::wifi_dfs`, design wifi-dfs-guard): 5 GHz wanted on (uci)\nand serving (`up`) or still in its radar check (`cac`, starting, not down), on which channel\nand width (MHz) and whether that touches a DFS channel;\n`auto`: the owner's fallback switch. `down_since`: wanted on but not serving since (device\nwall clock). `override_*`: the fallback is in place, what goes back and when (`restore_at`,\nno earlier and only with no station and no call). `last_event`: `moved`/`narrowed`/`down`/\n`back`/`fallback`/`restored`/`kept` (the override was due but wifi1 had been changed since:\nnot put back, 1212-A2), or `\"\"`.",
       "properties": {
         "auto": {
           "type": "boolean",

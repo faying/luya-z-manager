@@ -286,6 +286,10 @@ impl Port {
             }
             let left = LOCK_WAIT.saturating_sub(start.elapsed());
             if left.is_zero() {
+                // our own left-behind command has the port's turn (1212-M2)
+                if let Some(s) = super::stranded_on_port(&self.path) {
+                    return Err(super::stranded_text(&s));
+                }
                 return Err(format!("{BUSY} (another command is running)"));
             }
             st = self

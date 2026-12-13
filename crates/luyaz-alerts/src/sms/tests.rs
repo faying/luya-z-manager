@@ -251,6 +251,8 @@ const KINDS: &[&str] = &[
     "dropbear-down",
     "sentinel-silent",
     "screen-empty",
+    "safe-mode",
+    "at-stranded",
     "web-crash",
     "sentinel-crash",
     "home-exit-down",
@@ -1169,5 +1171,95 @@ fn a_reboot_ends_the_hold_old_alerts_are_dropped_new_ones_texted() {
             (1, "web-crash".into(), "stale-held".into()),
             (2, "regress-reboot".into(), "sent".into()),
         ]
+    );
+}
+
+#[test]
+fn a_failed_send_call_is_retried_unless_ubus_refused_it() {
+    use SendError::{NotSent, Rejected};
+    // the core's /control text, then the sentinel's ubus CLI text
+    for (error, rejected) in [
+        ("ubus: ubus zwrt_wms zte_libwms_send_sms: Request timed out (7)", false),
+        ("exit status: 7: Command failed: Request timed out", false),
+        ("timed out after 30s", false),
+        ("ubus: ubus zwrt_wms: skipped after a recent timeout", false),
+        ("exit status: 10: Command failed: Unknown error", false),
+        ("ubus: ubus zwrt_wms: Not found", false),
+        ("exit status: 4: Command failed: Not found", false),
+        ("ubus: connection reset by peer", false),
+        ("ubus: ubus zwrt_wms zte_libwms_send_sms: Method not found (3)", true),
+        ("exit status: 2: Command failed: Invalid argument", true),
+        ("ubus: ubus zwrt_wms zte_libwms_send_sms: Permission denied (6)", true),
+    ] {
+        let want = if rejected { Rejected(error.into()) } else { NotSent(error.into()) };
+        assert_eq!(ubus_failure(error.into()), want, "{error}");
+    }
+}
+
+// 1212-L1: an alert SMS the device never answers is sent again each round (D15) with no limit;
+// past 10 min the inbox is told once, and every later alert waits behind it.
+#[test]
+fn an_alert_nobody_answers_for_10_min_tells_the_inbox_once_and_still_goes_again() {
+    let a = setup("stuck", &["web-crash", "core-crash"]);
+    let mut io = Fake::new();
+    io.unreachable = true;
+    assert_eq!(a.sms_round("core", 10, &mut io), Round::Done(0));
+    assert!(a.exists("sms-stuck"));
+    io.up += STUCK_NOTE_AFTER_S - 1;
+    a.sms_round("core", 10, &mut io);
+    assert!(a.events().iter().all(|e| e.kind != "sms-stuck"));
+    io.up += 1;
+    a.sms_round("core", 10, &mut io);
+    io.up += 60;
+    a.sms_round("sentinel", 20, &mut io);
+    let notes: Vec<_> = a
+        .events()
+        .into_iter()
+        .filter(|e| e.kind == "sms-stuck")
+        .collect();
+    assert_eq!(notes.len(), 1, "told once, whichever sender tries next");
+    assert!(
+        notes[0].text.contains("alert SMS 1 not sent for 10 min")
+            && notes[0].text.contains("1 more"),
+        "{}",
+        notes[0].text
+    );
+    assert!(io.sent().is_empty());
+    // the device answers again: both alerts go (D15 unchanged), the note is inbox only
+    io.unreachable = false;
+    assert_eq!(a.sms_round("core", 10, &mut io), Round::Done(3));
+    assert_eq!(io.sent().len(), 2);
+    assert!(
+        !a.exists("sms-stuck"),
+        "dealt with: the next one counts afresh"
+    );
+}
+
+#[test]
+fn a_stuck_count_starts_again_for_another_alert_and_after_a_reboot() {
+    let a = setup("stuck-again", &["web-crash"]);
+    let mut io = Fake::new();
+    io.unreachable = true;
+    a.sms_round("core", 10, &mut io);
+    io.boot = "boot-b".into();
+    io.up = 100 + STUCK_NOTE_AFTER_S;
+    a.sms_round("core", 10, &mut io);
+    assert!(a.events().iter().all(|e| e.kind != "sms-stuck"));
+    assert!(
+        fs::read_to_string(a.path("sms-stuck"))
+            .unwrap()
+            .starts_with("boot-b\t")
+    );
+    // alert 1 got through some other way (the sentinel finished it): a marker for an alert
+    // already past the cursor is not carried over to the next one
+    a.write_whole("sms-done", "1\n").unwrap();
+    a.add("core-crash", "text", T0, io.up).unwrap();
+    io.up += STUCK_NOTE_AFTER_S;
+    a.sms_round("core", 10, &mut io);
+    assert!(a.events().iter().all(|e| e.kind != "sms-stuck"));
+    assert!(
+        fs::read_to_string(a.path("sms-stuck"))
+            .unwrap()
+            .ends_with("\t2\n")
     );
 }

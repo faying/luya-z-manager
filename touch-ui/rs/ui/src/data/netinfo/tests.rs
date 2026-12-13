@@ -172,4 +172,11 @@ fn rejects_mine_only_newest_first() {
     assert_eq!(n.rejs[1].plmn, "310260", "dash dropped");
     parse_rejs(&mut n, br#"{"rows":[],"scanning":false}"#);
     assert!(n.rej_known == 1 && n.nrej == 0);
+    // an older core has no switch
+    assert!(n.reg_known == 0 && n.reg_unstable.is_empty());
+    parse_rejs(&mut n, br#"{"rows":[],"enabled":true,"unstable":[{"plmn":"46000","at":1},{"plmn":"x"}]}"#);
+    assert!(n.reg_known == 1 && n.reg_on == 1);
+    assert_eq!(n.reg_unstable, ["46000"]);
+    parse_rejs(&mut n, br#"{"rows":[],"enabled":false,"unstable":[]}"#);
+    assert!(n.reg_known == 1 && n.reg_on == 0 && n.reg_unstable.is_empty());
 }

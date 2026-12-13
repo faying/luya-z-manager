@@ -101,6 +101,8 @@ const ON_U60D: &[&str] = &[
     "/api/netinfo/roam-guard/forget",
     // registration rejects ledger (core 1.121.0; read only)
     "/api/netinfo/reg-rejects",
+    // its switch (core 1.136.0; owner only)
+    "/api/netinfo/reg-recovery",
     "/api/agent/roam-cheap",
     "/api/modem/register",
     "/api/modem/netselect/auto",

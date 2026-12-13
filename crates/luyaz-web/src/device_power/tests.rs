@@ -126,6 +126,20 @@ fn battery_details_keep_every_old_row() {
     assert_eq!(v("电池"), "充入 4.0 W");
     assert_eq!(v("充电器输入"), "8.1 W");
     assert_eq!(v("整机"), "整机约 4.1 W（含转换损耗）");
+    // the vendor records (core health_zte): both counters and health figures, named by source
+    let mut z = b.clone();
+    z["health_zte"] = json!({"soh":100,"cycles_record":31,"high_soc_min":38257,"recorded_min":60559,
+        "customer_mode":1,"ui_chg_policy_mode":5,"charger_type":"DCP"});
+    let rows = battery_rows(&z, Some(false), Lang::Zh);
+    let v = |l: &str| rows.iter().find(|r| r.label == l).map(|r| r.value.clone());
+    assert_eq!(v("健康度").unwrap(), "100%+（电量计估算）（原厂估算 100%）");
+    assert_eq!(v("循环次数").unwrap(), "66（电量计）· 31（原厂记录）");
+    assert_eq!(v("高电量时间").unwrap(), "26.6 天（共记录 42.1 天）");
+    assert_eq!(v("长充保护").unwrap(), "未开");
+    assert_eq!(v("充电器类型"), None, "not plugged: no charger type");
+    let rows = battery_rows(&z, Some(true), Lang::En);
+    assert_eq!(rows.iter().find(|r| r.label == "Charger type").unwrap().value, "DCP");
+    assert!(rows.iter().all(|r| !r.value.contains("bypass")));
     // plugged unknown: the charger's own `online` decides
     let rows = battery_rows(&json!({"charger":{"online":true,"current_ua":0}}), None, Lang::En);
     assert_eq!(rows.iter().find(|r| r.label == "Charger input").unwrap().value, "No input");

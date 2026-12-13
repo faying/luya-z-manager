@@ -10,7 +10,7 @@
  * NODE: a device path like /dev/input/event3, or "auto" for the first
  * /dev/input/event* with multi-touch X/Y axes. X and Y are raw panel values; the
  * U60 panel sits upside down, so screenshot point (x, y) becomes (319 - x, 479 - y).
- * KEY_POWER is code 116 on /dev/input/event0; a hold of 800 ms or longer brings up
+ * KEY_POWER is code 116 on /dev/input/event0; a hold of 1200 ms or longer (KEY_LONG_MS) brings up
  * the power menu.
  *
  * Static aarch64 build:

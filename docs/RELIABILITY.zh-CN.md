@@ -137,5 +137,17 @@
 | 屏幕：一串相反请求、两个写入方同时写（1185 规则） | `crates/luyaz-sentinel/test/real.sh` |
 | 装机包写 rc.local：cat / sync / mv 失败；残留临时文件 | `onboard/test/kit-rc.sh` |
 | ship / 更新每一步崩溃、试跑和检查失败 | `touch-ui/scripts/test/luyaz-ship*/` |
+| 事务引擎的写在锁外排队时事务被取消 / 插队（1212-A1） | `crates/luyaz-core/src/ops/engine/tests.rs`、`ops/write_lock/tests.rs` |
 
 不覆盖：设备上真断电、真 Wi-Fi 重载（`touch-ui/scripts/chaos.sh` 只杀服务，每次跑都要用户同意）。
+
+## 14. 过期完成（1212）
+
+凡是「决定之后过一会才落下」的事，守两条：
+
+1. **排队的写拿到锁后先确认还算数。** 事务引擎的每次写都带栅栏（`write_lock::fenced`）：拿到写锁之后、
+   第一个 ubus 调用之前，这个事务必须仍是进行中的那个、`generation` 没变，否则什么都不写
+   （`Refused::Superseded`，日志「superseded while its write waited」）。首次写、退回写都算；射频模式切换在
+   拿到 Wi-Fi 锁后问一次，开始了就做完（切一半会留半套布局）。CHILL 档位 / 出口的写从不排队，没有栅栏。
+   不带栅栏的写（情景、旧 `/control`、哨兵）照旧。
+2. **后台还原写回前先比。** 只有现值仍是自己写下的值才写回旧值（DFS 守护：信道和频宽都比；否则丢掉覆盖、记 `kept`）。
