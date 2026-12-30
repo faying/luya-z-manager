@@ -1493,6 +1493,24 @@ async fn speedtest_discovery_is_background_and_config_survives_restart() {
     panic!("discovery did not cancel");
 }
 
+/// The speed-test configuration is saved under the writable state dir (`/data/luyaz/core`),
+/// not at `/speedtest.json` on the read-only root filesystem (issue #14).
+#[tokio::test]
+async fn speedtest_config_is_saved_under_the_state_dir() {
+    let root = std::env::temp_dir().join(format!("luyaz-speed-config-path-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let c = Compat::new(root.to_str().unwrap(), Sources::none()).with_writes(true);
+    let addr = start(c).await;
+    let cfg = json!({"librespeed_servers":[{"id":1,"name":"Local","server":"https://example.com/","dlURL":"garbage.php","ulURL":"empty.php","pingURL":"empty.php"}]});
+    assert_eq!(call(addr, "PUT", "/api/speedtest/config", &cfg.to_string()).await.0, 200);
+    let saved = root.join("data/luyaz/core/speedtest.json");
+    assert!(saved.is_file(), "config not saved at {}", saved.display());
+    assert!(!root.join("speedtest.json").exists());
+    let restored = Compat::new(root.to_str().unwrap(), Sources::none());
+    assert_eq!(restored.speed.config().1["data"]["config"], cfg);
+    let _ = fs::remove_dir_all(root);
+}
+
 /// A signal block as the hub publishes it, with this `roaming`.
 fn signal_hub(roaming: &str) -> Arc<crate::block::Hub> {
     let hub = Arc::new(crate::block::Hub::new(

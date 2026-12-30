@@ -15,6 +15,10 @@ use std::time::Duration;
 
 use super::{Compat, reply};
 
+/// Where the configured LibreSpeed servers are saved: the core's state dir under `/data`,
+/// which is writable on the device (the root filesystem is mounted read-only).
+pub(super) const CONFIG_PATH: &str = "/data/luyaz/core/speedtest.json";
+
 /// The tuning's switch: present = on (net-performance.md 1b).
 pub(super) const NET_TUNE_WANT: &str = "/data/luyaz/net-tune.want";
 const NET_TUNE_SH: &str = "/data/luyaz/scripts/net-tune.sh";

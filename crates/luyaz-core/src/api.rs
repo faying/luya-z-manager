@@ -237,7 +237,7 @@ impl Compat {
         let root = root.trim_end_matches('/').to_string();
         let speed = Arc::new(
             luyaz_speedtest::SpeedTest::new(&src.speed_servers)
-                .with_config_path(format!("{root}/speedtest.json"))
+                .with_config_path(format!("{root}{}", speed::CONFIG_PATH))
                 .with_context(speed::context(
                     src.hub.clone(),
                     format!("{root}{}", speed::NET_TUNE_WANT).into(),
