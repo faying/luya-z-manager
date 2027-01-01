@@ -3,6 +3,7 @@
 //! apart from the API routes in [`crate::api`] that read and steer them (Phase 10 §4). They share
 //! the API's state, [`crate::api::Compat`], and are started by [`crate::api::Compat::resume`].
 
+pub(crate) mod adblock;
 pub(crate) mod chill_ai_gate;
 pub(crate) mod chill_dns_orphan;
 pub(crate) mod chill_idle;

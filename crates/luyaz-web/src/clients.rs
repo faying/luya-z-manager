@@ -248,13 +248,11 @@ fn traffic_line(tr: &Value, l: Lang) -> Option<String> {
         parts.push(format!("↓ {d} ↑ {u} Mbps"));
     }
     let (db, ub) = (tr["down_bytes"].as_f64(), tr["up_bytes"].as_f64());
-    if db.is_some() || ub.is_some() {
-        if let Some(t) = bytes(Some(db.unwrap_or(0.0) + ub.unwrap_or(0.0))) {
-            parts.push(match l {
-                Lang::En => format!("{t} since joined"),
-                Lang::Zh => format!("连上后共 {t}"),
-            });
-        }
+    if (db.is_some() || ub.is_some()) && let Some(t) = bytes(Some(db.unwrap_or(0.0) + ub.unwrap_or(0.0))) {
+        parts.push(match l {
+            Lang::En => format!("{t} since joined"),
+            Lang::Zh => format!("连上后共 {t}"),
+        });
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }

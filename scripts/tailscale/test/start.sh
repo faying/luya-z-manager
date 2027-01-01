@@ -24,6 +24,7 @@ case "\$1" in
   --cleanup) touch $T/cleaned; exit 0 ;;
 esac
 echo "\$0 \$*" >> $T/daemon.args; touch $T/running
+[ -f $T/nohook ] || echo '-j ts-input' >$T/input # hooked anew at each start
 X
     cat >"$D/tailscale" <<X
 #!/bin/sh
@@ -53,9 +54,25 @@ X
     printf 'alert_add() { echo "$1 $2" >>%s/alerts; }\n' "$T" >"$T/alert-lib.sh"
     # sleep that only moves the fake uptime on (a poll of 7 s also really waits 1 s)
     printf '#!/bin/sh\n[ "$1" = 7 ] && sleep 1\nu=$(cat %s/uptime); echo $((u + ${1:-0})) >%s/uptime\n' "$T" "$T" >"$T/bin/tick"
+    # iptables: the INPUT rules in $T/input, one per line; up hooks ts-input like tailscaled
+    cat >"$T/bin/iptables" <<X
+#!/bin/sh
+[ "\$1" = -w ] && shift 2
+echo "\$*" >>$T/ipt.log
+[ -f $T/noconntrack ] && case "\$*" in *conntrack*) exit 2 ;; esac
+op=\$1; [ "\$2" = INPUT ] || exit 0
+shift 2; [ "\$op" = -I ] && shift
+touch $T/input
+case "\$op" in
+  -C) grep -qxF -e "\$*" $T/input ;;
+  -I) { echo "\$*"; cat $T/input; } >$T/input.n; mv $T/input.n $T/input ;;
+  -D) grep -qxF -e "\$*" $T/input || exit 1; grep -vxF -e "\$*" $T/input >$T/input.n; mv $T/input.n $T/input ;;
+esac
+X
+    : >"$T/input"
     chmod +x "$D/tailscaled" "$D/tailscale" "$T"/bin/*
     export TS_DIR=$D TS_LOG=$T/tailscaled.log TSS_SOCK=$T/sock TSS_RUN=$T/run TSS_BOOT_ID=$T/boot \
-        TSS_RESOLV=$T/resolv TSS_TUN=$T/tun TSS_IP=$T/bin/ip TSS_PIDOF=$T/bin/pidof TSS_KILL=$T/bin/kill \
+        TSS_RESOLV=$T/resolv TSS_TUN=$T/tun TSS_IP=$T/bin/ip TSS_IPTABLES=$T/bin/iptables TSS_PIDOF=$T/bin/pidof TSS_KILL=$T/bin/kill \
         TSS_DF=$T/bin/df TSS_SLEEP=true TSS_FG=1 TSS_TIMER=0 TSS_UPTIME=$T/uptime TSS_ALERT_LIB=$T/alert-lib.sh TS_WATCH=0 TSS_INIT=$T/noinit
     unset TS_STABLE TS_MAX_STRIKES TS_SAFE_RETRY TS_WAN_WAIT TS_WATCH_POLL TS_REVIVE_DELAYS TS_REVIVE_MAX TS_REVIVE_WINDOW TSS_WATCH_TICKS
     mknod "$T/tun" c 1 3 2>/dev/null || mkfifo "$T/tun"
@@ -167,14 +184,28 @@ setup; run check
 check "check: no identity yet is a warning" '[ $RC = 0 ] && grep -q "no saved identity" "$T/out"'
 
 echo "- network"
+NEWONLY='-m conntrack ! --ctstate RELATED,ESTABLISHED -j ts-input'
 setup; echo 100.72.1.2/30 >"$T/wanaddr"; run
-check "CGNAT WAN address: userspace this boot, not sticky" 'last_args | grep -q userspace && [ ! -f "$D/safe-mode" ] && grep -q "cgnat 100.72.1.2" "$D/boot.log"'
-setup; echo 'default via 100.127.0.1 dev rmnet_data0' >"$T/route"; run
-check "CGNAT gateway: userspace" 'last_args | grep -q userspace'
-setup; printf 'nameserver 100.64.0.53\n' >"$T/resolv"; run
-check "CGNAT DNS: userspace" 'last_args | grep -q userspace'
+check "CGNAT WAN address: TUN, said in the boot log" 'last_args | grep -q -- "--tun=tailscale0" && grep -q "mode=tun (configured, cgnat 100.72.1.2)" "$D/boot.log"'
+check "ts-input: only new connections go through it" '[ "$(cat "$T/input")" = "$NEWONLY" ]'
+check "ours goes in before theirs comes out" '[ "$(grep -n -e "-I INPUT" "$T/ipt.log" | head -n 1 | cut -d: -f1)" -lt "$(grep -n -x -e "-D INPUT -j ts-input" "$T/ipt.log" | head -n 1 | cut -d: -f1)" ]'
+check "the trial chain is removed" 'grep -q -x -e "-X luyaz-ts-try" "$T/ipt.log"'
+run stop
+check "stop: our rule is gone before --cleanup" '[ ! -s "$T/input" ] && [ -f "$T/cleaned" ]'
+setup; run
+check "WAN outside CGNAT: the same rule (the SIM can change later)" '[ "$(cat "$T/input")" = "$NEWONLY" ]'
+setup; echo 'default via 100.127.0.1 dev rmnet_data0' >"$T/route"; touch "$T/noconntrack"; run
+check "CGNAT, iptables cannot do it: userspace this boot, not sticky" 'last_args | grep -q userspace && [ ! -f "$D/safe-mode" ] && grep -q "cgnat 100.127.0.1" "$D/boot.log"'
+setup; touch "$T/noconntrack"; run
+check "no CGNAT, iptables cannot do it: TUN with the rule tailscaled made" 'last_args | grep -q tailscale0 && [ "$(cat "$T/input")" = "-j ts-input" ] && grep -q "own stays" "$D/boot.log"'
+setup; printf 'nameserver 100.64.0.53\n' >"$T/resolv"; touch "$T/noconntrack"; run
+check "CGNAT DNS, iptables cannot do it: userspace" 'last_args | grep -q userspace'
+setup; touch "$T/nohook"; run
+check "tailscaled never hooks ts-input: given up, logged, start still done" '[ $RC = 0 ] && grep -q "did not hook" "$D/boot.log"'
+setup; echo 'TS_MODE=userspace' >"$D/tuning.env"; run
+check "userspace: INPUT not touched" '! grep -q INPUT "$T/ipt.log" 2>/dev/null || ! grep -q -e "-I INPUT" "$T/ipt.log"'
 setup; printf 'nameserver 100.100.100.100\nnameserver 100.128.0.1\nnameserver 100.63.255.255\n' >"$T/resolv"; run
-check "100.100.100.100 and addresses just outside /10 are not CGNAT" 'last_args | grep -q tailscale0'
+check "100.100.100.100 and addresses just outside /10 are not CGNAT" 'last_args | grep -q tailscale0 && ! grep -q cgnat "$D/boot.log"'
 setup; : >"$T/route"; export TS_WAN_WAIT=6; run; unset TS_WAN_WAIT
 check "no WAN: started anyway after the wait" 'last_args | grep -q tailscale0 && grep -q "no default route after 6s" "$D/boot.log"'
 setup; export TSS_TUN=/proc/nonexistent/tun; run

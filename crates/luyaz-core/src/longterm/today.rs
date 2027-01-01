@@ -238,6 +238,87 @@ pub fn build(dir: &Path, now: i64, trusted: bool, incidents: &Value) -> Value {
     })
 }
 
+/// The longest absence [`away`] answers for.
+const AWAY_MAX_S: i64 = 7 * DAY_S;
+
+/// `GET /v2/timeline/away?s=<seconds>`: what happened in the last `secs` seconds, one item per
+/// kind with its count, worst first: the touch screen's 「离开」 line on the lock (1217-P2). Reads
+/// the same files as [`build`], across midnight. A boot is left out (the screen's own process is
+/// younger than it), and a scenario that came back to where it was. Only kinds, counts and
+/// scenario names: anybody who picks the device up reads that line.
+pub fn away(dir: &Path, now: i64, trusted: bool, secs: i64, incidents: &Value) -> Value {
+    if !trusted {
+        return json!({"available": true, "clock_trusted": false, "items": []});
+    }
+    let since = now - secs.clamp(0, AWAY_MAX_S);
+    let within = |t: Option<i64>| t.is_some_and(|t| (since..=now + 60).contains(&t));
+    let (mut down, mut fixed, mut unfixed) = (0u32, 0u32, 0u32);
+    let mut scenarios: Vec<Value> = Vec::new();
+    // one drop is written twice (the data call's line and the link watch's): only a down after
+    // an up counts, the ups without a wall time included
+    let mut was_down = false;
+    for v in lines(&dir.join("events.jsonl")) {
+        let inside = within(v["t"].as_i64());
+        if v["k"] == "link" {
+            let is_down = v["state"] == "down";
+            down += (inside && is_down && !was_down) as u32;
+            was_down = is_down;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        match v["k"].as_str() {
+            Some("scenario") => scenarios.push(v),
+            Some("repair") => match v["phase"].as_str() {
+                Some("confirmed" | "unverified") => fixed += 1,
+                _ => unfixed += 1,
+            },
+            _ => {}
+        }
+    }
+    let one = |kind: &str, n: u32, zh: String, en: String, tone: &str| {
+        json!({"kind": kind, "n": n, "text_zh": zh, "text_en": en, "tone": tone})
+    };
+    let mut items: Vec<Value> = Vec::new();
+    let mut alerts: Vec<(&str, &str, u32)> = Vec::new();
+    for i in ["open", "closed"].iter().flat_map(|s| incidents[*s].as_array().into_iter().flatten()) {
+        let zh = i["name_zh"].as_str().unwrap_or("");
+        if zh.is_empty() || !within(i["from"].as_i64()) {
+            continue;
+        }
+        match alerts.iter_mut().find(|a| a.0 == zh) {
+            Some(a) => a.2 += 1,
+            None => alerts.push((zh, i["name_en"].as_str().unwrap_or(zh), 1)),
+        }
+    }
+    for (zh, en, n) in alerts {
+        let times = if n > 1 { (format!(" {n} 次"), format!(" ×{n}")) } else { Default::default() };
+        items.push(one("incident", n, format!("{zh}告警{}", times.0), format!("{en} alert{}", times.1), "bad"));
+    }
+    if down > 0 {
+        items.push(one("link_down", down, format!("蜂窝断过 {down} 次"), format!("link dropped ×{down}"), "bad"));
+    }
+    if unfixed > 0 {
+        items.push(one("repair_failed", unfixed, format!("自动修复没成 {unfixed} 次"), format!("repair failed ×{unfixed}"), "warn"));
+    }
+    if let (Some(first), Some(last)) = (scenarios.first(), scenarios.last())
+        && (first["from"].is_null() || first["from"] != last["to"])
+    {
+        let name = last["name"].as_str().filter(|n| !n.is_empty()).or(last["to"].as_str()).unwrap_or("");
+        let (n, ok) = (scenarios.len() as u32, last["ok"].as_bool() != Some(false));
+        if ok && !name.is_empty() {
+            items.push(one("scenario", n, format!("切到{name}"), format!("now {name}"), "neutral"));
+        } else if !ok {
+            items.push(one("scenario", n, "情景没切成".into(), "scenario switch failed".into(), "warn"));
+        }
+    }
+    if fixed > 0 {
+        items.push(one("repair", fixed, format!("自动修复 {fixed} 次"), format!("repaired ×{fixed}"), "ok"));
+    }
+    json!({"available": true, "clock_trusted": true, "since": since, "now": now, "items": items})
+}
+
 /// How far back `GET /v2/battery/history` looks.
 const BATTERY_WINDOW_S: i64 = 7 * DAY_S;
 
@@ -300,6 +381,15 @@ impl Source {
         let (now, trusted) = (self.clock)();
         let incidents = super::regress::io::incidents(&self.alerts);
         build(dir, now, trusted, &incidents)
+    }
+
+    /// `GET /v2/timeline/away`'s `data` (blocking: reads files).
+    pub fn away(&self, secs: i64) -> Value {
+        let Some(dir) = &self.dir else {
+            return json!({"available": false});
+        };
+        let (now, trusted) = (self.clock)();
+        away(dir, now, trusted, secs, &super::regress::io::incidents(&self.alerts))
     }
 
     /// `GET /v2/battery/history`'s `data` (blocking: reads a file).
@@ -476,6 +566,52 @@ mod tests {
         // no files at all: an empty day
         let v = build(&dir("none"), DAY + 3600, true, &Value::Null);
         assert_eq!(v["events"], json!([]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn away_counts_by_kind_worst_first() {
+        let d = dir("away");
+        let now = DAY + 3600; // 01:00, away since 22:00 yesterday
+        let secs = 3 * 3600;
+        write(
+            &d,
+            "events.jsonl",
+            &[
+                json!({"t": now - secs - 1, "k": "link", "state": "down"}),
+                json!({"t": DAY - 600, "k": "repair", "phase": "confirmed", "item": "wifi"}),
+                json!({"t": null, "k": "link", "state": "up"}),
+                json!({"t": DAY - 500, "k": "link", "state": "down", "cause": "other"}),
+                json!({"t": DAY - 499, "k": "link", "state": "down", "status": "connecting"}),
+                json!({"t": DAY - 400, "k": "link", "state": "up"}),
+                json!({"t": DAY + 10, "k": "boot", "boot": "b"}),
+                json!({"t": DAY + 20, "k": "link", "state": "down"}),
+                json!({"t": DAY + 30, "k": "scenario", "from": "home", "to": "away", "name": "外出", "ok": true}),
+                json!({"t": DAY + 40, "k": "charge", "state": "start"}),
+            ],
+        );
+        let inc = json!({"open": [{"name_zh": "CHILL 出口", "name_en": "CHILL exit", "from": DAY + 5}],
+                         "closed": [{"name_zh": "CHILL 出口", "name_en": "CHILL exit", "from": DAY - 5, "to": DAY},
+                                    {"name_zh": "旧的", "name_en": "old", "from": now - secs - 9, "to": DAY}]});
+        let v = away(&d, now, true, secs, &inc);
+        let zh: Vec<&str> = v["items"].as_array().unwrap().iter().map(|i| i["text_zh"].as_str().unwrap()).collect();
+        assert_eq!(zh, ["CHILL 出口告警 2 次", "蜂窝断过 2 次", "切到外出", "自动修复 1 次"]);
+        // nothing in the window, no clock: no items
+        assert_eq!(away(&d, now, true, 60, &Value::Null)["items"], json!([]));
+        let v = away(&d, now, false, secs, &inc);
+        assert_eq!((v["clock_trusted"].clone(), v["items"].clone()), (json!(false), json!([])));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn away_leaves_out_a_scenario_that_came_back() {
+        let d = dir("awayback");
+        let sw = |t: i64, from: &str, to: &str, ok: bool| json!({"t": DAY + t, "k": "scenario", "from": from, "to": to, "name": to, "ok": ok});
+        write(&d, "events.jsonl", &[sw(1, "home", "away", true), sw(2, "away", "home", true)]);
+        assert_eq!(away(&d, DAY + 100, true, 200, &Value::Null)["items"], json!([]));
+        write(&d, "events.jsonl", &[sw(1, "home", "away", true), sw(2, "away", "office", false)]);
+        let v = away(&d, DAY + 100, true, 200, &Value::Null);
+        assert_eq!((v["items"][0]["text_zh"].as_str(), v["items"][0]["tone"].as_str()), (Some("情景没切成"), Some("warn")));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

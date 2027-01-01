@@ -4,6 +4,7 @@
 //! (ui_model::Model): the page code does not know where it came from.
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+mod adblock;
 mod apn;
 mod battery;
 mod cellular;
@@ -22,6 +23,7 @@ mod place;
 mod radio;
 mod power;
 mod refresh;
+mod ringlock;
 mod share;
 pub use share::{secret_shown, Stage as ShareStage, SECRET_FLAG};
 mod sms;
@@ -84,6 +86,8 @@ pub enum Sub {
     Usage,
     /// 电池与充电: the one home of everything about charging
     Battery,
+    /// 去广告: opened from 系统
+    Adblock,
 }
 
 pub const SUBS: &[Sub] = &[
@@ -111,6 +115,7 @@ pub const SUBS: &[Sub] = &[
     Sub::LogDetail,
     Sub::Usage,
     Sub::Battery,
+    Sub::Adblock,
 ];
 
 /// The title = the words on the way in.
@@ -140,6 +145,7 @@ fn sub_title(s: Sub) -> &'static str {
         Sub::LogDetail => n_("详情"),
         Sub::Usage => n_("流量"),
         Sub::Battery => n_("电池与充电"),
+        Sub::Adblock => n_("去广告"),
     }
 }
 
@@ -240,6 +246,7 @@ pub struct Ui {
     pub sh: share::Drawer,
     pub es: esim::Esim,
     pub ds: dualsim::DualSim,
+    pub adblock: adblock::AdPage,
     pub st: speed::Speed,
     pub lad: ladder::Ladder,
     pub ts: exit::TsPage,
@@ -270,6 +277,8 @@ pub struct Ui {
     pub refreshes: u32,
     /// the touch gate in front of the touchscreen (ui_touch_filter)
     tgate: logic::TGate,
+    /// the ring lock over a screen back from dark (ringlock.rs)
+    rl: ringlock::RingLock,
     /// the screen went off by itself (not with the power key): a double tap wakes it
     pub auto_slept: bool,
     /// started with the screen off (an exec): wait for a real touch before auto-off acts
@@ -442,6 +451,9 @@ impl Ui {
         if dark {
             // the password never outlives a lit screen (DR2-1): not there when it wakes
             self.share_close();
+            self.rl_dark();
+        } else {
+            self.rl_wake();
         }
         if !self.refresh_timer.is_null() {
             if dark {
@@ -518,6 +530,7 @@ impl Ui {
             Sub::Usage => self.usage_paint(),
             Sub::Ladder => self.ladder_paint(),
             Sub::Battery => self.battery_on_open(),
+            Sub::Adblock => self.adblock_paint(),
             _ => {}
         }
     }
@@ -644,8 +657,10 @@ impl Ui {
     /// one that went off by itself wakes on a double tap. Returns whether LVGL gets the press.
     pub fn touch_filter(&mut self, pressed: bool, x: i32, y: i32) -> bool {
         let lit = self.bl_is_on();
-        let f = self.tgate.step(lit, self.auto_slept && self.autooff_ms != 0, pressed, x, y, lv::tick_get() as i64);
+        let dtap = self.auto_slept && self.autooff_ms != 0 && self.rl_dtap_ok();
+        let f = self.tgate.step(lit, dtap, pressed, x, y, lv::tick_get() as i64);
         if f & logic::TG_WAKE != 0 {
+            self.rl.woke_dtap = true;
             self.src.bl_on();
             self.sync();
             self.auto_slept = false;
@@ -653,7 +668,24 @@ impl Ui {
             // SAFETY: LVGL is initialised; NULL = every display
             unsafe { sys::lv_display_trigger_activity(std::ptr::null_mut()) };
         }
-        f & logic::TG_FORWARD != 0
+        let fwd = f & logic::TG_FORWARD != 0;
+        // the finger that finished the turn goes nowhere, however long it stays down, and no
+        // finger reaches the page while the door is still opening
+        if ringlock::opening() {
+            self.rl.swallow = pressed;
+            return false;
+        }
+        if self.rl.swallow {
+            self.rl.swallow = pressed;
+            return false;
+        }
+        if !self.rl_holds() {
+            self.rl_touched(fwd && pressed);
+            return fwd;
+        }
+        // locked: the ring gets the finger (a press the gate holds back is not one), the page none
+        self.rl_touch(fwd && pressed, x, y);
+        false
     }
 
     // ---- shared chrome ----
@@ -855,6 +887,8 @@ pub fn create(conf: Conf, launch: Launch, model: Rc<Model>, src: Box<dyn Source>
             src.bl_on(); // started lit: replace the vendor boot preset (1..5) with the saved level
         }
     }
+    let ring_lock = conf.ring_lock;
+    let lock_code = conf.lock_code;
     let (mut auto_slept, mut wake_guard) = (false, false);
     if launch.screen_off != 0 && !src.bl_panel_lit(&model) {
         auto_slept = launch.screen_off == 1 && autooff_ms != 0;
@@ -933,6 +967,7 @@ pub fn create(conf: Conf, launch: Launch, model: Rc<Model>, src: Box<dyn Source>
         sh: share::Drawer::default(),
         es: esim::Esim::default(),
         ds: dualsim::DualSim::default(),
+        adblock: adblock::AdPage::default(),
         st: speed::Speed::default(),
         lad: ladder::Ladder::default(),
         ts: exit::TsPage::default(),
@@ -953,6 +988,8 @@ pub fn create(conf: Conf, launch: Launch, model: Rc<Model>, src: Box<dyn Source>
         c_tile_on: [-1, -1],
         refreshes: 0,
         tgate: logic::TGate::default(),
+        // an exec in the dark (the theme switches only then) comes back locked
+        rl: ringlock::RingLock::new(ring_lock, ring_lock && wake_guard, auto_slept).with_code(lock_code),
         auto_slept,
         wake_guard,
         wake_idle_last: lv::tick_get(),
@@ -1038,6 +1075,8 @@ pub fn create(conf: Conf, launch: Launch, model: Rc<Model>, src: Box<dyn Source>
     u.build_sub_usage(p_usage);
     let p_battery = u.sub_page[Sub::Battery as usize];
     u.build_sub_battery(p_battery);
+    let p_adblock = u.sub_page[Sub::Adblock as usize];
+    u.build_sub_adblock(p_adblock);
     u.sub_close();
 
     // lay out first: switching tile on tiles without a size leaves stale scroll state
@@ -1084,6 +1123,7 @@ pub fn create(conf: Conf, launch: Launch, model: Rc<Model>, src: Box<dyn Source>
         u.build_radio();
         u.build_exit_menu();
         u.build_share();
+        u.build_ring_lock();
         // the last one built: it covers every sheet
         u.build_lost_screen();
         u.key_timer = lv::Timer::create(power::key_poll_cb, 50);

@@ -359,3 +359,37 @@ fn legacy_bools_and_missing_or_broken_policies_cannot_offer_a_write() {
     let v = hub_with(1, 0, "user").read(|st| view(st, &a, &Busy::default(), Lang::Zh));
     assert!(!v.mode_dis && html(&v).contains("尚未验证"));
 }
+
+#[test]
+fn usb_link_rows_and_zombie_note() {
+    let link = |d: Value| {
+        let hub = hub_with(1, 0, "user");
+        hub.apply(&Frame {
+            event: "block".into(),
+            data: json!({"epoch":"e","name":"usb_link","revision":2,"observed_at":2,"stale":false,"data":d})
+                .to_string(),
+        });
+        hub
+    };
+    // an older core: no block, every row is a dash and no note
+    let hub = hub_with(1, 0, "user");
+    let v = hub.read(|st| view(st, &agent(None), &Busy::default(), Lang::Zh));
+    assert!(v.link.iter().all(|r| r.value == "—") && v.link_note.is_none());
+    // connected, bridged
+    let hub = link(json!({"udc_state":"configured","speed":"super-speed-plus","pid":"0x1405","functions":["gsi.ecm"],
+        "netdev":{"name":"ecm0","carrier":true,"operstate":"up","bridged":true,"zombie":false}}));
+    let v = hub.read(|st| view(st, &agent(None), &Busy::default(), Lang::Zh));
+    let vals: Vec<_> = v.link.iter().map(|r| r.value.as_str()).collect();
+    assert_eq!(vals, ["已连接", "super-speed-plus", "gsi.ecm (0x1405)", "ecm0 · 有载波 · 已入桥"], "{vals:?}");
+    assert!(v.link_note.is_none());
+    let h = html(&v);
+    assert!(h.contains("id=\"usb-link-net\"") && !h.contains("</script"), "{h}");
+    // zombie: said once, English has no CJK
+    let hub = link(json!({"udc_state":"not attached","speed":null,"pid":"0x1225","functions":["mass_storage.0"],
+        "netdev":{"name":"ecm0","carrier":null,"operstate":null,"bridged":null,"zombie":true}}));
+    let v = hub.read(|st| view(st, &agent(None), &Busy::default(), Lang::Zh));
+    assert!(v.link_note.is_some() && v.link[0].value == "未接主机" && v.link[1].value == "—");
+    let en = hub.read(|st| view(st, &agent(None), &Busy::default(), Lang::En));
+    assert!(en.link.iter().all(|r| !cjk(&r.value) && !cjk(r.label)));
+    assert!(!cjk(en.link_note.unwrap()));
+}

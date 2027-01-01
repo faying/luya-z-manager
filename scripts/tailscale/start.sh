@@ -39,10 +39,16 @@
 #   - /data/tailscale/disabled present: never started.
 #   - Kernel TUN mode (tailscale0) changes routing and iptables; userspace mode
 #     changes neither, and still accepts tailnet connections to the device's
-#     own 0.0.0.0 listeners (ssh :2222, :9090). Userspace is used instead of
-#     TUN for this boot when the WAN address, gateway or a DNS server is in
-#     100.64.0.0/10 (tailscaled's ts-input drops that range on every other
-#     interface, ahead of the ESTABLISHED accept), or when there is no TUN.
+#     own 0.0.0.0 listeners (ssh :2222, :9090), but it routes nothing for the
+#     LAN. Userspace is used instead of TUN when there is no TUN.
+#   - Carriers that use 100.64.0.0/10 themselves: tailscaled's ts-input drops
+#     that range on every other interface, ahead of the ESTABLISHED accept, so
+#     replies from a carrier DNS server or gateway there would be lost. In TUN
+#     mode its "INPUT -j ts-input" is therefore replaced by one that only new
+#     connections go through (input_fix): replies pass, a stranger in that
+#     range is still dropped. Always done, not only when the WAN is in that
+#     range at start: the SIM can change while tailscaled runs. If iptables
+#     cannot do it (input_can), such a WAN still means userspace.
 #   - Boot strikes: a boot that started TUN mode and did not stay up for
 #     TS_STABLE seconds is a strike. TS_MAX_STRIKES in a row → safe mode
 #     (/data/tailscale/safe-mode): userspace from then on. After TS_SAFE_RETRY
@@ -128,6 +134,7 @@ BOOT_ID_FILE=${TSS_BOOT_ID:-/proc/sys/kernel/random/boot_id}
 RESOLV=${TSS_RESOLV:-/tmp/resolv.conf.d/resolv.conf.auto}
 TUN=${TSS_TUN:-/dev/net/tun}
 IP=${TSS_IP:-ip}
+IPT=${TSS_IPTABLES:-iptables}
 PIDOF=${TSS_PIDOF:-pidof}
 KILL=${TSS_KILL:-kill}
 SLEEP=${TSS_SLEEP:-sleep}
@@ -283,6 +290,50 @@ cgnat_hit() { # prints the first offending address, returns 0 if any
     return 1
 }
 
+# ── ts-input: new connections only (see the header) ─────────────────────────
+ipt() { $IPT -w 5 "$@" 2>/dev/null; }
+NEWONLY="-m conntrack ! --ctstate RELATED,ESTABLISHED"
+input_can() { # can iptables do it? tried in a chain nothing jumps to
+    ipt -N luyaz-ts-try || ipt -F luyaz-ts-try || return 1
+    # shellcheck disable=SC2086 # NEWONLY is deliberately word-split, here and below
+    ipt -A luyaz-ts-try $NEWONLY -j RETURN
+    _rc=$?
+    ipt -F luyaz-ts-try
+    ipt -X luyaz-ts-try
+    return $_rc
+}
+input_unfix() { # before --cleanup, which only knows tailscaled's own rule
+    # shellcheck disable=SC2086
+    while ipt -D INPUT $NEWONLY -j ts-input; do :; done
+    return 0
+}
+input_fix() { # tailscaled hooks ts-input once it is up: wait for that, then swap
+    _n=0
+    while [ "$_n" -lt "$1" ]; do
+        if ipt -C INPUT -j ts-input; then
+            # ours first, then theirs: never a moment without either
+            # shellcheck disable=SC2086
+            ipt -C INPUT $NEWONLY -j ts-input || ipt -I INPUT 1 $NEWONLY -j ts-input || {
+                log "ts-input: could not add the new-connections-only rule; tailscaled's own stays"
+                return 1
+            }
+            ipt -D INPUT -j ts-input
+            log "ts-input: new connections only"
+            return 0
+        fi
+        $SLEEP 1
+        _n=$((_n + 1))
+    done
+    # shellcheck disable=SC2086
+    ipt -C INPUT $NEWONLY -j ts-input && return 0
+    log "ts-input: tailscaled did not hook it within ${1}s"
+    return 1
+}
+ts_cleanup() { # what a TUN tailscaled leaves: ip rules, table 52, ts-* chains
+    input_unfix
+    run_bounded 30 "$BIN" --cleanup >/dev/null 2>&1
+}
+
 # run_bounded <seconds> <cmd...>: our own child, killed when it overruns (124).
 # Real sleep on purpose (not $SLEEP): the limit is wall time.
 run_bounded() {
@@ -401,7 +452,7 @@ revive_tick() {
     rv_write
     log "watch: restarting tailscaled (down ${_d}s+; restart $RV_WN of $TS_REVIVE_MAX in this window)"
     # a TUN tailscaled that died leaves ip rules, table 52 and ts-* chains behind
-    run_bounded 30 "$BIN" --cleanup >/dev/null 2>&1
+    ts_cleanup
     rm -f "$MODE_FILE"
     live_pid "$LOCK/pid" >/dev/null || rm -rf "$LOCK"
     if mkdir "$LOCK" 2>/dev/null; then
@@ -506,7 +557,7 @@ fg() {
     fg_backoff
     watch_kill
     stray_stop
-    run_bounded 30 "$BIN" --cleanup >/dev/null 2>&1
+    ts_cleanup
     pick_mode
     if [ -f "$DISABLED" ]; then
         log "disabled while waiting: not started"
@@ -530,7 +581,7 @@ up_after() {
     _i=0
     while [ ! -S "$SOCK" ] && [ "$_i" -lt 30 ]; do $SLEEP 1; _i=$((_i + 1)); done
     [ -S "$SOCK" ] || log "socket $SOCK not there after ${_i}s"
-    ts_up
+    ts_up "$(cat "$MODE_FILE" 2>/dev/null)"
     net_tune_ts0 "$(cat "$MODE_FILE" 2>/dev/null)"
     if [ "${TSS_FIRST:-0}" = 1 ] && [ "$TIMER" = 1 ] && [ -n "$TSS_NOW" ]; then
         if [ "$TSS_WHY" = safe-mode ]; then _t=$TS_SAFE_RETRY; else _t=$TS_STABLE; fi
@@ -545,24 +596,29 @@ cleanup_after_stop() {
     load_config
     _i=0
     while [ -n "$($PIDOF tailscaled 2>/dev/null)" ] && [ $_i -lt 15 ]; do $SLEEP 1; _i=$((_i + 1)); done
-    run_bounded 30 "$BIN" --cleanup >/dev/null 2>&1
+    ts_cleanup
     _rc=$?
     rm -f "$MODE_FILE"
     log "stopped (procd; cleanup rc=$_rc)"
 }
 
 # ── worker: everything rc.local must not wait for ───────────────────────────
-ts_up() { # "up" with this config, bounded
+ts_up() { # <mode>: "up" with this config, bounded
     if [ -z "$TS_ROUTES" ]; then
         TS_ROUTES=$($IP -o -4 addr show br-lan 2>/dev/null | awk '{print $4; exit}' |
             awk -F'[./]' 'NF == 5 && $5 == 24 {print $1 "." $2 "." $3 ".0/24"}')
     fi
+    # next to "up", not after it: "up" may need the replies ts-input would drop
+    _fix=
+    [ "$1" = tun ] && { input_fix 120 & _fix=$!; }
     run_bounded "${TSS_UP_LIMIT:-90}" "$D/tailscale" --socket="$SOCK" up ${TS_ROUTES:+--advertise-routes=$TS_ROUTES} \
         --accept-routes="$TS_ACCEPT_ROUTES" --accept-dns="$TS_ACCEPT_DNS" \
         ${TS_EXIT_NODE:+--exit-node=$TS_EXIT_NODE --exit-node-allow-lan-access} \
         --hostname="$TS_HOSTNAME" --timeout=60s >"$RUN/tailscale-up.log" 2>&1
     _rc=$?
     log "up rc=$_rc: $(tail -n 1 "$RUN/tailscale-up.log" 2>/dev/null)"
+    [ -n "$_fix" ] && wait "$_fix"
+    return 0
 }
 
 # After "up" tailscale0 exists (TUN mode; userspace has none): its RPS
@@ -621,7 +677,10 @@ pick_mode() { # sets NOW FIRST N STABLE MODE WHY TS_ROUTES _w; waits for the WAN
     if [ -z "$(wan_default)" ]; then
         log "no default route after ${_w}s; starting anyway"
     elif [ "$MODE" = tun ]; then
-        _bad=$(cgnat_hit) && { MODE=userspace WHY="cgnat $_bad"; }
+        if _bad=$(cgnat_hit); then
+            WHY="$WHY, cgnat $_bad"
+            input_can || MODE=userspace
+        fi
     fi
 }
 
@@ -655,7 +714,7 @@ worker() {
     _i=0
     while [ ! -S "$SOCK" ] && [ "$_i" -lt 30 ]; do $SLEEP 1; _i=$((_i + 1)); done
     [ -S "$SOCK" ] || log "socket $SOCK not there after ${_i}s"
-    ts_up
+    ts_up "$MODE"
     net_tune_ts0 "$MODE"
 
     if [ "$FIRST" = 1 ] && [ "$TIMER" = 1 ] && [ -n "$NOW" ]; then
@@ -766,7 +825,7 @@ stop() {
     _p=$($PIDOF tailscaled)
     [ -n "$_p" ] && $KILL -9 $_p 2>/dev/null
     # removes what a TUN tailscaled leaves behind: ip rules 52xx, table 52, ts-* chains
-    run_bounded 30 "$BIN" --cleanup >/dev/null 2>&1
+    ts_cleanup
     _rc=$?
     rm -f "$MODE_FILE"
     log "stopped (${1:-stop}; cleanup rc=$_rc)"

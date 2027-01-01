@@ -1222,7 +1222,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "luyaz-alerts"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "serde",
@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "luyaz-core"
-version = "1.141.1"
+version = "1.151.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1262,6 +1262,7 @@ dependencies = [
  "luyaz-persist",
  "luyaz-policy",
  "luyaz-scenario",
+ "luyaz-sms-code",
  "luyaz-sms-forward",
  "luyaz-speedtest",
  "luyaz-wifi",
@@ -1360,13 +1361,17 @@ dependencies = [
 
 [[package]]
 name = "luyaz-sentinel"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "libc",
  "luyaz-alerts",
  "luyaz-wifi",
  "serde_json",
 ]
+
+[[package]]
+name = "luyaz-sms-code"
+version = "0.1.0"
 
 [[package]]
 name = "luyaz-sms-forward"
@@ -1394,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "luyaz-ui"
-version = "1.45.2"
+version = "1.53.0"
 dependencies = [
  "libc",
  "lvgl-sys",
@@ -1405,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "luyaz-web"
-version = "1.79.0"
+version = "1.85.2"
 dependencies = [
  "askama",
  "axum",
@@ -1416,6 +1421,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "luyaz-api",
+ "luyaz-sms-code",
  "reqwest",
  "serde",
  "serde_json",

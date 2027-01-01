@@ -91,6 +91,8 @@ const PAGES: &[(&str, &str)] = &[
 ];
 
 /// The token and the sources for a write: Ok = the client's name.
+// the Err is the ready-made HTTP reply; boxing it is not worth changing the signature.
+#[allow(clippy::result_large_err)]
 fn admit_act(req: &Request) -> Result<String, Response> {
     let (name, perm) = admit_perm(req)?;
     if perm != Perm::Act {
@@ -168,11 +170,9 @@ pub fn authority(name: &str, layer: &str, auto: bool, page: Option<&str>) -> Val
 /// `shape` plus an `authority` object on trial/done replies (`who` = token name, layer).
 pub fn shape_as(code: u16, v: &Value, url: Option<String>, who: Option<(&str, &str)>) -> Value {
     let mut out = shape_inner(code, v, url.clone());
-    if let (Some((name, layer)), Some(state)) = (who, out["state"].as_str()) {
-        if state == "trial" || state == "done" {
-            let auto = state == "trial" && out["rollback_enabled"] != false;
-            out["authority"] = authority(name, layer, auto, url.as_deref());
-        }
+    if let (Some((name, layer)), Some(state)) = (who, out["state"].as_str()) && (state == "trial" || state == "done") {
+        let auto = state == "trial" && out["rollback_enabled"] != false;
+        out["authority"] = authority(name, layer, auto, url.as_deref());
     }
     out
 }

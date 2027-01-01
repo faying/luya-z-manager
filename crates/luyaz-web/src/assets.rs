@@ -56,7 +56,7 @@ const SYS_CSS: [&str; 7] = [
 ];
 /// The other batch-5c pages (SIM, STC, STK, AT, processes, enable-ADB, DNS), one source
 /// file per page so they can be written in parallel.
-const DEV_CSS: [&str; 7] = [
+const DEV_CSS: [&str; 8] = [
     include_str!("../static/dev/sim.css"),
     include_str!("../static/dev/stc.css"),
     include_str!("../static/dev/stk.css"),
@@ -64,6 +64,7 @@ const DEV_CSS: [&str; 7] = [
     include_str!("../static/dev/processes.css"),
     include_str!("../static/dev/enable_adb.css"),
     include_str!("../static/dev/dns.css"),
+    include_str!("../static/dev/adblock.css"),
 ];
 /// Its own asset: the device page's first load was 13 bytes over 40 KiB with the other 5c CSS in.
 const DEVICE_CSS: &str = include_str!("../static/dev/device.css");

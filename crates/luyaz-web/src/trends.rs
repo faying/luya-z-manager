@@ -186,6 +186,8 @@ fn tick_label(v: f64) -> String {
 /// MiniChart's geometry: x across the window ending at the newest sample, y from 0 to `max` (or
 /// the largest value × 1.1, at least 1). Whole-number points: the line is resent every push, and
 /// a pixel of the 600×120 box is finer than the card shows it.
+// the type is used only here; an alias would only move it.
+#[allow(clippy::type_complexity)]
 fn plot(
     samples: &[Sample],
     series: &[(fn(&Sample) -> Option<f64>, bool)],

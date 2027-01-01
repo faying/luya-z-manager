@@ -463,3 +463,40 @@ async fn mark_read_and_delete_read_back_through_the_list() {
     assert_eq!(uniq.len(), ids.len());
     assert!(ids.iter().all(|i| i.starts_with("lw-")), "{ids:?}");
 }
+
+#[test]
+fn the_code_card_lasts_ten_minutes_on_the_device_clock() {
+    // 2026-12-21 14:32:00 on the device clock
+    let at = 1_797_863_520_i64;
+    let data = json!({"latest_code": {"at": at, "code": "482913", "from": "10086"}});
+    let card = latest(&data, at + 185, Lang::Zh).unwrap();
+    assert_eq!(
+        card,
+        Latest {
+            code: "482913".into(),
+            from: "10086".into(),
+            when: "14:32 · 3 分钟前".into()
+        }
+    );
+    assert!(latest(&data, at + 600, Lang::Zh).is_some());
+    assert_eq!(latest(&data, at + 601, Lang::Zh), None);
+    assert_eq!(latest(&json!({"latest_code": null}), at, Lang::Zh), None);
+    assert_eq!(latest(&json!({"list": []}), at, Lang::Zh), None);
+}
+
+#[test]
+fn only_received_rows_carry_a_code() {
+    let list = vec![
+        m(1, "10086", "验证码 482913", "1", None),
+        m(2, "10086", "验证码 135790", "0", None),
+        m(3, "10086", "验证码 246810", "2", None),
+        m(4, "10086", "你好", "1", None),
+    ];
+    let hub = hub_with(None);
+    let v = hub.read(|st| view(st, &got(list), None, Lang::Zh, true));
+    let List::Rows(rows) = v.list else {
+        panic!("rows")
+    };
+    let codes: Vec<_> = rows.iter().map(|r| r.code.as_deref()).collect();
+    assert_eq!(codes, [Some("482913"), Some("135790"), None, None]);
+}

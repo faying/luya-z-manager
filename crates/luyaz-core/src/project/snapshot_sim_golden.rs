@@ -54,6 +54,7 @@ fn inputs(sim: Value, uci_sets: Vec<BTreeMap<String, String>>) -> Inputs {
         now_epoch: 1_794_823_071,
         standby_signal: None,
         sms_list: None,
+        sms_latest_code: None,
         lan_if: no(),
         wan4_if: no(),
         wan6_if: no(),

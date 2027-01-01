@@ -280,7 +280,7 @@ mkdir -p "$PL/scripts"
 # luyaz-recover.sh 由设备端放成 /data/luyaz/ship/luyaz-recover.sh（自检过才放，已有就不换；rc.local 那一行只由 recover 组件加）
 # 去掉 luyaz-ship.sh、core-trial.sh、luyaz-recover.sh 以后，这张表要和 luyaz-ship.sh 的 SCRIPTS_FILES + SCRIPTS_INITS
 # 一致（u60 ship scripts，touch-ui docs/SHIP.md）。
-for f in alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh VERSION \
+for f in alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh adblock.sh VERSION \
          luyaz-ship.sh core-trial.sh luyaz-recover.sh \
          luyaz-core.init luyaz-sentinel.init luyaz-web.init; do
   [ -f "$TOUCH_REPO/scripts/$f" ] || die "缺 $TOUCH_REPO/scripts/$f"

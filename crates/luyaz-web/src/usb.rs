@@ -192,6 +192,11 @@ pub struct View {
     pub pb_busy: Option<bool>,
     pub port: Vec<Row>,
     pub port_stale: bool,
+    /// the core's `usb_link` block (1217-U3), read only
+    pub link: Vec<Row>,
+    pub link_stale: bool,
+    /// a zombie gadget netdev, said in one sentence
+    pub link_note: Option<&'static str>,
     pub chg: Vec<Row>,
     pub chg_stale: bool,
     pub chg_err: Option<String>,
@@ -246,6 +251,76 @@ fn yes_no(
     }
 }
 
+/// A `usb_link` field: the text, or None when the block or the field is missing/null.
+fn link_text(st: &St, k: &str) -> Option<String> {
+    text(&block(st, "usb_link")?.0[k])
+}
+
+fn link_netdev(st: &St) -> Option<&Value> {
+    block(st, "usb_link").map(|(d, _)| &d["netdev"]).filter(|n| n.is_object())
+}
+
+/// The gadget's USB link rows (1217-U3): the host, the speed, what the gadget offers, the netdev.
+fn link_rows(st: &St, l: Lang) -> Vec<Row> {
+    let row = |id, label, value: Option<String>, mono| Row {
+        id,
+        label,
+        value: value.unwrap_or_else(dash),
+        sub: None,
+        mono,
+        data: true,
+    };
+    let host = link_text(st, "udc_state").map(|s| match s.as_str() {
+        "not attached" => l.pick("No host", "未接主机").to_owned(),
+        "configured" => l.pick("Connected", "已连接").to_owned(),
+        _ => s,
+    });
+    let funcs = block(st, "usb_link").and_then(|(d, _)| {
+        d["functions"].as_array().map(|a| {
+            a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" + ")
+        })
+    });
+    let gadget = match (funcs.filter(|f| !f.is_empty()), link_text(st, "pid")) {
+        (Some(f), Some(p)) => Some(format!("{f} ({p})")),
+        (f, p) => f.or(p),
+    };
+    let net = link_netdev(st).and_then(|n| {
+        let name = n["name"].as_str()?;
+        if n["zombie"] == true {
+            return Some(match l {
+                Lang::En => format!("{name} · leftover entry"),
+                Lang::Zh => format!("{name} · 残留项"),
+            });
+        }
+        let carrier = match n["carrier"].as_bool() {
+            Some(true) => l.pick("carrier", "有载波"),
+            Some(false) => l.pick("no carrier", "无载波"),
+            None => "—",
+        };
+        let bridge = match n["bridged"].as_bool() {
+            Some(true) => l.pick("in the LAN bridge", "已入桥"),
+            Some(false) => l.pick("not in the bridge", "未入桥"),
+            None => "—",
+        };
+        Some(format!("{name} · {carrier} · {bridge}"))
+    });
+    vec![
+        row("usb-link-host", l.pick("Host link", "主机连接"), host, false),
+        row("usb-link-speed", l.pick("Speed", "速率"), link_text(st, "speed"), true),
+        row("usb-link-gadget", l.pick("Function", "功能"), gadget, true),
+        row("usb-link-net", l.pick("Network port", "网口"), net, true),
+    ]
+}
+
+fn link_note(st: &St, l: Lang) -> Option<&'static str> {
+    (link_netdev(st)?["zombie"] == true).then(|| {
+        l.pick(
+            "A network port entry is left over from an earlier USB connection; its device is gone. Nothing to do: it clears itself once a host connects again.",
+            "有一个网口项是上次 USB 连接留下的，它的设备已经没了。不用处理：下次接上主机会自行清掉。",
+        )
+    })
+}
+
 pub fn view(st: &St, a: &Agent, busy: &Busy, l: Lang) -> View {
     let p = a.port.as_ref();
     let a_stale = a.stale();
@@ -265,8 +340,6 @@ pub fn view(st: &St, a: &Agent, busy: &Busy, l: Lang) -> View {
     let cable = p.and_then(|p| p.connect).or(no_cc.then_some(false));
     let pb_block = block(st, "powerbank");
     let pb = powerbank(st);
-    let mt = mode.as_deref().map_or_else(dash, str::to_uppercase);
-
     // status (the old StatusBlock)
     let (mut tone, state, mut reason) = match (p, &a.fail) {
         (None, Some(f)) => (
@@ -376,10 +449,6 @@ pub fn view(st: &St, a: &Agent, busy: &Busy, l: Lang) -> View {
     // the charger group (battery + charger blocks)
     let bat = block(st, "battery");
     let chg = block(st, "charger");
-    let num = |k: &str| {
-        bat.and_then(|(d, _)| d[k].as_i64())
-            .map_or_else(dash, |n| n.to_string())
-    };
     let direct = chg.and_then(|(d, _)| text(&d["direct_supply"]["mode"]));
     let chg_rows = vec![
         Row {
@@ -475,6 +544,9 @@ pub fn view(st: &St, a: &Agent, busy: &Busy, l: Lang) -> View {
         pb_busy: busy.pb,
         port,
         port_stale: a_stale,
+        link: link_rows(st, l),
+        link_stale: block(st, "usb_link").is_some_and(|(_, s)| s),
+        link_note: link_note(st, l),
         chg: chg_rows,
         chg_stale: bat.is_some_and(|(_, s)| s),
         chg_err,
@@ -742,7 +814,7 @@ impl Polled for Poll {
         )
     }
     fn watches(&self, block: &str) -> bool {
-        matches!(block, "qos" | "typec" | "powerbank" | "battery" | "charger")
+        matches!(block, "qos" | "typec" | "powerbank" | "battery" | "charger" | "usb_link")
     }
     fn render(&mut self, app: &Shared) -> Option<Vec<(String, String)>> {
         Some(leaves(app, &self.agent, &Busy::default(), self.l))

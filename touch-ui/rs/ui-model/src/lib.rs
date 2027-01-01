@@ -166,6 +166,10 @@ pub struct Model {
     /// today's timeline (core GET /v2/timeline/today): None = not read, or the core has none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub today: Option<today_t>,
+    /// what happened while the screen was dark (core GET /v2/timeline/away), for the lock's line:
+    /// None = not read
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away: Option<away_t>,
     /// lost mode (core GET /v2/api/lostfound/screen): None = not read yet / an older core
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost: Option<lost_t>,

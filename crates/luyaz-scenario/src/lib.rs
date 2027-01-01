@@ -595,7 +595,7 @@ impl Engine {
             .map(|s| s.trim().to_string());
         let mut seen = lk(&self.takeover);
         // A marker we are not already honouring: none before, or a new takeover.
-        let fresh = seen.as_ref().map_or(true, |(c, _)| Some(c.as_str()) != marker.as_deref());
+        let fresh = seen.as_ref().is_none_or(|(c, _)| Some(c.as_str()) != marker.as_deref());
         match sc::takeover_state(marker.as_deref(), &mut seen, self.io.mono(), sc::TAKEOVER_HOLD_SECS) {
             Takeover::None => false,
             Takeover::Active => {

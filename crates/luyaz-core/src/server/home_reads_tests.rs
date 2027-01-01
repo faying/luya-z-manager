@@ -53,7 +53,7 @@ fn tmp(name: &str) -> PathBuf {
 async fn both_routes_need_authentication() {
     let (app, _m) = app_with(|_| {}).await;
     let (base, task) = serve(app).await;
-    for path in ["/v2/latency/direct", "/v2/timeline/today"] {
+    for path in ["/v2/latency/direct", "/v2/timeline/today", "/v2/timeline/away?s=60"] {
         for token in [None, Some("wrong")] {
             let mut r = client().get(format!("{base}{path}"));
             if let Some(t) = token {
@@ -202,6 +202,9 @@ async fn timeline_from_fixture_files() {
     })
     .await;
     let (base, task) = serve(app).await;
+    let v = &get(&base, &format!("/v2/timeline/away?s={}", NOW - DAY + 10)).await["data"];
+    assert_eq!((v["items"][0]["kind"].clone(), v["items"][0]["n"].clone()), (json!("link_down"), json!(115)));
+    assert_eq!(get(&base, "/v2/timeline/away").await["data"]["items"], json!([]), "no span, nothing");
     let v = &get(&base, "/v2/timeline/today").await["data"];
     assert_eq!(
         (

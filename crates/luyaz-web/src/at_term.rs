@@ -458,19 +458,16 @@ async fn confirm_send(State(app): State<Shared>, Query(q): Query<H>, req: Reques
     let raw = r.cmd.trim().to_owned();
     let sent = sanitize(&raw);
     if !starts_with_at(&raw) || sent.is_empty() || tok(&sent) != q.h {
-        return one(format!(
-            "{}",
-            area(
-                &r,
-                SET,
-                &Phase::Done(Outcome::NotYet(
-                    l.pick(
-                        "Not sent: the command changed after you confirmed. Press Send again.",
-                        "没有发出：确认之后命令又改了，请再点一次「发送」。",
-                    )
-                    .into()
-                ))
-            )
+        return one(area(
+            &r,
+            SET,
+            &Phase::Done(Outcome::NotYet(
+                l.pick(
+                    "Not sent: the command changed after you confirmed. Press Send again.",
+                    "没有发出：确认之后命令又改了，请再点一次「发送」。",
+                )
+                .into()
+            ))
         ))
         .into_response();
     }

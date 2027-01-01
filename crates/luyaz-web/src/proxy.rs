@@ -121,6 +121,7 @@ const OWN_PREFIX: &[&str] = &[
     // the AI agent permissions page: in the route table and --pages since D-g, never here (404)
     "/tools/agent",
     "/router/dns",
+    "/router/adblock",
     // travel-assist §4
     "/usage",
     // playability E-T4: the passport page and its body

@@ -28,6 +28,7 @@
 
 pub mod battery_eta;
 pub mod charge;
+pub mod charge_hold;
 pub mod charge_policy;
 pub mod config;
 
@@ -245,6 +246,7 @@ pub fn install(hub: &crate::block::Hub) -> bool {
     hub.set_after_read(Box::new(|hub, name| {
         match name {
             "battery" => {
+                crate::longterm::charges::tick(hub);
                 battery_eta::tick(hub);
                 charge_policy::tick(hub);
             }

@@ -340,6 +340,57 @@ pub fn check(iface: &str) -> Option<(Vec<Sample>, Verdict)> {
     Some((samples, v))
 }
 
+/// Fixed addresses for [`answers`]: no name to look up, one organisation each.
+const ANSWER_V4: [&str; 3] = ["1.1.1.1:443", "8.8.8.8:443", "223.5.5.5:443"];
+const ANSWER_V6: [&str; 3] = [
+    "[2606:4700:4700::1111]:443",
+    "[2001:4860:4860::8888]:443",
+    "[2400:3200::1]:443",
+];
+
+/// Does anything at all come back over the cellular interface: three TCP connections at once,
+/// each at most `timeout`. An accept, a refusal or a reset is an answer. `Some(false)` only when
+/// every one waited its full time; `None` = nothing to bind to, or a local error. Unlike
+/// [`check`] it needs no DNS, which answers "can't tell" when the operator's servers are the
+/// ones not answering. Blocking.
+pub(crate) fn answers(iface: &str, timeout: Duration) -> Option<bool> {
+    let source = pick_check_source(&addr_show(iface)?)?;
+    let to = if source.is_ipv4() { ANSWER_V4 } else { ANSWER_V6 };
+    let got: Vec<Option<bool>> = std::thread::scope(|s| {
+        let all: Vec<_> = to
+            .iter()
+            .map(|t| {
+                let to: SocketAddr = t.parse().expect("a literal address");
+                s.spawn(move || answered(bound(iface, source, to, timeout).map(|_| ())))
+            })
+            .collect();
+        all.into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    any_answer(&got)
+}
+
+fn answered(r: Result<(), Option<std::io::Error>>) -> Option<bool> {
+    use std::io::ErrorKind::*;
+    match r {
+        Ok(()) => Some(true),
+        Err(Some(e)) => match e.kind() {
+            ConnectionRefused | ConnectionReset => Some(true),
+            TimedOut | WouldBlock => Some(false),
+            _ => None,
+        },
+        Err(None) => None,
+    }
+}
+
+fn any_answer(got: &[Option<bool>]) -> Option<bool> {
+    if got.contains(&Some(true)) {
+        return Some(true);
+    }
+    (!got.is_empty() && got.iter().all(|g| *g == Some(false))).then_some(false)
+}
+
 /// Why [`https_bound`] got no answer: the clock made the certificate look invalid (expired or
 /// not yet valid), or nothing usable came back over the cellular path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,6 +612,26 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_answers_only_when_every_connection_waited_in_full() {
+        use std::io::{Error, ErrorKind};
+        let e = |k| answered(Err(Some(Error::from(k))));
+        assert_eq!(answered(Ok(())), Some(true));
+        assert_eq!(e(ErrorKind::ConnectionRefused), Some(true));
+        assert_eq!(e(ErrorKind::TimedOut), Some(false));
+        assert_eq!(e(ErrorKind::NetworkUnreachable), None);
+        assert_eq!(answered(Err(None)), None);
+        let (y, n) = (Some(true), Some(false));
+        assert_eq!(any_answer(&[n, n, y]), y);
+        assert_eq!(any_answer(&[None, y]), y);
+        assert_eq!(any_answer(&[n, n, n]), n);
+        assert_eq!(any_answer(&[n, None, n]), None);
+        assert_eq!(any_answer(&[]), None);
+        for a in ANSWER_V4.iter().chain(&ANSWER_V6) {
+            assert!(global(a.parse::<SocketAddr>().unwrap().ip()));
+        }
+    }
 
     #[test]
     fn a_recheck_keeps_the_global_address_and_falls_back_to_carrier_nat() {

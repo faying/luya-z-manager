@@ -40,7 +40,7 @@ impl Route {
     }
     /// The feature behind the page is on this device (CHILL may not be installed).
     pub fn present(&self) -> bool {
-        self.href != "/services/chill" || crate::chill_proxy::installed()
+        !self.href.starts_with("/services/chill") || crate::chill_proxy::installed()
     }
 }
 
@@ -357,6 +357,14 @@ pub static ROUTES: &[Route] = &[
         "dns doh 域名"
     ),
     r!(
+        "/router/adblock",
+        "Ad Blocking",
+        "去广告",
+        "Shield",
+        WifiLan,
+        "去广告 quguanggao 广告 拦截 adblock ads tracker 白名单"
+    ),
+    r!(
         "/router/firewall",
         "Firewall",
         "防火墙",
@@ -395,6 +403,15 @@ pub static ROUTES: &[Route] = &[
         "Waves",
         Services,
         "chill 代理 daili 节点 jiedian 梯子 出口 mihomo proxy node"
+    ),
+    r!(
+        "/services/chill/who",
+        "Who uses the proxy",
+        "谁在走代理",
+        "Waves",
+        Services,
+        "谁在走代理 shui zai zou daili 连接 lianjie 目标 域名 connections who proxy host",
+        hidden
     ),
     r!(
         "/services/tailscale",

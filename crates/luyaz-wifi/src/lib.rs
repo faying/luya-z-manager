@@ -66,6 +66,7 @@ mod run;
 pub mod dfs;
 pub mod layout;
 pub mod modes;
+mod reload_signal;
 pub mod scan;
 pub mod switch;
 
@@ -432,26 +433,36 @@ pub fn apply_locked(h: &dyn Host, lk: &WifiLock, ap_2g: bool, ap_5g: bool) -> Re
     // Writes and reloads even when uci already says so (a retry repairs that
     // way). Synchronous, unlike wifi_set's backgrounded fire-and-forget. A
     // reload failure is not fatal on its own — the verify below is the authority.
+    let mut signal = reload_signal::ReloadSignal::arm(reload_signal::SIGNAL_FILE, reload_signal::UPTIME_FILE);
     let reload: Result<(), String> = match h.write_aps(ap_2g, ap_5g)? {
         Some(e) => Err(e),
         None => Ok(()),
     };
 
     let want_any_on = ap_2g || ap_5g;
-    let (verified, power_on_failed) = if want_any_on {
-        poll_until_abort(
+    let mut power_on_failed = false;
+    let (verified, _) = if want_any_on {
+        reload_signal::wait(
+            &mut signal,
             ON_DEADLINE,
+            POLL_EVERY,
             || hostapd_count() > 0 && (!ap_2g || hostapd_enabled(IFACE_2G)) && (!ap_5g || hostapd_enabled(IFACE_5G)),
-            || power_on_failed_since(status_before),
+            || {
+                power_on_failed = power_on_failed_since(status_before);
+                power_on_failed
+            },
         )
     } else {
-        (poll_until(OFF_DEADLINE, || hostapd_count() == 0), false)
+        reload_signal::wait(&mut signal, OFF_DEADLINE, POLL_EVERY, || hostapd_count() == 0, || false)
     };
+    let vendor_reload = signal.report();
+    eprintln!("[wifi] apply ap_2g={ap_2g} ap_5g={ap_5g}: verified={verified}, vendor reload signal {vendor_reload}");
 
     let mut data = observe(h);
     if let Some(obj) = data.as_object_mut() {
         obj.insert("verified".into(), json!(verified));
         obj.insert("target".into(), json!({"ap_2g": ap_2g, "ap_5g": ap_5g}));
+        obj.insert("vendor_reload".into(), vendor_reload);
         if power_on_failed {
             obj.insert("power_on_failed".into(), json!(true));
         }

@@ -1,6 +1,6 @@
 [package]
 name = "luyaz-core"
-version = "1.141.1"
+version = "1.151.2"
 edition = "2024"
 rust-version = "1.99"
 description = "Luya-Z core daemon (luyaz-core): device read path, HTTP API and write path, policies, wake ledger."
@@ -28,6 +28,7 @@ mimalloc = { version = "0.1", default-features = false }
 luyaz-api = { path = "../luyaz-api" }
 luyaz-esim = { path = "../luyaz-esim" }
 luyaz-persist = { path = "../luyaz-persist" }
+luyaz-sms-code = { path = "../luyaz-sms-code" }
 luyaz-netwatch = { path = "../luyaz-netwatch" }
 luyaz-home-exit = { path = "../luyaz-home-exit" }
 luyaz-manual-first = { path = "../luyaz-manual-first" }

@@ -194,6 +194,8 @@ pub struct Home {
     shown_tone: i32,
     shown_cause: i32,
     shown_headline: String,
+    /// the data card for the lock: 「中国移动 · 5G SA」, 「… · 漫游」, 「没有 SIM 卡」
+    lock_op: String,
     shown_hint: String,
     /// story.fix held with the headline (the action never flickers against the verdict)
     shown_fix: String,
@@ -254,6 +256,7 @@ impl Default for Home {
             shown_tone: 0,
             shown_cause: 0,
             shown_headline: String::new(),
+            lock_op: String::new(),
             shown_hint: String::new(),
             shown_fix: String::new(),
             shown_state: 0,
@@ -829,6 +832,14 @@ impl Ui {
         };
         let rw = if right.is_empty() { 0 } else { lv::text_w(right.as_bytes(), f.cj12) + 8 };
         let avail = CARD_W - PAD - rw - x;
+        // the lock's line: the name always (no logo there), the RAT without its extra, roaming
+        self.home.lock_op = if v.sim_usable == 0 {
+            tr("没有 SIM 卡").to_string()
+        } else {
+            let rat = v.fine.split(" · ").next().unwrap_or("");
+            let roam = if v.roam != 0 { tr("漫游") } else { "" };
+            [v.name.as_str(), rat, roam].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
+        };
         let line: Vec<u8> = if v.sim_usable == 0 {
             if d.sim_say.is_empty() { tr("没有 SIM 卡").into() } else { cf!(tr("没有 SIM 卡 · %s"), &d.sim_say) }
         } else {
@@ -977,6 +988,16 @@ impl Ui {
         for k in &self.home.foot_ca {
             kit::text_color(k.band, th.t3);
         }
+    }
+
+    /// The verdict as Home shows it and its tone (the ring lock repeats it).
+    /// The data card's operator and RAT, for the lock.
+    pub(super) fn home_lock_op(&self) -> &str {
+        &self.home.lock_op
+    }
+
+    pub(super) fn home_verdict(&self) -> (String, i32) {
+        (self.home.shown_headline.clone(), self.home.cc_tone)
     }
 
     /// tone: 0 good, 1 warn, 2 bad, 3 neutral: the card's tint and the verdict's colour.

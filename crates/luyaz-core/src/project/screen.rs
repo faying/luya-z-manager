@@ -1703,13 +1703,17 @@ fn carriers(d: &Data, v: &mut NetView) {
         } else if nr {
             c.label = cstr(
                 if d.nr_band_text.is_empty() {
-                    "-".into()
+                    super::nrband::label(d.nr_arfcn)
                 } else {
                     d.nr_band_text.clone()
                 },
                 16,
             );
-            c.label_short = band_short(&d.nr_band_text, true);
+            c.label_short = if d.nr_band_text.is_empty() {
+                c.label.clone()
+            } else {
+                band_short(&d.nr_band_text, true)
+            };
         } else {
             c.label = band_short(&d.band_text, false);
             c.label_short = c.label.clone();
@@ -1900,6 +1904,17 @@ pub fn net_view_op(state: &Value, win: Option<CellWindow>, op: Option<&ScreenOp>
     v.have_home = home.is_some();
     (v.home_mcc, v.home_mnc) = home.unwrap_or((d.mcc, d.mnc));
     v.other = v.have_home && v.roam && d.mcc > 0 && (v.home_mcc != d.mcc || v.home_mnc != d.mnc);
+    // After a modem crash the firmware can leave the PLMN at 0 and the roaming flag empty while it
+    // still names the network (u60g in Japan, 2026-12-23): the name says which country it is.
+    if v.have_home && d.mcc <= 0 && d.roam_state.is_empty() && !v.nosvc {
+        let there = luyaz_api::netinfo::mcc_by_name(&d.carrier)
+            .and_then(|m| super::snapshot::mcc_country(i64::from(m)));
+        let home = super::snapshot::mcc_country(v.home_mcc);
+        if there.is_some() && home.is_some() && there != home {
+            v.other = true;
+            v.roam = true;
+        }
+    }
     v.sim_usable = sim_usable(&d.sim_state);
     v.logo = if v.sim_usable {
         sim_logo(v.home_mcc, v.home_mnc, &d.sim_spn).unwrap_or("")
@@ -1916,7 +1931,7 @@ pub fn net_view_op(state: &Value, win: Option<CellWindow>, op: Option<&ScreenOp>
     } else {
         (d.carrier.clone(), d.carrier_en.clone())
     };
-    let (wh, where_en) = if v.nosvc || d.roam_state.is_empty() {
+    let (wh, where_en) = if v.nosvc || (d.roam_state.is_empty() && !v.other) {
         (String::new(), String::new())
     } else if v.other {
         (

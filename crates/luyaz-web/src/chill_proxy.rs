@@ -84,6 +84,11 @@ fn conf() -> &'static Conf {
     })
 }
 
+/// mihomo's controller address (`host:port`).
+pub fn upstream() -> &'static str {
+    &conf().upstream
+}
+
 /// The paths served here, whatever `--pages` says.
 pub fn ours(path: &str) -> bool {
     [UI_PREFIX, API_PREFIX]
@@ -278,12 +283,10 @@ fn pct_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         let hex = |c: u8| (c as char).to_digit(16);
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%' && i + 2 < b.len() && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -292,6 +295,8 @@ fn pct_decode(s: &str) -> String {
 }
 
 /// The upstream path and query for `/chill-api…`, or the refusal.
+// the Err is the ready-made HTTP reply; boxing it is not worth changing the signature.
+#[allow(clippy::result_large_err)]
 fn target(path: &str, query: Option<&str>) -> Result<String, Response> {
     let rest = path.strip_prefix(API_PREFIX).unwrap_or("");
     let rest = if rest.is_empty() { "/" } else { rest };

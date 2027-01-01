@@ -36,6 +36,9 @@ const SMS_LOG_KEEP: usize = 100;
 /// each cost an SMS; the screen and the web show it).
 const NEVER: &[&str] = &[
     "sms-failed",
+    // the device's SMS store is nearly full (core sms_outbox): the inbox is told once; texting
+    // it would need the very space that is missing
+    "sms-nearly-full",
     "ui-theme-paused",
     "agent-change",
     "tailnet-poller",
@@ -113,7 +116,10 @@ pub trait SmsIo {
     fn tz_hours(&mut self) -> i32;
     /// `zwrt_wms zte_libwms_send_sms` with these args ([`send_args`]); Ok when the device took it.
     fn send(&mut self, args: &serde_json::Value) -> Result<(), SendError>;
-    /// Delete the copy the firmware keeps in its sent box (the newest to `number`).
+    /// Delete the row the firmware left in its outbox for the send just made (the newest to
+    /// `number`, tag 2 sent copy or tag 3 failed send; never a received message or a draft).
+    /// Called after a send the device took and after one it refused: a failed send leaves a tag-3
+    /// row, and 76 of them once filled the device's SMS store.
     fn delete_sent_copy(&mut self, number: &str);
     fn log(&mut self, msg: &str);
     /// The owner turned regress SMS off ([`crate::REGRESS_SMS_OFF`] exists).
@@ -583,11 +589,14 @@ pub fn tz_hours(v: &str) -> i32 {
 }
 
 /// The id of the newest message to `number` in a `zte_libwms_get_sms_data` reply asked for with
-/// `order by id desc` (the first match is the newest). Only plain non-negative whole ids.
+/// `order by id desc` (the first match is the newest). Only plain non-negative whole ids, and only
+/// our own outbox rows: tag 2 (the sent copy) or 3 (a failed send). A row with another tag (0/1
+/// received, 4 draft) or none is never picked, whatever the query asked for.
 pub fn newest_to(list: &serde_json::Value, number: &str) -> Option<String> {
     list["messages"]
         .as_array()?
         .iter()
+        .filter(|m| matches!(loose_tag(&m["tag"]), Some(2 | 3)))
         .find(|m| m["number"].as_str() == Some(number))
         .and_then(|m| match &m["id"] {
             serde_json::Value::String(s)
@@ -598,6 +607,11 @@ pub fn newest_to(list: &serde_json::Value, number: &str) -> Option<String> {
             serde_json::Value::Number(n) => n.as_u64().map(|n| n.to_string()),
             _ => None,
         })
+}
+
+/// A row's `tag` as a number (the firmware gives it as a number or a decimal string).
+fn loose_tag(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.trim().parse().ok())
 }
 
 /// Seconds since 1970 → (year, month, day, hour, minute, second), proleptic Gregorian.
@@ -1043,6 +1057,7 @@ impl Alerts {
                             if (regress || point)
                                 && retry.map_or(0, |r| r.0) < RETRY_AFTER_S.len() as u32 =>
                         {
+                            io.delete_sent_copy(&number);
                             let (tries, first) = retry.map_or((1, wall), |(t, f)| (t + 1, f));
                             io.log(&format!(
                                 "sms: alert {} refused ({e}); try {} of {} in a few minutes",
@@ -1060,6 +1075,7 @@ impl Alerts {
                             return Round::Done(n);
                         }
                         Err(SendError::Rejected(e)) => {
+                            io.delete_sent_copy(&number);
                             io.log(&format!("sms: {e}"));
                             Some("failed")
                         }

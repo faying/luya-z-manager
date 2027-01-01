@@ -46,7 +46,7 @@
 |---|---|---|---|---|---|
 | `core` | 一 | 可用 | `/data/luyaz/luyaz-core` | `crates/luyaz-core/ship/core/state-files` 的 10 个设置文件（下面格式示例里的 cooling.conf 只是举例） | 旁路顶替 180 s / 120 s（core-trial 的全部检查） |
 | `touch` | 二 | 可用（只编 `rs/`） | `/data/luyaz/ui/luyaz-ui` | `/data/luyaz/ui/ui.conf` | 旁路顶替 60 s / 120 s（下面「第二期」的 touch 检查） |
-| `scripts` | 五 | 可用（带 luyaz-web、luyaz-core 的 init：txn v=5，设备上的 luyaz-recover.sh 要有 formats 5） | `/data/luyaz/scripts/` 下 `SCRIPTS_FILES`（`alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh VERSION`，和 Mac 端 `luyaz` 的同名表一致；`luyaz-fallback.sh` 不在时 `touch` 拒绝）+ `/etc/init.d/{luyaz-core,luyaz-sentinel,luyaz-web}`（`SCRIPTS_INITS`）。改名留下的旧文件（`agent-auth.sh`、`datad-trial.sh`、`u60-fallback.sh` 等）不在表里，ship 不管 | — | direct，— / 60 s（md5 + sh -n） |
+| `scripts` | 五 | 可用（带 luyaz-web、luyaz-core 的 init：txn v=5，设备上的 luyaz-recover.sh 要有 formats 5） | `/data/luyaz/scripts/` 下 `SCRIPTS_FILES`（`alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh adblock.sh VERSION`，和 Mac 端 `luyaz` 的同名表一致；`luyaz-fallback.sh` 不在时 `touch` 拒绝）+ `/etc/init.d/{luyaz-core,luyaz-sentinel,luyaz-web}`（`SCRIPTS_INITS`）。改名留下的旧文件（`agent-auth.sh`、`datad-trial.sh`、`u60-fallback.sh` 等）不在表里，ship 不管 | — | direct，— / 60 s（md5 + sh -n） |
 | `sentinel` | 五 | 可用 | `/data/luyaz/luyaz-sentinel`（只换程序，rc.local 不动） | — | direct，— / 300 s（下面「哨兵」的检查 + 核心的判定，两者都要过） |
 | `lweb` | 8c | 可用（10-13 上机；第一次要先 install-recover、ship scripts，rc.local 加一行都问用户） | `/data/luyaz/luyaz-web`（manager crates/luyaz-web，`release`：unwind；8d-2c 起 `0.0.0.0:9090`） | — | 旁路顶替 120 s / 120 s（下面「luyaz-web」的检查） |
 | `agent`、`web`、`uid`、`guard`、`datad` | — | **已删除**（屏幕和看门狗归哨兵，`datad` 只叫 `core`）：stage / record-kit / prepare-rollback 按名字拒绝，`luyaz` 构建前就拒；设备上的旧文件不动 | — | — | — |
@@ -370,7 +370,7 @@ init.d 超过 25 秒就 kill -9 并当作失败（之后照常按「停不下来
 | `scripts` | `/data/luyaz/scripts/` 下 `SCRIPTS_FILES` + `/etc/init.d/<名>`（`SCRIPTS_INITS`） | `git show X:scripts/<名>`；init.d 的 = `scripts/<名>.init` | direct | — / 60 s | 4 或 5（有 `/etc/init.d/luyaz-web` / `luyaz-core`） |
 
 - `uid`、`guard`（第二期原有）10c 退役，见上面的组件表。
-- `SCRIPTS_FILES="alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh"`，
+- `SCRIPTS_FILES="alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh adblock.sh"`，
   `SCRIPTS_INITS="luyaz-core luyaz-sentinel luyaz-web"`（luyaz-ship.sh 和 luyaz 各一张同样的表）。设备目录里其余文件（日志、`lan-ipv6-off`、`standby.baseline`、手工备份）一律不碰。
   从清单里拿掉的文件 ship 不会删，留在设备上没人调用，要删手工删。
 - init 脚本归 scripts：产物按正式文件的文件名命名；新的 init 要等那个服务下次启动（ship 那个组件、手工 restart 或重启设备）才生效。

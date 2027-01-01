@@ -6,20 +6,26 @@
  * Usage:
  *   touchsim NODE tap X Y
  *   touchsim NODE swipe X0 Y0 X1 Y1 [MS]      (MS: 300 when left out)
+ *   touchsim NODE arc CX CY R A0 SWEEP [MS]    (MS: 900 when left out)
  *   touchsim NODE key CODE [HOLD_MS]          (HOLD_MS: 60 when left out)
  * NODE: a device path like /dev/input/event3, or "auto" for the first
  * /dev/input/event* with multi-touch X/Y axes. X and Y are raw panel values; the
  * U60 panel sits upside down, so screenshot point (x, y) becomes (319 - x, 479 - y).
+ * arc: one finger round a circle centred CX,CY (raw), radius R, from A0 degrees (0 = straight up
+ * on the raw panel, growing clockwise) through SWEEP degrees (negative = anticlockwise). The
+ * panel's half turn keeps the direction: clockwise on the raw panel is clockwise on screen, and
+ * the screen's 12 o'clock is the raw panel's 180.
  * KEY_POWER is code 116 on /dev/input/event0; a hold of 1200 ms or longer (KEY_LONG_MS) brings up
  * the power menu.
  *
  * Static aarch64 build:
- *   zig cc -target aarch64-linux-musl -static -Os -o touchsim tools/touchsim.c
+ *   zig cc -target aarch64-linux-musl -static -Os -o touchsim tools/touchsim.c -lm
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 
 #include <dirent.h>   /* opendir, readdir */
 #include <errno.h>    /* errno */
 #include <fcntl.h>    /* open flags */
+#include <math.h>     /* sin, cos, lround */
 #include <stdint.h>   /* fixed-width ints */
 #include <stdio.h>    /* printf, snprintf */
 #include <stdlib.h>   /* strtol */
@@ -159,6 +165,28 @@ static int do_swipe(const char *node, int argc, char **argv) {
     return 1; /* done */
 } /* do_swipe */
 
+static int do_arc(const char *node, int argc, char **argv) {
+    int a[6] = { 0, 0, 0, 0, 0, 900 }; /* cx cy r a0 sweep duration */
+    if (!read_ints(argc, argv, 5, 6, a) || a[2] <= 0 || a[5] < 0) return 0;
+    printf("arc around %d,%d r %d from %d through %d (%dms) on %s\n", a[0], a[1], a[2], a[3], a[4], a[5], node);
+    int n = a[5] / STEP_MS;
+    if (n < STEPS_AT_LEAST) n = STEPS_AT_LEAST;
+    for (int i = 0; i <= n; i++) {
+        double t = (a[3] + (double)a[4] * i / n) * 3.14159265358979 / 180.0;
+        int x = a[0] + (int)lround(a[2] * sin(t)), y = a[1] - (int)lround(a[2] * cos(t));
+        if (i == 0) {
+            press(x, y);
+            continue;
+        }
+        sleep_ms((long)a[5] / n);
+        position(x, y);
+        report();
+    }
+    sleep_ms(SWIPE_REST_MS);
+    lift();
+    return 1; /* done */
+} /* do_arc */
+
 /* Press and release one key. Only the power key wakes the panel in the UI, so a
  * headless run that begins with the screen off sends this first. */
 static int do_key(const char *node, int argc, char **argv) {
@@ -175,6 +203,7 @@ typedef int (*action_fn)(const char *, int, char **);
 static const struct action { const char *word; action_fn fn; const char *help; } ACTIONS[] = {
     { "tap", do_tap, "X Y" },
     { "swipe", do_swipe, "X0 Y0 X1 Y1 [MS]" },
+    { "arc", do_arc, "CX CY R A0 SWEEP [MS]   (degrees; 0 = up on the raw panel, clockwise)" },
     { "key", do_key, "CODE [HOLD_MS]   (KEY_POWER = 116, usually on /dev/input/event0)" },
 };
 

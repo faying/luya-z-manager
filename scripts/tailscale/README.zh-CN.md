@@ -97,7 +97,7 @@ sh /data/tailscale/start.sh clear-safe # 立即退出安全模式
 
 - **不拖住 rc.local。** rc.local 是在开机流程里同步跑的，后面的开机步骤都要等它，其中包括「把刚刷进去的固件槽标记为正常」那一步。rc.local 等待的那部分只看几个文件就返回；等网络、启动 tailscaled、`tailscale up` 都在后台做，每一步都有时间上限。
 - **关断开关。** `/data/tailscale/disabled` 存在就什么都不启动（用 `disable` / `enable` 管理）。关掉 Tailscale 永远不需要改 rc.local。
-- **内核网络不安全时改用 userspace 模式。** `tun` 模式下，tailscaled 会丢掉从其他接口进来、来源是 `100.64.0.0/10` 的包。有些运营商的 WAN 地址、网关或 DNS 就在这个网段里，路由器自己的 DNS 就会断。只要其中任何一个落在这个网段，或者没有 TUN 设备，这次开机就用 userspace 模式。userspace 模式不加路由和防火墙规则；tailnet 仍然能访问路由器上监听所有地址的服务（SSH、管理网页），但局域网设备不能再经路由器访问 tailnet。
+- **运营商自己也用 `100.64.0.0/10` 时。** `tun` 模式下，tailscaled 会丢掉从其他接口进来、来源是这个网段的包，连路由器自己发起的连接（比如 DNS 查询）的回包也丢。有些运营商的 WAN 地址、网关或 DNS 就在这个网段里。tailscaled 起来后，start.sh 把它的 `INPUT -j ts-input` 换成只让新连接经过的规则：回包放行，这个网段的陌生来源照样丢，局域网设备仍然能经路由器访问 tailnet。如果这种 WAN 下 iptables 做不到，或者没有 TUN 设备，这次开机就用 userspace 模式。userspace 模式不加路由和防火墙规则；tailnet 仍然能访问路由器上监听所有地址的服务（SSH、管理网页），但局域网设备不能再经路由器访问 tailnet。
 - **开机失败计数 → 安全模式。** 连续 3 次开机都用 `tun` 模式启动、设备却没撑过 10 分钟，就进入安全模式（`/data/tailscale/safe-mode`），改用 userspace 模式。安全模式下撑过 1 小时，下次开机再试一次 `tun`。别的原因引起的重启（比如基带崩溃）也会算进去，所以这里只降级、绝不关掉 Tailscale。同一次开机里 `apply.sh` 引起的重启不计数。
 - **设置坏了也照样起。** `tuning.env` 写坏了会被忽略；`TS_TAILSCALED_BIN` 指的程序不在，就退回默认那份。
 - **挂了会拉起，但有上限。** 装了 init 文件时由 procd 重新启动，`start.sh __fg` 先按下面同样的退避等够再起；没装时，启动之后有一个很小的后台看守，每分钟看一次 tailscaled 还在不在。不在了，就先撤掉它留下的路由和防火墙规则，再按开机时的同一套规则重新启动（关断开关、安全模式、userspace 检查都照样生效）。第一次拉起前等 5 分钟，第二次等 15 分钟，之后每次等 1 小时；tailscaled 撑过 10 分钟就从头算。24 小时内拉起 6 次还不行，就暂停到这 24 小时过完，记进 `boot.log`，设备上装了告警队列的话再加一条 `tailscale-gave-up` 告警。它只看进程在不在，不看 Tailscale 健不健康。关断开关开着、`stop` 之后（到下次启动为止）、`apply.sh` 正在切换时，都不会拉起。`tuning.env` 里写 `TS_WATCH=0` 可以关掉它；`TS_WATCH_POLL`、`TS_REVIVE_DELAYS`、`TS_REVIVE_MAX`、`TS_REVIVE_WINDOW` 改这些数。

@@ -657,6 +657,30 @@ pub fn operator(mcc: u16, mnc: u16) -> Option<&'static str> {
     })
 }
 
+/// The MCC of the operator called `name` in [`operator`]'s table (either language, any case):
+/// for when the modem still says the name but its PLMN reads 0. `None` when the name is not in
+/// the table or stands for operators in more than one country.
+pub fn mcc_by_name(name: &str) -> Option<u16> {
+    const MCCS: [u16; 21] = [
+        460, 454, 455, 466, 440, 450, 525, 310, 302, 334, 222, 234, 204, 208, 262, 520, 502, 505,
+        311, 312, 441,
+    ];
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut hits = MCCS.into_iter().filter(|&mcc| {
+        (0..1000).any(|mnc| {
+            operator(mcc, mnc)
+                .is_some_and(|o| o.eq_ignore_ascii_case(name) || operator_en(o).eq_ignore_ascii_case(name))
+        })
+    });
+    let first = hits.next()?;
+    // the US has several MCCs; one country is still one answer
+    let us = |m: u16| (310..=316).contains(&m);
+    hits.all(|m| us(m) && us(first)).then_some(first)
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Plmn {
     pub mcc: u16,

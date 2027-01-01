@@ -1,0 +1,12 @@
+/* /router/adblock */
+.ab-desc { color: var(--nd-t2); max-width: 720px; }
+.ab-col { display: grid; max-width: 720px; gap: 24px; }
+.ab-ctl { display: flex; flex-wrap: wrap; gap: 8px; }
+.ab-ctl .nd-btn { min-height: 44px; }
+.ab-note { width: 100%; }
+.ab-facts { display: grid; padding: 4px 16px; }
+.ab-facts > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; padding: 12px 0; border-bottom: 1px solid var(--nd-hair); }
+.ab-facts > div:last-child { border-bottom: 0; }
+.ab-form { display: grid; gap: 12px; padding: 16px; }
+.ab-allow { font-size: 16px; width: 100%; min-height: 120px; padding-block: 8px; }
+.ab-limits { list-style: disc; padding-left: 20px; display: grid; gap: 8px; }

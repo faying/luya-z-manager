@@ -61,6 +61,10 @@ pub struct Activity {
     pub diag: bool,
     /// 流量 (the usage ledger)
     pub usage: bool,
+    /// 去广告
+    pub adblock: bool,
+    /// the lock is lit after a long dark: which wake asks what happened (since 0 = none)
+    pub away: crate::data::away::Ask,
 }
 
 /// What each poll said this refresh.
@@ -84,8 +88,12 @@ pub struct Polled {
     pub direct_lat: bool,
     /// today's timeline changed
     pub today: bool,
+    /// the lock's 「离开」 items changed
+    pub away: bool,
     /// the usage ledger changed
     pub usage: bool,
+    /// 去广告's state changed
+    pub adblock: bool,
     pub alerts: bool,
     pub lost: bool,
     pub diagnose: bool,
@@ -189,6 +197,15 @@ pub trait Source {
     /// 电池与充电: one write (a PUT on its own thread; the direct stop through /control). The
     /// model's `charge_write` follows it. false = one is still out, nothing sent.
     fn charge_ask(&mut self, ask: crate::data::battery::Ask) -> bool;
+    /// 去广告 as last read, and the write out
+    fn adblock(&self) -> crate::data::adblock::AdView<'_> {
+        Default::default()
+    }
+    /// 去广告: one `PUT /api/adblock` (the body), on its own thread; false = one is still out,
+    /// nothing sent.
+    fn adblock_ask(&mut self, _body: &'static str) -> bool {
+        false
+    }
     /// 电池与充电 opened: ended messages go
     fn charge_dismiss(&mut self) {}
     /// 重新读取卡槽 n (an off slot of a dual-slot unit): the request goes out on its own

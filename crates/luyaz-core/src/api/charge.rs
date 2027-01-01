@@ -34,7 +34,10 @@ use std::net::SocketAddr;
 
 use super::{Compat, reply};
 use crate::plugin::charge::{self, Override};
+use crate::plugin::charge_hold as hold;
 use crate::plugin::charge_policy as policy;
+use luyaz_policy::charge_hold::{self as plan_hold, Engaged, Step, Verdict, Want};
+use std::time::Instant;
 
 /// Needs the policies on (`LUYAZ_POLICIES=0` installs no loop: serving the route then would never
 /// enforce).
@@ -81,16 +84,24 @@ static CHARGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// answer or the reply does not say).
 #[derive(Clone, Copy, Debug, Default)]
 struct Charger {
+    /// charging is stopped by either stop: the vendor Cut flag or an engaged Hold. `None` when
+    /// the Cut flag is unknown (nothing is decided on a flag that cannot be read)
     stopped: Option<bool>,
+    /// the vendor Cut flag alone (`direct_power_supply_mode`)
+    cut: Option<bool>,
     connect: Option<i64>,
 }
 
 async fn charger_now(c: &Compat) -> Charger {
     match c.ubus_res("zwrt_bsp.charger", "list", json!({})).await {
-        Ok(v) => Charger {
-            stopped: shared::stopped_in(&v),
-            connect: shared::connect_in(&v),
-        },
+        Ok(v) => {
+            let cut = shared::stopped_in(&v);
+            Charger {
+                stopped: cut.map(|cut| cut || hold::engaged()),
+                cut,
+                connect: shared::connect_in(&v),
+            }
+        }
         Err(_) => Charger::default(),
     }
 }
@@ -119,24 +130,167 @@ fn route_writer(c: &Compat, source: &'static str) -> super::control::Writer {
     w
 }
 
-/// One `power.direct_supply.set`; `allow` false = stop charging.
-async fn set_charging(c: &Compat, source: &'static str, allow: bool, why: &'static str) -> bool {
+/// One `power.direct_supply.set` (the vendor Cut); `allow` false = stop charging.
+async fn cut_write(
+    c: &Compat,
+    source: &'static str,
+    allow: bool,
+    why: &'static str,
+    record: bool,
+) -> bool {
     let r = route_writer(c, source)
         .send("power.direct_supply.set", &json!({"enabled": !allow}))
         .await;
     let ok = r.ok();
     if ok {
-        policy::owner_wrote(allow, why);
+        if record {
+            policy::owner_wrote(allow, why);
+        }
     } else {
         eprintln!("[compat] charge: set charging {allow} ({why}): {r:?}");
     }
     ok
 }
 
+fn hold_fs(c: &Compat) -> hold::Fs {
+    hold::Fs::new(&c.root)
+}
+
+/// Release an engaged Hold (`restrict_chg=0`, `restrict_cur` back to the saved value).
+fn release_hold(c: &Compat, why: &'static str, record: bool) -> Result<(), String> {
+    let r = hold::with(|e| e.release_hold(&hold_fs(c)));
+    match &r {
+        Ok(()) if record => policy::owner_wrote(true, why),
+        Ok(()) => {}
+        Err(e) => eprintln!("[compat] charge: releasing the hold ({why}): {e}"),
+    }
+    r
+}
+
+/// Charging on or off. Off = the limit's / the heat's stop: Hold where the charger type is proven
+/// for it ([`hold::HOLD_TYPES`]), else Cut (the vendor's, as always); heat is always Cut, and a
+/// Hold that does not take falls back to Cut, never to charging. On = both stops released.
+async fn set_charging(
+    c: &Compat,
+    source: &'static str,
+    allow: bool,
+    why: &'static str,
+    limit: u8,
+) -> bool {
+    let fs = hold_fs(c);
+    if allow {
+        if hold::engaged() {
+            if release_hold(c, why, true).is_err() {
+                // still stopped (safe); the next pass tries again
+                return false;
+            }
+            if charger_now(c).await.cut == Some(false) {
+                return true;
+            }
+        }
+        return cut_write(c, source, true, why, true).await;
+    }
+    let hold_ok = hold::with(|e| e.hold_ok(&fs));
+    if !hold_ok && !hold::engaged() {
+        return cut_write(c, source, false, why, true).await;
+    }
+    let capacity: u8 = sysfs(c, "capacity").parse().unwrap_or(0);
+    let want = plan_hold::stop_want(
+        capacity,
+        limit,
+        hold::engaged(),
+        why.starts_with("heat"),
+    );
+    let ch = charger_now(c).await;
+    stop_to(c, source, why, want, &ch).await
+}
+
+/// From what is engaged to what `want` needs ([`plan_hold::plan`]): engage first, release after,
+/// a failed engage of Hold becomes a Cut.
+async fn stop_to(
+    c: &Compat,
+    source: &'static str,
+    why: &'static str,
+    want: Want,
+    ch: &Charger,
+) -> bool {
+    let fs = hold_fs(c);
+    let hold_ok = hold::with(|e| e.hold_ok(&fs));
+    let now = match (hold::engaged(), ch.cut) {
+        (true, Some(true)) => Engaged::Both,
+        (true, _) => Engaged::Hold,
+        (false, Some(true)) => Engaged::Cut,
+        (false, _) => Engaged::None,
+    };
+    let mut steps: std::collections::VecDeque<Step> = plan_hold::plan(now, want, hold_ok).into();
+    while let Some(step) = steps.pop_front() {
+        let ok = match step {
+            Step::EngageHold => {
+                let r = hold::with(|e| e.engage_hold(&fs, Instant::now()));
+                match r {
+                    Ok(()) => {
+                        policy::owner_wrote(false, why);
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("[compat] charge: hold not engaged ({why}): {e}; cut instead");
+                        hold::with(|e| e.give_up());
+                        false
+                    }
+                }
+            }
+            // a hand-over (still stopped) is not a resume: not recorded as one
+            Step::ReleaseHold => release_hold(c, why, false).is_ok(),
+            Step::EngageCut => cut_write(c, source, false, why, true).await,
+            Step::ReleaseCut => cut_write(c, source, true, why, false).await,
+        };
+        if !ok {
+            match plan_hold::on_failure(step, want) {
+                Some(next) => {
+                    // the rest of the plan hung on this step; do the fallback alone
+                    steps.clear();
+                    steps.push_back(next);
+                }
+                None => return false,
+            }
+        }
+    }
+    true
+}
+
+/// A stop is on and the limit still wants it: keep the right one on. Watches a Hold's battery
+/// current (re-assert, give up to Cut), follows a charger-type change either way, and hands a
+/// Hold to Cut while the heat wants a pause. (Only called with no override on: a manual stop (④)
+/// is a Cut by design and never gets here.)
+async fn maintain(
+    c: &Compat,
+    source: &'static str,
+    ch: &Charger,
+    limit: u8,
+    heat: bool,
+    now: Instant,
+) {
+    let fs = hold_fs(c);
+    if hold::engaged() {
+        let v = hold::with(|e| e.observe(&fs, now, ch.cut == Some(true)));
+        if v == Verdict::Reassert {
+            let r = hold::with(|e| e.engage_hold(&fs, Instant::now()));
+            if let Err(e) = r {
+                eprintln!("[compat] charge: hold re-assert failed: {e}");
+                hold::with(|e| e.give_up());
+            }
+        }
+    }
+    let capacity: u8 = sysfs(c, "capacity").parse().unwrap_or(0);
+    let want = plan_hold::stop_want(capacity, limit, hold::engaged(), heat);
+    stop_to(c, source, "limit", want, ch).await;
+}
+
 /// The agent's `enforce`: stop at the limit, resume at the band's bottom; nothing when the stop
 /// flag is unknown.
 async fn enforce(c: &Compat, source: &'static str, s: &Settings, why: &'static str) {
-    let Some(stopped) = charger_now(c).await.stopped else {
+    let ch = charger_now(c).await;
+    let Some(stopped) = ch.stopped else {
         eprintln!("[compat] charge: stop flag unknown, not enforcing ({why})");
         return;
     };
@@ -151,7 +305,12 @@ async fn enforce(c: &Compat, source: &'static str, s: &Settings, why: &'static s
         // the limit's resume waits while the heat pause wants charging stopped
         Some(true) if crate::heat::wants_pause() => {}
         Some(allow) => {
-            set_charging(c, source, allow, why).await;
+            set_charging(c, source, allow, why, s.limit).await;
+        }
+        // stopped and staying so: the right stop, and a Hold's health
+        None if stopped => {
+            let heat = crate::heat::wants_pause() || crate::heat::held();
+            maintain(c, source, &ch, s.limit, heat, Instant::now()).await
         }
         None => {}
     }
@@ -179,7 +338,8 @@ pub(super) fn heat_step(
 }
 
 async fn heat(c: &Compat, s: &Settings, active: bool, manual_stop: bool) {
-    let Some(stopped) = charger_now(c).await.stopped else {
+    // the Cut flag alone: a Hold is not a heat stop, so the heat takes it over as a Cut
+    let Some(stopped) = charger_now(c).await.cut else {
         eprintln!("[compat] charge: stop flag unknown, heat pause waits");
         return;
     };
@@ -194,7 +354,7 @@ async fn heat(c: &Compat, s: &Settings, active: bool, manual_stop: bool) {
     );
     let why = if held { "heat" } else { "heat_over" };
     if let Some(allow) = write
-        && !set_charging(c, "auto", allow, why).await
+        && !set_charging(c, "auto", allow, why, s.limit).await
     {
         return;
     }
@@ -213,6 +373,7 @@ pub(super) async fn execute(c: &Compat, job: policy::Job) {
     let active = s.enabled && !ovr.is_on();
     match job {
         policy::Job::PluggedIn => {
+            hold::with(|e| e.new_charger());
             if active {
                 enforce(c, "auto", &s, "plugged_in").await;
             }
@@ -223,8 +384,9 @@ pub(super) async fn execute(c: &Compat, job: policy::Job) {
             // first, whatever the flag says: the override (and a saved stop) end with the plug-in
             charge::unplugged();
             crate::heat::set_held(false);
-            if charger_now(c).await.stopped == Some(true) {
-                set_charging(c, "auto", true, "unplugged").await;
+            hold::with(|e| e.new_charger());
+            if hold::engaged() || charger_now(c).await.stopped == Some(true) {
+                set_charging(c, "auto", true, "unplugged", s.limit).await;
             }
         }
         policy::Job::Heat => heat(c, &s, active, ovr == Override::Stop).await,
@@ -236,6 +398,11 @@ pub(super) async fn execute(c: &Compat, job: policy::Job) {
 pub async fn run(c: Compat, mut jobs: tokio::sync::mpsc::UnboundedReceiver<policy::Job>) {
     if owns(&c) {
         if policy::set_owned(true, &c.path(shared::FILE), &c.path(charge::OVERRIDE_FILE)) {
+            // a Hold left on by a run that died goes back to its saved values first
+            let cleaned = hold::clean_at_start(&hold_fs(&c));
+            if cleaned != hold::Cleaned::Nothing {
+                eprintln!("[compat] charge: hold left from an earlier run: {cleaned:?}");
+            }
             restore(&c).await;
         }
         eprintln!("[compat] charge: u60d enforces the limit");
@@ -290,18 +457,23 @@ async fn current_reply(c: &Compat) -> (u16, Value) {
         ovr,
         heat_wants: crate::heat::wants_pause(),
     });
-    (
-        200,
-        shared::reply(
-            ch.stopped.unwrap_or(false),
-            &sysfs(c, "status"),
-            capacity.parse().unwrap_or(0),
-            &s,
-            ovr.as_str(),
-            plugged,
-            state.as_str(),
-        ),
-    )
+    let mut v = shared::reply(
+        ch.stopped.unwrap_or(false),
+        &sysfs(c, "status"),
+        capacity.parse().unwrap_or(0),
+        &s,
+        ovr.as_str(),
+        plugged,
+        state.as_str(),
+    );
+    // which stop is on (hold / cut), the Hold's level, the charger type
+    v["data"]["over_limit"] = json!(
+        s.enabled && capacity.parse::<i64>().is_ok_and(|n| n > i64::from(s.limit))
+    );
+    if let (Some(data), Value::Object(more)) = (v["data"].as_object_mut(), hold::status(&hold_fs(c), ch.cut)) {
+        data.extend(more);
+    }
+    (200, v)
 }
 
 /// PUT /api/device/charge-control (the agent's `charge_control_set`): a manual stop/resume (or
@@ -350,6 +522,14 @@ fn disk_refusal(what: &str, e: &std::io::Error) -> Refusal {
     (
         500,
         json!({"ok": false, "error": "没存上", "error_en": format!("could not save: {what}: {e}")}),
+    )
+}
+
+/// 500: the Hold did not let go (`restrict_chg` would not go to 0); the stop is still on.
+fn hold_refusal(e: &str) -> Refusal {
+    (
+        500,
+        json!({"ok": false, "error": "停住没松开", "error_en": format!("could not release the hold: {e}")}),
     )
 }
 
@@ -408,6 +588,10 @@ async fn manual_stop(c: &Compat, src: &'static str) -> Result<(), Refusal> {
         return Err(write_refusal(res));
     }
     policy::owner_wrote(false, "manual");
+    // the Cut is on: a Hold (the limit's) is released after it, never before
+    if hold::engaged() {
+        let _ = release_hold(c, "manual", true);
+    }
     Ok(())
 }
 
@@ -435,6 +619,12 @@ async fn full_once(c: &Compat, src: &'static str) -> Result<(), Refusal> {
             return Err(write_refusal(res));
         }
         policy::owner_wrote(true, "full_once");
+        if hold::engaged()
+            && let Err(e) = release_hold(c, "full_once", true)
+        {
+            charge::swap_override(old);
+            return Err(hold_refusal(&e));
+        }
     }
     if let Err(e) = charge::drop_saved() {
         // a stop left saved meets a resumed flag at the next start and goes then
@@ -453,6 +643,11 @@ async fn manual_resume(c: &Compat, src: &'static str) -> Result<(), Refusal> {
         return Err(write_refusal(res));
     }
     policy::owner_wrote(true, "manual");
+    if hold::engaged()
+        && let Err(e) = release_hold(c, "manual", true)
+    {
+        return Err(hold_refusal(&e));
+    }
     charge::set_override(Override::None);
     crate::heat::manual_resume();
     Ok(())
@@ -490,6 +685,9 @@ async fn without_override(c: &Compat, src: &'static str, s: &Settings, why: &'st
     if s.enabled {
         enforce(c, src, s, why).await;
     } else if !crate::heat::wants_pause() {
-        set_charging(c, src, true, why).await;
+        set_charging(c, src, true, why, s.limit).await;
     }
 }
+
+#[cfg(test)]
+mod hold_tests;

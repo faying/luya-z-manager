@@ -1,0 +1,10 @@
+[package]
+name = "luyaz-sms-code"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Luya-Z: pick the verification code out of an SMS text."
+license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+
+[dependencies]

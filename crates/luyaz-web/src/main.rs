@@ -16,6 +16,7 @@
 //!
 //! `luyaz-web serve` is the page server; `luyaz-web mock --replay <capture>` stands in for u60d.
 
+mod adblock;
 mod agent;
 mod netio;
 mod agent_act;
@@ -57,6 +58,7 @@ mod router_vpn;
 mod routes;
 mod scheduler;
 mod chill_page;
+mod chill_who;
 mod chill_proxy;
 mod home;
 mod home_dual;
@@ -86,6 +88,7 @@ mod sse;
 mod status_block;
 mod topbar;
 mod battery_history;
+mod charge_sessions;
 mod trends;
 mod passport;
 mod usage;
@@ -111,6 +114,8 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+// parsed once at start-up; the size of the value does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Serve the pages.
     Serve {
@@ -142,7 +147,7 @@ enum Cmd {
         #[arg(
             long,
             env = "LUYAZ_WEB_PAGES",
-            default_value = "/signal,/charts,/functions,/system,/trends,/clients,/tools/speedtest,/tools/speedtest/ladder,/router/signal-detect,/tools/diagnose,/tools/location,/device-info,/router/qci,/tools/cpu,/sms,/sms/compose,/changes,/usb,/bandlock,/router/celllock,/router/apn,/router/network-mode,/router/mobile-network,/router/qos,/router/vpn,/router/telemetry,/router/firewall,/router/lan,/router/wifi,/router/wifi-guest,/alerts,/sms/forward,/scheduler,/router/esim,/health,/settings,/config,/,/services/tailscale,/services/chill,/router/scenario,/router/device,/tools/enable-adb,/tools/agent,/router/sim,/router/dualsim,/router/stc,/router/stk,/tools/at,/tools/processes,/router/dns,/usage,/passport"
+            default_value = "/signal,/charts,/functions,/system,/trends,/clients,/tools/speedtest,/tools/speedtest/ladder,/router/signal-detect,/tools/diagnose,/tools/location,/device-info,/router/qci,/tools/cpu,/sms,/sms/compose,/changes,/usb,/bandlock,/router/celllock,/router/apn,/router/network-mode,/router/mobile-network,/router/qos,/router/vpn,/router/telemetry,/router/firewall,/router/lan,/router/wifi,/router/wifi-guest,/alerts,/sms/forward,/scheduler,/router/esim,/health,/settings,/config,/,/services/tailscale,/services/chill,/router/scenario,/router/device,/tools/enable-adb,/tools/agent,/router/sim,/router/dualsim,/router/stc,/router/stk,/tools/at,/tools/processes,/router/dns,/router/adblock,/usage,/passport"
         )]
         pages: String,
         /// Operator logo files (`<slug>.svg`/`.png`). Trademarks: read from disk, never embedded.
@@ -250,6 +255,8 @@ pub fn app(
         .route(usage::PATH, get(usage::page))
         .route(passport::PATH, get(passport::page))
         .route("/passport/body", get(passport::body))
+        .route(chill_who::PATH, get(chill_who::page))
+        .route(chill_who::BODY, get(chill_who::body))
         .route("/trends/events", get(trends::events))
         .route("/clients", get(clients::page))
         .route("/clients/events", get(clients::events))
@@ -443,6 +450,7 @@ pub fn app(
         .merge(processes::routes())
         .merge(enable_adb::routes())
         .merge(dns::routes())
+        .merge(adblock::routes())
         .merge(settings::routes())
         .merge(plugin_settings::routes())
         .merge(config_page::routes())

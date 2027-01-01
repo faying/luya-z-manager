@@ -96,6 +96,8 @@ pub struct Cfg {
     /// 原厂下载升级包的地方、正在安装的标记
     cache_dir: String,
     fota_busy: String,
+    /// 防火墙层的 FOTA 封锁（`U60_FOTA` 链，按 SNI/Host 里的 ztems.com 拒绝）
+    iptables: Vec<String>,
     daemon_conf: String,
     core_url: String,
     ip: Vec<String>,
@@ -135,6 +137,9 @@ pub struct Cfg {
     scorecard_url: String,
     calib_url: String,
     chill: chill::Cfg,
+    /// whole-home ad blocking: its state dir and the rule file in dnsmasq's conf-dir
+    adblock_dir: String,
+    adblock_runtime: String,
     core_env: String,
     netrec_dir: String,
     /// the eSIM bundle (lpac) and the card lock luyaz-esim takes (esim-card-guard.md §3)
@@ -192,6 +197,7 @@ impl Cfg {
             cloud_dir: s("DOC_CLOUD_DIR", "/data/u60-cloud"),
             cache_dir: s("DOC_CACHE_DIR", "/cache"),
             fota_busy: s("DOC_FOTA_BUSY", "/tmp/fota_install_processing"),
+            iptables: w("DOC_IPTABLES", "iptables"),
             daemon_conf: s("DOC_DAEMON_CONF", "/etc/config/zte_topsw_daemon.conf"),
             core_url: s("DOC_DATAD_URL", "http://127.0.0.1:9460/v2/state"),
             ip: w("DOC_IP", "ip"),
@@ -244,6 +250,8 @@ impl Cfg {
                     "/proc/sys/net/ipv6/conf/br-lan/disable_ipv6",
                 ),
             },
+            adblock_dir: s("DOC_ADBLOCK_DIR", crate::engines::adblock::DIR),
+            adblock_runtime: s("DOC_ADBLOCK_RUNTIME", crate::engines::adblock::RUNTIME),
             core_env: s("DOC_CORE_ENV", &format!("{data_dir}/core.env")),
             netrec_dir: s("DOC_NETREC_DIR", crate::netrec::DIR),
             esim_dir: s("DOC_ESIM_DIR", "/data/esim"),
@@ -371,6 +379,7 @@ pub fn run(c: &Cfg, mode: Mode) -> Vec<Row> {
     rows.push(clock(c));
     rows.extend(services(c));
     rows.extend(chill::rows(c));
+    rows.extend(adblock::rows(c));
     rows.extend(http(c));
     rows.extend(lanid(c));
     rows.push(heartbeat(c));
@@ -380,9 +389,11 @@ pub fn run(c: &Cfg, mode: Mode) -> Vec<Row> {
     let unread = unread_alerts(c);
     rows.push(alerts(unread));
     rows.push(sms(c));
+    rows.extend(sms_capacity(c));
     rows.extend(sms_journal());
     rows.extend(at_stranded());
     rows.extend(heat(c));
+    rows.extend(usb_link(c));
     rows.extend(battery_health(c));
     rows.extend(cards(c));
     rows.extend(esim_lock(c));
@@ -906,7 +917,12 @@ fn fota(c: &Cfg) -> Row {
         let hosts = cat(&c.hosts).unwrap_or_default();
         let opted = std::path::Path::new(&c.cloud_dir).is_dir();
         let busy = std::path::Path::new(&c.fota_busy).exists();
-        let (lv, z, e) = fota_off_text(busy, &pkgs, opted, &hosts);
+        // 机主开过 fota 封锁（标记文件在）才看防火墙层；没开过的设备不查
+        let sni = std::path::Path::new(&c.cloud_dir).join("fota").exists().then(|| {
+            let hooked = sh_out(&c.iptables, &["-S", "OUTPUT"], true).lines().any(|l| l.ends_with("-j U60_FOTA"));
+            hooked && sh_out(&c.iptables, &["-S", "U60_FOTA"], true).contains("ztems.com")
+        });
+        let (lv, z, e) = fota_off_text(busy, &pkgs, opted, &hosts, sni);
         return row(lv, "fota", "ZTE 自动升级", z, "ZTE auto-update", e);
     }
     let q = |s: &str| {
@@ -929,8 +945,17 @@ fn fota(c: &Cfg) -> Row {
     )
 }
 
-/// 必须封住的 FOTA 主机（`dmcn` 是入口，`dl14` 是下载）。
-const FOTA_HOSTS: [&str; 2] = ["dmcn.ztems.com", "dl14.ztems.com"];
+/// 必须封住的 FOTA 主机：`dmcn` 是入口、`dl14` 是下载（ztedm.conf 里用的），其余是 zte_dm 里写死的备用。
+const FOTA_HOSTS: [&str; 8] = [
+    "dmcn.ztems.com",
+    "dl14.ztems.com",
+    "dms.ztems.com",
+    "dms6.ztems.com",
+    "dmeu.ztems.com",
+    "dmeu6.ztems.com",
+    "dmcan.ztems.com",
+    "dmcan6.ztems.com",
+];
 
 /// 这个主机在 hosts 里指向 0.0.0.0。
 fn fota_blocked(hosts: &str, host: &str) -> bool {
@@ -942,7 +967,14 @@ fn fota_blocked(hosts: &str, host: &str) -> bool {
 
 /// 开关都关着时再看有没有绕过开关的迹象。只报告：不写、不删、不取消（手工升级的包也长这样）。
 /// `opted`：机主封过 FOTA 主机；别人的设备没封过不算问题。
-fn fota_off_text(busy: bool, pkgs: &[String], opted: bool, hosts: &str) -> (&'static str, String, String) {
+/// `sni`：机主开了防火墙层封锁时，它是否还在（`None` = 没开过，不查）。
+fn fota_off_text(
+    busy: bool,
+    pkgs: &[String],
+    opted: bool,
+    hosts: &str,
+    sni: Option<bool>,
+) -> (&'static str, String, String) {
     if busy {
         return (
             "bad",
@@ -965,6 +997,14 @@ fn fota_off_text(busy: bool, pkgs: &[String], opted: bool, hosts: &str) -> (&'st
             "warn",
             format!("开关关着，但服务器封锁没了（{l}）；手工升级后要重新封"),
             format!("Off, but the server block is gone ({l}); block it again after a manual upgrade"),
+        );
+    }
+    if sni == Some(false) {
+        return (
+            "warn",
+            "开关关着，但防火墙层的服务器封锁没了（防火墙重载后没补上）；重新封一次".into(),
+            "Off, but the firewall-level server block is gone (not restored after a firewall reload); block it again"
+                .into(),
         );
     }
     ("ok", "已关闭".into(), "Off".into())
@@ -990,9 +1030,7 @@ fn uptime_s(c: &Cfg) -> i64 {
 fn clock(c: &Cfg) -> Row {
     use luyaz_api::clock::{BootTime, EvidenceStatus, evidence_status};
     let up = uptime_s(c);
-    let t = digits(&sh_out(&c.date, &["+%s"], false))
-        .and_then(|v| i64::try_from(v).ok())
-        .unwrap_or(0);
+    let t = digits(&sh_out(&c.date, &["+%s"], false)).unwrap_or(0);
     let at = BootTime::from_uptime(
         &cat(&c.boot_id_file).unwrap_or_default(),
         &cat(&c.uptime).unwrap_or_default(),
@@ -1474,6 +1512,39 @@ fn sms_journal() -> Option<Row> {
     Some(row("warn", "sms-journal", "短信记录", zh, "SMS journal", en))
 }
 
+/// 1214-S1: how full the firmware's SMS store is (`sms: NV 19/100 (failed 0), SIM 8/40`); the
+/// failed-send rows (tag 3) counted apart, as they are what filled one device. No row when the
+/// capacity cannot be read.
+fn sms_capacity(c: &Cfg) -> Option<Row> {
+    let out = sh_out(&c.ubus, &["call", "zwrt_wms", "zwrt_wms_get_wms_capacity", "{}"], true);
+    let v: serde_json::Value = serde_json::from_str(&out).ok()?;
+    let cap = crate::sms_outbox::capacity(&v);
+    if cap.nv.total == 0 {
+        return None;
+    }
+    let sqlite = std::env::var("LUYAZ_SQLITE_BIN").unwrap_or_else(|_| "/usr/bin/sqlite3".into());
+    let db = std::env::var("LUYAZ_SMS_DB")
+        .unwrap_or_else(|_| "/etc_rw/ztembb/ztesms/sms_db/sms.db".into());
+    let failed = sh_out(
+        &[sqlite, "-cmd".into(), ".timeout 2000".into()],
+        &[&db, "SELECT COUNT(*) FROM sms WHERE Tag=3;"],
+        true,
+    )
+    .trim()
+    .parse::<i64>()
+    .ok();
+    let (zh, en) = crate::sms_outbox::capacity_line(&cap, failed);
+    let piled = failed.is_some_and(|f| f >= 5);
+    let (level, zh, en) = if crate::sms_outbox::nearly_full(&cap) {
+        ("warn", format!("{zh}：快满了，满了就收不到新短信"), format!("{en}: nearly full, new SMS are refused when full"))
+    } else if piled {
+        ("warn", format!("{zh}：发送失败的堆着，会自动清"), format!("{en}: failed sends piling up (swept automatically)"))
+    } else {
+        ("ok", zh, en)
+    };
+    Some(row(level, "sms-capacity", "短信容量", zh, "SMS storage", en))
+}
+
 fn sms_journal_text(incidents: &serde_json::Value, now: u64) -> Option<(String, String)> {
     let recent: Vec<&str> = incidents
         .as_array()?
@@ -1646,6 +1717,97 @@ fn heat(c: &Cfg) -> Option<Row> {
     let v: serde_json::Value = serde_json::from_str(&out).ok()?;
     let (lv, zh, en) = heat_text(&v["blocks"]["heat"]["data"])?;
     Some(row(lv, "heat", "温度", zh, "Temperature", en))
+}
+
+/// USB link (1217-U3), as the core's `usb_link` block says. No row without the block (an older
+/// core, or the core can't be read: the core-http row says so).
+fn usb_link(c: &Cfg) -> Option<Row> {
+    let out = sh_raw(&c.wget, &["-q", "-T", "2", "-O", "-", &c.core_url], true);
+    let v: serde_json::Value = serde_json::from_str(&out).ok()?;
+    let (lv, zh, en) = usb_link_text(&v["blocks"]["usb_link"]["data"])?;
+    Some(row(lv, "usb-link", "USB 链路", zh, "USB link", en))
+}
+
+fn usb_link_text(d: &serde_json::Value) -> Option<(&'static str, String, String)> {
+    if !d.is_object() {
+        return None;
+    }
+    let net = &d["netdev"];
+    let zombie = net["zombie"] == true;
+    let net_zh = net["name"].as_str().map(|n| {
+        if zombie {
+            format!("{n} 是僵尸网卡（链接还在，设备目录已没了）")
+        } else {
+            let carrier = match net["carrier"].as_bool() {
+                Some(true) => "有载波",
+                Some(false) => "无载波",
+                None => "载波未知",
+            };
+            let bridge = match net["bridged"].as_bool() {
+                Some(true) => "已入桥",
+                Some(false) => "未入桥",
+                None => "入桥未知",
+            };
+            format!("{n} {carrier} {bridge}")
+        }
+    });
+    let net_en = net["name"].as_str().map(|n| {
+        if zombie {
+            format!("{n} is a zombie netdev (link left, its device directory gone)")
+        } else {
+            let carrier = match net["carrier"].as_bool() {
+                Some(true) => "carrier",
+                Some(false) => "no carrier",
+                None => "carrier unknown",
+            };
+            let bridge = match net["bridged"].as_bool() {
+                Some(true) => "bridged",
+                Some(false) => "not bridged",
+                None => "bridge unknown",
+            };
+            format!("{n} {carrier}, {bridge}")
+        }
+    });
+    let state = d["udc_state"].as_str();
+    let pid = d["pid"].as_str();
+    let funcs = d["functions"].as_array().map(|a| {
+        a.iter()
+            .filter_map(|f| f.as_str())
+            .collect::<Vec<_>>()
+            .join("+")
+    });
+    let gadget = match (funcs.as_deref().filter(|f| !f.is_empty()), pid) {
+        (Some(f), Some(p)) => Some(format!("{f}({p})")),
+        (Some(f), None) => Some(f.to_string()),
+        (None, Some(p)) => Some(p.to_string()),
+        (None, None) => None,
+    };
+    let (mut lv, mut zh, mut en) = match state {
+        None => (
+            "warn",
+            "读不到 UDC 状态".to_string(),
+            "the UDC state can't be read".to_string(),
+        ),
+        Some("not attached") => ("ok", "未接主机".to_string(), "no host attached".to_string()),
+        Some(s) => {
+            let sp = d["speed"].as_str().map(|x| format!(" · {x}")).unwrap_or_default();
+            let word = if s == "configured" { "已连接" } else { s };
+            let word_en = if s == "configured" { "connected" } else { s };
+            ("ok", format!("{word}{sp}"), format!("{word_en}{sp}"))
+        }
+    };
+    if state != Some("not attached") && let Some(g) = &gadget {
+        zh.push_str(&format!(" · {g}"));
+        en.push_str(&format!(" · {g}"));
+    }
+    if let (Some(z), Some(e)) = (net_zh, net_en) && (state != Some("not attached") || zombie) {
+        zh.push_str(&format!(" · {z}"));
+        en.push_str(&format!(" · {e}"));
+    }
+    if zombie {
+        lv = "warn";
+    }
+    Some((lv, zh, en))
 }
 
 fn heat_text(d: &serde_json::Value) -> Option<(&'static str, String, String)> {
@@ -1887,8 +2049,8 @@ fn battery_health_text(h: &crate::battery_health::Health) -> Option<(String, Str
     }
     match h.customer_mode {
         Some(1) => {
-            zh.push("原厂长充保护未开".into());
-            en.push("stock long-charge protection off".into());
+            zh.push("原厂长充保护为默认模式".into());
+            en.push("stock long-charge protection at its default".into());
         }
         Some(2) => {
             zh.push("原厂长充保护开着".into());
@@ -2204,6 +2366,7 @@ pub fn main(args: &[String]) -> i32 {
     rc
 }
 
+mod adblock;
 mod chill;
 mod manifest;
 mod selftest;

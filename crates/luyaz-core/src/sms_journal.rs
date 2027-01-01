@@ -139,6 +139,11 @@ pub fn key_of(sender: &str, date: &str, content: &str) -> String {
     hex16(&h.finalize())
 }
 
+/// 解不开的信封的去重键：固件编号和时间（密文本身每次可能不同）。
+fn sealed_key(fw_id: u64, date: &str) -> String {
+    key_of(&format!("sealed#{fw_id}"), date, "")
+}
+
 fn hex16(d: &[u8]) -> String {
     d.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
@@ -280,7 +285,16 @@ impl Journal {
                     continue;
                 }
             }
-            let key = key_of(&sender, &date, &content);
+            // 解不开的信封每次读到的密文可能不同（1128-S2）：键改用固件编号 + 时间，
+            // 同一条读几次都是一条；能解开的照旧按内容
+            let fw_id = item.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let key = if fw_id != 0
+                && (crate::sms::looks_sealed(&sender) || crate::sms::looks_sealed(&content))
+            {
+                sealed_key(fw_id, &date)
+            } else {
+                key_of(&sender, &date, &content)
+            };
             if !known.insert(key.clone()) {
                 continue;
             }
@@ -290,7 +304,7 @@ impl Journal {
             self.data.entries.push(Entry {
                 seq,
                 key: key.clone(),
-                fw_id: item.get("id").and_then(Value::as_u64).unwrap_or(0),
+                fw_id,
                 sender,
                 date,
                 text: luyaz_sms_forward::readable_sms(text_of(&content)),
@@ -350,6 +364,19 @@ impl Journal {
         if n > MAX_SEEN {
             self.data.seen.drain(..n - MAX_SEEN);
         }
+    }
+
+    /// When the message (firmware id and raw date) reached the device, device clock seconds.
+    /// Only for ones taken in while core was watching the card: a baseline entry, or one that
+    /// came in before this run's first full scan (no SIM source), carries the scan's time.
+    pub fn arrived_at(&self, fw_id: u64, date: &str) -> Option<i64> {
+        let e = self
+            .data
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.fw_id == fw_id && e.date == date)?;
+        (e.push && e.sim.is_some()).then(|| i64::try_from(e.at).ok())?
     }
 
     /// 插件补读：世代不同就从头给（`reset`），否则给 `after` 之后的，最多 `limit` 条。
@@ -1028,21 +1055,38 @@ mod tests {
         assert!(e.push);
     }
 
-    /// 已知问题（1128-S2），这里记的是现在的行为，不是想要的行为。
-    ///
-    /// 去重键用固件给的原值算。同一条短信（id、时间相同）解不开、而两次读到的密文不一样，就是
-    /// 两条；之后解开了读到明文，又是一条。固件会不会每次读都换密文还没在真机上核实。
+    /// 1128-S2：同一条短信（编号、时间相同）解不开、两次读到的密文不一样，还是一条。
+    /// 之后解开了读到明文，内容和密文不同，仍按内容记一条（这是另一回事，不在这里改）。
     #[test]
-    fn known_issue_1128_s2_one_sms_read_as_different_raw_values_is_taken_each_time() {
+    fn one_unopened_sms_read_as_different_ciphertexts_is_one_entry() {
         let d = dir();
         let mut j = ready(&d.0.join("sms-journal.json"));
         let first = unopened(&envelope(0xA5), &envelope(0x5A));
         let rewrapped = unopened(&envelope(0xB6), &envelope(0x6B));
         assert_eq!(j.ingest(&[first], true, &card()).unwrap(), vec![1]);
-        assert_eq!(j.ingest(&[rewrapped], true, &card()).unwrap(), vec![2]);
+        assert!(j.ingest(&[rewrapped], true, &card()).unwrap().is_empty());
+        assert_eq!(j.data.entries.len(), 1);
         let mut opened = sms(1, "10086", "26,10,27,09,00,00,+32", "验证码 123456");
         opened["tag"] = json!("1");
-        assert_eq!(j.ingest(&[opened], true, &card()).unwrap(), vec![3]);
-        assert!(j.data.entries.iter().all(|e| e.fw_id == 1 && e.push));
+        assert_eq!(j.ingest(&[opened], true, &card()).unwrap(), vec![2]);
+    }
+
+    /// 键不能把不同的短信并成一条：编号不同或时间不同的解不开的短信各记各的；
+    /// 能解开的短信（明文）照旧按内容去重，和编号无关。
+    #[test]
+    fn unopened_sms_with_another_id_or_time_stay_separate_and_plain_ones_dedupe_by_content() {
+        let d = dir();
+        let mut j = ready(&d.0.join("sms-journal.json"));
+        let a = unopened(&envelope(0xA5), &envelope(0x5A));
+        let mut b = unopened(&envelope(0xC7), &envelope(0x7C));
+        b["id"] = json!(2);
+        let mut c = unopened(&envelope(0xD8), &envelope(0x8D));
+        c["date"] = json!("26,10,27,09,01,00,+32");
+        assert_eq!(j.ingest(&[a, b, c], true, &card()).unwrap(), vec![1, 2, 3]);
+        let plain = sms(7, "10086", "26,10,27,09,00,00,+32", "hello");
+        let mut moved = plain.clone();
+        moved["id"] = json!(9);
+        assert_eq!(j.ingest(&[plain], true, &card()).unwrap(), vec![4]);
+        assert!(j.ingest(&[moved], true, &card()).unwrap().is_empty());
     }
 }

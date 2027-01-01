@@ -196,6 +196,7 @@ pub const LV_FONT_MONTSERRAT_16: u32 = 1;
 pub const LV_FONT_MONTSERRAT_20: u32 = 1;
 pub const LV_FONT_MONTSERRAT_28: u32 = 1;
 pub const LV_USE_QRCODE: u32 = 1;
+pub const LV_USE_SNAPSHOT: u32 = 1;
 pub const LV_USE_FREETYPE: u32 = 1;
 pub const LV_FREETYPE_USE_LVGL_PORT: u32 = 0;
 pub const LV_FREETYPE_CACHE_FT_GLYPH_CNT: u32 = 256;
@@ -398,7 +399,6 @@ pub const LV_USE_SVG: u32 = 0;
 pub const LV_USE_SVG_ANIMATION: u32 = 0;
 pub const LV_USE_SVG_DEBUG: u32 = 0;
 pub const LV_USE_FFMPEG: u32 = 0;
-pub const LV_USE_SNAPSHOT: u32 = 0;
 pub const LV_USE_SYSMON: u32 = 0;
 pub const LV_USE_PROFILER: u32 = 0;
 pub const LV_USE_MONKEY: u32 = 0;
@@ -13618,6 +13618,40 @@ unsafe extern "C" {
         rotation: lv_display_rotation_t::Type,
         color_format: lv_color_format_t::Type,
     );
+}
+unsafe extern "C" {
+    pub fn lv_snapshot_take(obj: *mut lv_obj_t, cf: lv_color_format_t::Type) -> *mut lv_draw_buf_t;
+}
+unsafe extern "C" {
+    pub fn lv_snapshot_create_draw_buf(
+        obj: *mut lv_obj_t,
+        cf: lv_color_format_t::Type,
+    ) -> *mut lv_draw_buf_t;
+}
+unsafe extern "C" {
+    pub fn lv_snapshot_reshape_draw_buf(
+        obj: *mut lv_obj_t,
+        draw_buf: *mut lv_draw_buf_t,
+    ) -> lv_result_t::Type;
+}
+unsafe extern "C" {
+    pub fn lv_snapshot_take_to_draw_buf(
+        obj: *mut lv_obj_t,
+        cf: lv_color_format_t::Type,
+        draw_buf: *mut lv_draw_buf_t,
+    ) -> lv_result_t::Type;
+}
+unsafe extern "C" {
+    pub fn lv_snapshot_free(dsc: *mut lv_image_dsc_t);
+}
+unsafe extern "C" {
+    pub fn lv_snapshot_take_to_buf(
+        obj: *mut lv_obj_t,
+        cf: lv_color_format_t::Type,
+        dsc: *mut lv_image_dsc_t,
+        buf: *mut ::core::ffi::c_void,
+        buf_size: u32,
+    ) -> lv_result_t::Type;
 }
 pub type lv_theme_apply_cb_t =
     ::core::option::Option<unsafe extern "C" fn(arg1: *mut lv_theme_t, arg2: *mut lv_obj_t)>;

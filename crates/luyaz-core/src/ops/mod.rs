@@ -18,6 +18,7 @@
 pub mod agent;
 pub mod apn;
 pub mod chill;
+pub mod chill_heal;
 pub mod dual_sim;
 pub mod engine;
 pub mod journal_view;
@@ -183,8 +184,10 @@ fn data_path(
 ) -> DataPath {
     let expected = match (data_switch(wwan), flag(wwan, "roam_enable"), roaming(net)) {
         (Some(false), _, _) => Some(false),
-        (Some(true), _, Some(false)) => Some(true),
-        (Some(true), Some(roam_on), Some(true)) => Some(roam_on),
+        // 漫游数据开着：在不在漫游都该有数据。原厂在日本（B31，SoftBank，12-23）把 simcard_roam 留空，
+        // 要是等它，换频段、换制式就永远等不到确认，120 秒后把好好的改动退回去。
+        (Some(true), Some(true), _) | (Some(true), _, Some(false)) => Some(true),
+        (Some(true), Some(false), Some(true)) => Some(false),
         _ => None,
     };
     let up_since = |v: &Value| {
@@ -1128,6 +1131,10 @@ mod tests {
         assert_eq!(e(&away, wwan(0, 1)), Some(false));
         // 不知道在不在漫游：不猜。
         assert_eq!(e(&unknown, wwan(1, 0)), None);
+        // 漫游数据开着就不用知道（日本实测 simcard_roam 是空字符串）
+        assert_eq!(e(&unknown, wwan(1, 1)), Some(true));
+        assert_eq!(e(&json!({"simcard_roam":""}), wwan(1, 1)), Some(true));
+        assert_eq!(e(&unknown, wwan(0, 1)), Some(false));
         assert_eq!(e(&home, json!({"roam_enable":0})), None);
         // 布尔、字符串写法都认
         assert_eq!(

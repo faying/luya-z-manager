@@ -1,4 +1,5 @@
-//! Charge hold ("net-zero battery current"): the decision side, not wired to any write yet.
+//! Charge hold ("net-zero battery current"): the decision side; the writes are
+//! `luyaz-core`'s (`plugin/charge_hold.rs`, `api/charge.rs`).
 //!
 //! Two ways to stop charging, and they are not the same mechanism (ext-1210 FCC report §2):
 //! - **Cut** = the vendor's `direct_power_supply_mode=enable` (`power.direct_supply.set`): the
@@ -6,7 +7,8 @@
 //! - **Hold** = `/sys/class/qcom-battery/restrict_cur=0` then `restrict_chg=1`: the charger
 //!   firmware's battery charge-current cap is set to 0, the input stays on, so the system can run
 //!   from VBUS and the battery current sits near zero. The external projects' "FCC-zero" and
-//!   "0 mA bypass" are this one. Not measured on this device yet: [`Level`] is judged from the
+//!   "0 mA bypass" are this one. Measured 2026-12-22: ≈ 0 mA on fixed PD, still
+//!   +2.3 A on PPS. [`Level`] is judged from the
 //!   battery current, never from the nodes alone (the driver caches the value before the
 //!   firmware takes it, and does not resend it when the charger firmware restarts).
 //!
@@ -146,6 +148,22 @@ pub enum Want {
     /// Stop because of heat: Cut (the measured one) until a test shows Hold runs cooler (Hold
     /// keeps the charger's buck converter working), and no step may lead to charging.
     HeatStop,
+    /// Stop at the limit while the battery is still above it: Cut, so it discharges toward the
+    /// limit (a Hold would keep it where it is).
+    OverLimit,
+}
+
+/// The stop a limit-triggered stop needs: heat is Cut; a battery above the limit is Cut (it must
+/// come down); at or under it, Hold when allowed. A Hold already engaged is kept up to one
+/// point over the limit, so the stop does not flap between `limit` and `limit + 1`.
+pub fn stop_want(capacity: u8, limit: u8, hold_engaged: bool, heat: bool) -> Want {
+    if heat {
+        Want::HeatStop
+    } else if capacity > limit.saturating_add(hold_engaged as u8) {
+        Want::OverLimit
+    } else {
+        Want::Stop
+    }
 }
 
 /// One write, in order.
@@ -169,7 +187,7 @@ pub fn plan(now: Engaged, want: Want, hold_ok: bool) -> Vec<Step> {
     let target = match want {
         Want::Charge => Engaged::None,
         Want::Stop if hold_ok => Engaged::Hold,
-        Want::Stop | Want::HeatStop => Engaged::Cut,
+        Want::Stop | Want::HeatStop | Want::OverLimit => Engaged::Cut,
     };
     match (now, target) {
         (a, b) if a == b => vec![],
@@ -190,7 +208,7 @@ pub fn plan(now: Engaged, want: Want, hold_ok: bool) -> Vec<Step> {
 pub fn on_failure(failed: Step, want: Want) -> Option<Step> {
     match (failed, want) {
         // Hold did not take while a stop is wanted: Cut instead (never charge).
-        (Step::EngageHold, Want::Stop | Want::HeatStop) => Some(Step::EngageCut),
+        (Step::EngageHold, Want::Stop | Want::HeatStop | Want::OverLimit) => Some(Step::EngageCut),
         // Cut did not take while handing over from Hold: keep Hold (it at least does not
         // charge) and report; no further step.
         (Step::EngageCut, _) => None,
@@ -204,7 +222,7 @@ pub fn on_failure(failed: Step, want: Want) -> Option<Step> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Supervisor {
     pub reasserts: u8,
-    /// Hold given up on this boot (re-tried only after a reboot or a fresh on-device check).
+    /// Hold given up on this charger (tried again on the next one).
     pub given_up: bool,
 }
 
@@ -363,6 +381,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn above_the_limit_is_cut_and_a_hold_has_one_point_of_slack() {
+        // 97 % on an 80 % limit: Cut (discharge), whatever is engaged or allowed
+        assert_eq!(stop_want(97, 80, false, false), Want::OverLimit);
+        assert_eq!(plan(Engaged::None, Want::OverLimit, true), vec![Step::EngageCut]);
+        assert_eq!(stop_want(80, 80, false, false), Want::Stop);
+        assert_eq!(stop_want(81, 80, false, false), Want::OverLimit);
+        // engaged Hold: 81 stays, 82 goes to Cut
+        assert_eq!(stop_want(81, 80, true, false), Want::Stop);
+        assert_eq!(stop_want(82, 80, true, false), Want::OverLimit);
+        assert_eq!(stop_want(100, 100, false, false), Want::Stop);
+        assert_eq!(stop_want(255, 255, true, false), Want::Stop);
+        // heat beats all
+        assert_eq!(stop_want(70, 80, true, true), Want::HeatStop);
+        assert_eq!(
+            on_failure(Step::EngageHold, Want::OverLimit),
+            Some(Step::EngageCut)
+        );
     }
 
     #[test]

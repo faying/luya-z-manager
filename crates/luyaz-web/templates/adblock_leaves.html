@@ -1,0 +1,12 @@
+<div id="ab-status"><section class="nd-status nd-status--{{ v.tone }}{% if v.tone == "stale" %} nd-stale{% endif %}">
+<div class="nd-status__main">
+<div class="nd-status__state" role="status"><span class="nd-mark nd-mark--{{ v.tone }}"><span class="nd-mark__sym" aria-hidden="true">{{ v.symbol() }}</span><span>{{ v.state }}</span></span></div>
+{% if let Some(r) = v.reason %}<div class="nd-status__reason"><span data-data>{{ r }}</span></div>{% endif %}
+{% if let Some(m) = v.meta %}<div class="nd-status__meta"><span class="nd-fresh">{{ m }}</span></div>{% endif %}
+</div>
+{% if v.retry %}<div class="nd-status__actions"><button type="button" class="nd-btn nd-btn--secondary nd-btn--sm" data-on:click="@post('/router/adblock/refresh')">{{ v.l.pick("Retry", "重试") }}</button></div>{% endif %}
+</section></div>
+<!--leaf-->
+<div id="ab-ctl" class="ab-ctl">{% for (key, label, primary) in v.buttons %}<button type="button" class="nd-btn {% if *primary %}nd-btn--primary{% else %}nd-btn--secondary{% endif %}"{% if *key == "on" || *key == "off" %} data-on:click="@post('/router/adblock/ask?do={{ key }}')"{% else %} data-write="adblock-w" data-on:click="@post('/router/adblock/set?do={{ key }}', {retryMaxCount: 0})"{% endif %}>{{ label }}</button>{% endfor %}{% if let Some(n) = v.note %}<p class="nd-aux ab-note">{{ n }}</p>{% endif %}</div>
+<!--leaf-->
+<div id="ab-facts">{% if !v.facts.is_empty() %}<dl class="nd-group ab-facts">{% for (k, val) in v.facts %}<div><dt class="nd-aux">{{ k }}</dt><dd class="nd-mono" data-data>{{ val }}</dd></div>{% endfor %}</dl>{% endif %}</div>

@@ -982,6 +982,8 @@ async fn net_ask(app: Shared, act: Act, req: axum::extract::Request) -> Sse<impl
 
 /// Poll the agent's netinfo every 3 s until `done` says how it ended (None = still running, with
 /// the progress line), the deadline, or the tab goes away (None).
+// each argument is a distinct input of this one helper; a params struct would not make the calls clearer.
+#[allow(clippy::too_many_arguments)]
 async fn wait_agent(
     app: &Shared,
     who: &Caller,

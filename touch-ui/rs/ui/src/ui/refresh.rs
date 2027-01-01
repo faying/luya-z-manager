@@ -117,6 +117,8 @@ impl Ui {
             alerts: self.sub_visible(Sub::Alerts),
             diag: self.sub_visible(Sub::Diag),
             usage: self.sub_visible(Sub::Usage),
+            adblock: self.sub_visible(Sub::Adblock),
+            away: self.rl_away_ask(),
         }
     }
 
@@ -348,6 +350,9 @@ impl Ui {
         self.system_paint();
         if self.sub_visible(Sub::Battery) {
             self.battery_paint();
+        }
+        if self.sub_visible(Sub::Adblock) {
+            self.adblock_paint();
         }
         if periodic { self.charts_paint(core_silent); }
         self.sms_paint();

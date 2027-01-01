@@ -203,6 +203,7 @@ pub fn health_input(root: &str) -> luyaz_api::execution::network_health::Input {
         paused,
         recovered_secs,
         proxy: crate::engines::chill_probe::now(),
+        ai_proxy: crate::engines::chill_probe::ai_now(),
     }
 }
 

@@ -52,6 +52,8 @@ mod lz_swap;
 mod locate_tests;
 mod lanid_capture;
 mod usage_log;
+// USB 链路只读诊断（1217-U3）
+mod usb_link;
 mod device_profile;
 mod envelope;
 #[allow(dead_code)]
@@ -83,6 +85,8 @@ mod sim_identity;
 mod sim_say;
 // 短信持久日志（luyaz-phone 设计 O-2）
 mod sms_journal;
+// 固件短信库的容量：清本机发送留下的行、快满时提醒（1214-S1/S2）
+mod sms_outbox;
 mod state_format;
 mod stock_anomaly;
 

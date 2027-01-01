@@ -280,6 +280,9 @@ async fn writes_are_404_until_step_9() {
         ("POST", "/api/ladder/cancel"),
         ("GET", "/api/net-tune"),
         ("PUT", "/api/net-tune"),
+        ("GET", "/api/adblock"),
+        ("PUT", "/api/adblock"),
+        ("PUT", "/api/adblock/allow"),
         ("GET", "/api/esim/profiles"),
         ("GET", "/api/esim/job"),
         ("POST", "/api/esim/switch"),
@@ -1475,6 +1478,9 @@ async fn speedtest_discovery_is_background_and_config_survives_restart() {
     let cfg = json!({"librespeed_servers":[{"id":1,"name":"Local","server":"https://example.com/","dlURL":"garbage.php","ulURL":"empty.php","pingURL":"empty.php"}]});
     assert_eq!(call(addr, "PUT", "/api/speedtest/config", &cfg.to_string()).await.0, 200);
     assert_eq!(call(addr, "GET", "/api/speedtest/config", "").await.1["data"]["config"], cfg);
+    // in the state directory: the device's `/` is read-only (GitHub #14)
+    assert!(root.join("data/luyaz/core/speedtest.json").is_file());
+    assert!(!root.join("speedtest.json").exists());
     let restored = Compat::new(root.to_str().unwrap(), Sources::none());
     assert_eq!(restored.speed.config().1["data"]["config"], cfg);
     let t = std::time::Instant::now();

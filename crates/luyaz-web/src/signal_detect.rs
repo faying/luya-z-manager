@@ -477,11 +477,9 @@ pub async fn start(
                         .await
                         .ok()
                         .and_then(|d| pct_of(&d));
-                    if let Some(p) = p {
-                        if (p > 0.0 && p < 100.0) || baseline.is_some_and(|b| b != p) {
-                            moved = true;
-                            break;
-                        }
+                    if let Some(p) = p && ((p > 0.0 && p < 100.0) || baseline.is_some_and(|b| b != p)) {
+                        moved = true;
+                        break;
                     }
                 }
                 if moved {

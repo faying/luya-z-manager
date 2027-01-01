@@ -2267,3 +2267,40 @@ fn fix_for_a_finding_and_an_op() {
     let v = net_view_op(&state, None, Some(&so));
     assert_eq!(v.home.unwrap().fix.as_deref(), Some("op"));
 }
+
+/// u60g in Japan, 2026-12-23: after a modem crash the firmware kept naming SoftBank and reported
+/// ENDC, but the PLMN was 0, the roaming flag empty and the band gone.
+fn after_crash_abroad(operator: &str, imsi: &str) -> Value {
+    serde_json::json!({
+        "net": {"type": "ENDC", "bars": 5, "operator": operator, "mcc": 0, "mnc": 0,
+            "roaming": "", "wan_status": "ipv4_ipv6_connected", "nr_rsrp": -100, "nr_rsrq": -11,
+            "nr_snr": "16.0", "nr_band": "", "nr_bw": "", "nr_channel": 627_360, "band": "",
+            "lte_rsrp": -12, "lte_snr": "4.0", "nrca": "", "lteca": ""},
+        "sim": {"imsi": imsi}
+    })
+}
+
+#[test]
+fn a_named_foreign_network_shows_without_its_plmn() {
+    let v = net_view(&after_crash_abroad("SoftBank", "525011234567890"));
+    assert!(v.other && v.roam, "{v:?}");
+    assert_eq!(v.r#where, "漫游到SoftBank");
+    assert_eq!(v.carriers[0].label, "n77/78");
+    assert_eq!(v.carriers[0].label_short, "n77/78");
+    assert_eq!(v.nr_band0, 0);
+}
+
+#[test]
+fn a_name_that_does_not_settle_it_changes_nothing() {
+    // at home, a name in no table, and no home to compare with
+    for (op, imsi) in [
+        ("Singtel", "525011234567890"),
+        ("China Telecom", "460111234567890"),
+        ("SOME-NET", "525011234567890"),
+        ("SoftBank", ""),
+    ] {
+        let v = net_view(&after_crash_abroad(op, imsi));
+        assert!(!v.other && !v.roam, "{op} {imsi}: {v:?}");
+        assert_eq!(v.r#where, "");
+    }
+}

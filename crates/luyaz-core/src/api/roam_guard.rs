@@ -123,6 +123,11 @@ impl Files {
         }
     }
 
+    /// When a person last wrote a network setting, as the guard saved it.
+    pub(super) fn human(&self) -> Option<Stamp> {
+        self.read_state().human
+    }
+
     fn save_state(&self, s: &Saved) -> bool {
         serde_json::to_vec(s)
             .ok()
@@ -650,7 +655,7 @@ pub(super) fn forget_net(c: &Compat, key: &str) {
     edit_by_net(c, |m| m.remove(key).is_some());
 }
 
-fn guard_notice(c: &Compat, zh: String, en: String, sticky: bool) {
+pub(super) fn guard_notice(c: &Compat, zh: String, en: String, sticky: bool) {
     let now = luyaz_netwatch::now_unix();
     super::ops::pick_store(c, |o| {
         o.insert(
@@ -1147,7 +1152,8 @@ impl Host for Real {
                 && !id.iccid.is_empty(),
             // a registration-recovery try (`super::reg_recovery`) moves the network by itself
             change_pending: ap::pending(&watch::read_store(&self.c), &id)
-                || self.c.net.reg_round.load(Ordering::SeqCst),
+                || self.c.net.reg_round.load(Ordering::SeqCst)
+                || self.c.net.stall_round.load(Ordering::SeqCst),
             esim_busy: self.c.esim.busy() || crate::ops::engine::esim_switching(),
             searching,
             apn_busy: self.c.net.apn_switching.load(Ordering::SeqCst)

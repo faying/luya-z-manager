@@ -33,6 +33,8 @@ pub async fn choose(Query(q): Query<Set>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+// mock row builder, one argument per field.
+#[allow(clippy::too_many_arguments)]
 fn inc(id: &str, kind: &str, zh: &str, en: &str, from: i64, to: Option<i64>, end: Option<&str>, count: u64, unread: bool) -> Value {
     json!({"id": id, "kind": kind, "sub": null, "name_zh": zh, "name_en": en, "from": from, "to": to,
            "closed": to.is_some(), "end": end, "count": count, "build": "880e05c", "detail": "",

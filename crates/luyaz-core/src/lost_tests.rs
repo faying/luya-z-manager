@@ -61,7 +61,7 @@ fn every_entry_switches_the_same_state_and_a_repeat_changes_nothing() {
     let d = dir();
     let l = Lost::load(d.0.clone());
     for by in ["web", "mcp", "sms", "sim_swap"] {
-        assert_eq!(l.set(true, by, &at(1)).is_some(), true, "{by} on");
+        assert!(l.set(true, by, &at(1)).is_some(), "{by} on");
         assert_eq!(l.set(true, by, &at(2)), None, "{by} again");
         assert_eq!(l.status(&at(3), Instant::now())["by"], by);
         assert!(l.set(false, by, &at(4)).is_some(), "{by} off");

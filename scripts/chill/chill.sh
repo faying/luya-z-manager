@@ -85,6 +85,12 @@ BYP_NFT=/tmp/chill.byp.nft
 # 局域网发往 fake-ip 段的包一律进 TUN，排在两种绕行之前：绕行设备若用路由器的 DNS 会拿到
 # 198.18.x，走 main 表就是黑洞（连不上）；这样它按域名的连接仍经过 CHILL，但不会断。
 FAKE_PRIO=8995
+# 「直连」模式（mihomo mode=direct，I3）：局域网来的真实 IP 流量不该进 TUN 再被 mihomo 转成 DIRECT，
+# 那样每个包都走 CPU、IPA/WDI3 硬件卸载用不上。8997 把 br-lan 来的包送回 main，排在 fake-ip(8995)
+# 之后（fake-ip 目的地仍进 TUN，不会黑洞）、国内/绕行之前。切回 rule/global 就删掉。
+# 不进自愈快照（owned_rules 剔除它）：随模式增删，不是「丢了」。
+DIRECT_PRIO=8997
+DIRECT_FOLLOW=/tmp/chill.direct-rule   # 有它 = 8997 现在在（flush 或核心重建时删掉，因为区间一起被清）
 
 TEMP_HOT_DEFAULT=75000      # 毫摄氏度。占位值，待第 3 组基线峰值加余量回填
 TEMP_RECOVER_DELTA=10000    # 恢复阈值比触发阈值低 10°C
@@ -362,7 +368,13 @@ ai_gate_write_locked() {
 }
 
 dnsmasq_restart() {
-  "$DNSMASQ_INIT" restart >/dev/null 2>&1
+  # 一次只重启一个：和去广告（touch-ui/scripts/adblock.sh）用同一把锁。flock 没有 -w，会一直等到前一个重启做完；
+  # 子进程不继承锁的 fd。
+  if command -v flock >/dev/null 2>&1; then
+    ( flock -x 8 || true; "$DNSMASQ_INIT" restart 8>&- >/dev/null 2>&1 ) 8>"${DNSMASQ_RESTART_LOCK:-/tmp/dnsmasq.restart.lock}"
+  else
+    "$DNSMASQ_INIT" restart >/dev/null 2>&1
+  fi
 }
 
 # 开机先封（1212-D2③、D12）：封锁文件在 /tmp，开机就没了。luyaz-recover.sh 在 rc.local 最前面调这里，
@@ -434,7 +446,17 @@ restore_dns() {
 # disabled 不在、不在安全模式、两个程序都可执行时 rc.local 稍后会起它，一律不动。没有 dhcp.backup 只报不动。
 # 安全模式（/data/luyaz/SAFE）下核心也不起，由 chill.init 在返回前调这里一次（1212-D2）。
 # 核心开机时调一次（engines/chill_dns_orphan.rs，同一套判断）；dhcp 本来正常时零写入零重启。
+# 安全模式下顺带撤掉去广告（规则文件和 53 端口转发）：核心这时不起，没人来撤。
+adblock_safe_teardown() {
+  [ -e "$SAFE_FLAG" ] || return 0
+  _ab="${ADBLOCK_SH:-/data/luyaz/scripts/adblock.sh}"
+  [ -f "$_ab" ] || return 0
+  sh "$_ab" teardown >/dev/null 2>&1
+  return 0
+}
+
 restore_dns_if_orphan() {
+  adblock_safe_teardown
   [ -f "$DHCP_CONF" ] || return 0
   awk '
     /^config /      { sec = ($0 ~ /lan_dns/) }
@@ -615,7 +637,7 @@ flush() {
   done
 
   ip route del unreachable "$FAKE_IP_NET" 2>/dev/null || true
-  rm -f "$CORE_PID" "$TUN_SNAP"
+  rm -f "$CORE_PID" "$TUN_SNAP" "$DIRECT_FOLLOW"
   log "flush 完成"
   check_rules_drift
 }
@@ -852,11 +874,27 @@ cn_follow_mode() { # $1 = global 时国内也进 TUN；其他模式国内直连
     fi
   fi
 }
+direct_follow_mode() { # $1 = direct 时真实 IP 不进 TUN（规则 8997）；其他模式删掉。busybox：只用 ip rule add/del
+  if [ "$1" = direct ]; then
+    [ -f "$DIRECT_FOLLOW" ] && return 0
+    ip rule del priority "$DIRECT_PRIO" 2>/dev/null || true
+    if ip rule add iif br-lan priority "$DIRECT_PRIO" lookup main 2>/dev/null; then
+      : > "$DIRECT_FOLLOW"; log "直连：局域网真实 IP 不进 TUN（规则 ${DIRECT_PRIO}）"
+    else
+      log "直连：规则 ${DIRECT_PRIO} 没加上，流量仍经 TUN"
+    fi
+  else
+    [ -f "$DIRECT_FOLLOW" ] || return 0
+    ip rule del priority "$DIRECT_PRIO" 2>/dev/null || true
+    rm -f "$DIRECT_FOLLOW"; log "离开直连：规则 ${DIRECT_PRIO} 已删"
+  fi
+}
 mode_sync() { # $1 = mihomo 现在的模式（rule/global/direct）；空 = 问 mihomo
   _ms=${1:-$(api_mode)}
   case "$_ms" in rule|global|direct) ;; *) return 0 ;; esac
   [ "$_ms" = global ] && global_follow
   cn_follow_mode "$_ms"
+  direct_follow_mode "$_ms"
   return 0
 }
 
@@ -913,6 +951,62 @@ dns_reload_tick() {
   case "$reload_fail_n" in 1) _w=60 ;; 2) _w=120 ;; 3) _w=240 ;; *) _w=300 ;; esac
   _rn=$(boot_now) && reload_at=$((_rn + _w)) || reload_at=0
   log "运营商 DNS 变了，但热重载失败（第 ${reload_fail_n} 次），${_w} 秒后再试"
+}
+
+# 时钟跳了就让 mihomo 马上重新对时。设备断电不走钟，开机从 2025-01-01 起算，注册上网后固件才拨正；
+# 核心常在拨正之前就起来，对时算出的偏差随即作废，要等 ntp.interval（30 分钟）才重算，这期间
+# ss-2022 节点（±30 秒）全部超时（12-22 全球版实测）。mihomo 没有单独对时的接口，热重载会重建
+# 对时服务、立刻对一次。对时失败只在日志里留一行 Sync time failed，所以每次对时后的下一拍看一眼，
+# 失败就再来，一共 CLOCK_TRIES 次，之后留给 mihomo 自己每 30 分钟一次（对时服务器被挡时不会一直重载）。
+CLOCK_STEP=10
+CLOCK_TRIES=3
+wall_now() { date +%s; }
+ntp_fail_last() { grep -F 'Sync time failed' "$LOG" 2>/dev/null | tail -n 1; }
+# 墙钟 − 开机秒数：时钟没被拨过就不变（休眠也算在开机秒数里）
+clock_base() {
+  _cb=$(boot_now) && _cw=$(wall_now) && uint "$_cw" || return 1
+  echo $((_cw - _cb))
+}
+# 起核心之前记下基准：核心启动途中时钟跳了也算得出来
+clock_arm() {
+  clock_was=$(clock_base) || clock_was=""
+  clock_seen=$(ntp_fail_last); clock_check=1; clock_left=$CLOCK_TRIES; clock_hc=0
+}
+clock_tick() {
+  grep -q '^ntp:' "$CONFIG" 2>/dev/null || return 0
+  _cn=$(clock_base) || return 0
+  _cd=$((_cn - ${clock_was:-$_cn})); [ "$_cd" -lt 0 ] && _cd=$((-_cd))
+  clock_was=$_cn
+  _why=""
+  if [ "$_cd" -ge "$CLOCK_STEP" ]; then
+    _why="时钟跳了 ${_cd} 秒"; clock_left=$CLOCK_TRIES
+  elif [ "${clock_check:-0}" = 1 ]; then
+    if [ "$(ntp_fail_last)" != "$clock_seen" ]; then
+      _why="上次对时失败"
+    elif [ "$clock_hc" = 1 ]; then
+      provider_recheck   # 重载时的测速可能赶在对时完成之前，对好了再测一遍
+    fi
+  fi
+  clock_check=0
+  [ -n "$_why" ] && [ "$clock_left" -gt 0 ] || return 0
+  # 断网时对不了：留到有默认路由再说，不算次数
+  [ -n "$(ip route show default 2>/dev/null)" ] || { clock_check=1; clock_seen=offline; return 0; }
+  clock_left=$((clock_left - 1)); clock_seen=$(ntp_fail_last)
+  if do_reload; then
+    log "${_why}，已让 mihomo 重新对时"
+    event "clock -> resync"
+    clock_check=1; clock_hc=1
+  else
+    log "${_why}，热重载失败，下一拍再试"
+    clock_check=1; clock_seen=retry
+  fi
+}
+provider_recheck() {
+  clock_hc=0
+  for _pv in $(awk '/^proxy-providers:/{p=1;next} /^[^ #]/{p=0} p && /^  [A-Za-z0-9_-]+:/{sub(/:.*/,"");print $1}' "$CONFIG"); do
+    curl -s -m 20 -o /dev/null -H "Authorization: Bearer ${CHILL_SECRET:-}" \
+      "http://127.0.0.1:9999/providers/proxies/$_pv/healthcheck" >/dev/null 2>&1 &
+  done
 }
 
 # 直连用的 DNS 里补上运营商的 IPv4 DNS，输出 `, "a.b.c.d", ...`（没有就输出空）。
@@ -1268,7 +1362,7 @@ wan_is_cellular() {
 # 之后每分钟比一次「快照里有、现在没有」。只看 v4：局域网 IPv6 关着。
 # 绕行 8999 不算：网页随时增删（luyaz-core bypass_set），删一条不该重启核心；被外部删了下次启动补。
 owned_rules() {
-  ip rule show 2>/dev/null | awk -F: -v lo="$RULE_LO" -v hi="$RULE_HI" -v by="$BYPASS_PRIO" '$1+0>=lo && $1+0<=hi && $1+0!=by'
+  ip rule show 2>/dev/null | awk -F: -v lo="$RULE_LO" -v hi="$RULE_HI" -v by="$BYPASS_PRIO" -v dp="$DIRECT_PRIO" '$1+0>=lo && $1+0<=hi && $1+0!=by && $1+0!=dp'
 }
 # 返回 1 = 缺了（快照里的规则不见了，或 table 2022 里没有 chill0 的路由）。
 # 还没有像样的快照（TUN 规则刚起来）就现在记，这一轮算好。
@@ -1488,6 +1582,7 @@ run() {
     ip route del unreachable "$FAKE_IP_NET" 2>/dev/null || true
     direct_why=""
 
+    clock_arm
     # render() 刚按当前档位设过 GMP（eco = 2 核）
     if [ -n "$GMP" ]; then
       GOMAXPROCS="$GMP" "$BIN" -d "$CHILL_DIR" -f "$CONFIG" >> "$LOG" 2>&1 &
@@ -1641,6 +1736,7 @@ run() {
       # 运营商 DNS 变了（换卡、重新拨号）就热重载，让直连用上新的。拿不到 v4 时
       # （断网中）不动，留着上次的。失败了退避再试（dns_reload_tick）。
       dns_reload_tick
+      clock_tick
 
       write_state running "$run_why"
     done

@@ -76,11 +76,13 @@ pub async fn send(params: &Value) -> Result<Value, (String, String)> {
         // 呼叫失败或逾时：固件可能已经收下了
         Err(e) => {
             eprintln!("[plug] sms.send: ubus: {e}");
+            crate::sms_outbox::after_send(to).await;
             return Ok(json!({"result": "unknown"}));
         }
     };
     if !accepted(reply.get("result")) {
         eprintln!("[plug] sms.send: refused (result={})", reply["result"]);
+        crate::sms_outbox::after_send(to).await;
         return Err(("send_failed".into(), format!("result={}", reply["result"])));
     }
     // 收下了：再看固件的发送状态（和 sms::send_host 一样最多 10 秒）
@@ -91,15 +93,20 @@ pub async fn send(params: &Value) -> Result<Value, (String, String)> {
             .ok()
             .and_then(|r| r.get("sms_cmd_status_result").and_then(Value::as_i64));
         match st {
-            Some(3) => return Ok(json!({"result": "submitted"})),
+            Some(3) => {
+                crate::sms_outbox::after_send(to).await;
+                return Ok(json!({"result": "submitted"}));
+            }
             Some(2) => {
                 eprintln!("[plug] sms.send: the network refused it (status 2)");
+                crate::sms_outbox::after_send(to).await;
                 return Err(("send_failed".into(), "status 2".into()));
             }
             _ => {}
         }
     }
     eprintln!("[plug] sms.send: no final status in 10 s");
+    crate::sms_outbox::after_send(to).await;
     Ok(json!({"result": "unknown"}))
 }
 

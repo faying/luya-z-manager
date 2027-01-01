@@ -751,26 +751,24 @@ impl Poll {
         let restoring = self.got.verified.as_ref().is_some_and(|v| {
             v["progress"].is_object() && v["progress"]["end"].is_null()
         });
-        if restoring
+        if (restoring
             || self
                 .got
                 .verified_at
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(15)))
+            && let Ok(v) = crate::agent::get(app, &self.who, "/api/verified").await
         {
-            if let Ok(v) = crate::agent::get(app, &self.who, "/api/verified").await {
-                self.got.verified = Some(v);
-                self.got.verified_at = Some(Instant::now());
-            }
+            self.got.verified = Some(v);
+            self.got.verified_at = Some(Instant::now());
         }
         // roaming decides the two-press speed test (same key as the home page), every 30 s
         if self
             .roam_at
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+            && let Ok(n) = crate::agent::get(app, &self.who, "/api/netinfo?lite=1").await
         {
-            if let Ok(n) = crate::agent::get(app, &self.who, "/api/netinfo?lite=1").await {
-                self.got.roaming = n["roaming"].as_bool() == Some(true);
-                self.roam_at = Some(Instant::now());
-            }
+            self.got.roaming = n["roaming"].as_bool() == Some(true);
+            self.roam_at = Some(Instant::now());
         }
     }
 

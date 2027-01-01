@@ -681,13 +681,14 @@ fn dash(l: Lang, running: bool) -> String {
     const URL: &str = "'/chill-ui/#/setup?hostname=' + location.hostname + '&port=' + (location.port || (location.protocol === 'https:' ? '443' : '80')) + '&secondaryPath=/chill-api&label=CHILL' + (location.protocol === 'https:' ? '&https=1' : '')";
     let aurl = URL.replace('&', "&amp;");
     format!(
-        "<section id=\"ch-dash\"><div class=\"nd-group\"><div class=\"nd-row flex-wrap gap-2\"><span class=\"nd-row__text\"><span class=\"nd-row__label\">{}</span><span class=\"nd-row__sub block\">{}</span></span><span class=\"flex flex-wrap gap-2\"><a class=\"nd-btn nd-btn--secondary nd-btn--sm\" href=\"/chill-ui/\" target=\"_blank\" rel=\"noreferrer\" data-attr:href=\"{aurl}\">{}</a><button type=\"button\" class=\"nd-btn nd-btn--ghost nd-btn--sm ch-wide\" aria-expanded=\"false\" data-attr:aria-expanded=\"$_cdo ? 'true' : 'false'\" data-on:click=\"$_cdo = !$_cdo\" data-text=\"$_cdo ? '{}' : '{}'\">{}</button></span></div><div class=\"ch-wide px-4 pb-4\" data-show=\"$_cdo\" style=\"display:none\"><iframe class=\"ch-frame\" title=\"CHILL dashboard\" sandbox=\"allow-scripts allow-same-origin allow-forms allow-popups allow-downloads\" data-attr:src=\"$_cdo &amp;&amp; ({aurl})\"></iframe></div></div></section>", // RESIDUE-OK: HTML markup (class lists, iframe sandbox tokens)
+        "<section id=\"ch-dash\"><div class=\"nd-group\"><div class=\"nd-row flex-wrap gap-2\"><span class=\"nd-row__text\"><span class=\"nd-row__label\">{}</span><span class=\"nd-row__sub block\">{}</span></span><span class=\"flex flex-wrap gap-2\"><a class=\"nd-btn nd-btn--secondary nd-btn--sm\" href=\"/services/chill/who\">{who}</a><a class=\"nd-btn nd-btn--secondary nd-btn--sm\" href=\"/chill-ui/\" target=\"_blank\" rel=\"noreferrer\" data-attr:href=\"{aurl}\">{}</a><button type=\"button\" class=\"nd-btn nd-btn--ghost nd-btn--sm ch-wide\" aria-expanded=\"false\" data-attr:aria-expanded=\"$_cdo ? 'true' : 'false'\" data-on:click=\"$_cdo = !$_cdo\" data-text=\"$_cdo ? '{}' : '{}'\">{}</button></span></div><div class=\"ch-wide px-4 pb-4\" data-show=\"$_cdo\" style=\"display:none\"><iframe class=\"ch-frame\" title=\"CHILL dashboard\" sandbox=\"allow-scripts allow-same-origin allow-forms allow-popups allow-downloads\" data-attr:src=\"$_cdo &amp;&amp; ({aurl})\"></iframe></div></div></section>", // RESIDUE-OK: HTML markup (class lists, iframe sandbox tokens)
         l.pick("Dashboard", "面板"),
         l.pick("zashboard: mihomo's own panel, not restyled for CHILL", "zashboard：mihomo 自带的面板，没有按 CHILL 改过样式"),
         l.pick("Open", "打开"),
         l.pick("Collapse", "收起"),
         l.pick("Show here", "在这里展开"),
         l.pick("Show here", "在这里展开"),
+        who = l.pick("Who uses it", "谁在走代理"),
     )
 }
 

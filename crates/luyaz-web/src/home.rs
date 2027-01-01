@@ -46,8 +46,7 @@ pub fn routes() -> Router<Shared> {
         .route("/home/events", get(events));
     let r = chill::routes(r);
     let r = poller::routes(r);
-    let r = landing::routes(r);
-    r
+    landing::routes(r)
 }
 
 #[derive(Template)]
@@ -344,8 +343,7 @@ impl Poll {
             .min(self.ni.next())
             .min(self.wifi.next());
         let e = if self.chill_on { e.min(self.chill.next()) } else { e };
-        let e = e.min(self.poller.next()).min(self.landing.next());
-        e
+        e.min(self.poller.next()).min(self.landing.next())
     }
 
     fn leaves(&mut self, app: &Shared) -> Vec<(String, String)> {
@@ -516,7 +514,7 @@ impl Poll {
             _ => "",
         };
         let est = (!self.screen.stale(now))
-            .then(|| self.screen.val.as_ref())
+            .then_some(self.screen.val.as_ref())
             .flatten()
             .and_then(|s| estimate_text(&s["battery"], l));
         let bat_word = match (word.is_empty(), est) {
@@ -567,10 +565,8 @@ impl Poll {
                 _ => zh.unwrap_or_default(),
             }
         };
-        let two;
-        let same;
-        two = p.is_some() && s(p, "ip") != s(d, "ip");
-        same = p.is_some() && !two;
+        let two = p.is_some() && s(p, "ip") != s(d, "ip");
+        let same = p.is_some() && !two;
         let exit_sub = |e: Option<&Value>, extra: Vec<String>| -> Option<String> {
             let Some(e) = e else {
                 return ni.map(|_| l.pick("Looking up…", "正在查询…").to_owned());
@@ -703,7 +699,7 @@ impl Poll {
             }
             .filter(|c| *c != 0)
         };
-        let band_name = |c: &view::Carrier| if c.nr { format!("n{}", c.band) } else { format!("B{}", c.band) };
+        let band_name = |c: &view::Carrier| if c.nr && c.band.is_empty() { "5G".to_owned() } else if c.nr { format!("n{}", c.band) } else { format!("B{}", c.band) };
         let is_active = |c: &view::Carrier| c.active;
         let ca_rows: Vec<CaRow> = cs
             .iter()
@@ -1156,7 +1152,7 @@ fn notice(net: &Value, l: Lang) -> Option<Notice> {
     let link = match h["next"].as_str() {
         Some("check_apn") => Some((l.pick("APN →", "APN →"), "/router/apn")),
         _ if id == "network.recovered" || id == "network.no_bearer" => None,
-        _ if id == "network.proxy" => Some((l.pick("CHILL →", "CHILL →"), "/services/chill")),
+        _ if id == "network.proxy" || id == "network.ai_proxy" => Some((l.pick("CHILL →", "CHILL →"), "/services/chill")),
         _ => Some(evidence),
     };
     let mark = if id == "network.recovered" { "ok" } else { "bad" };

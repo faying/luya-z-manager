@@ -322,6 +322,7 @@ core_snapshot_t {
             date: "26/10/21 10:00",
             text: "hi\nthere \\ / \t \u{8} q end",
             unread: 1,
+            code: "",
         },
         sms_entry_t {
             id: 8,
@@ -329,6 +330,7 @@ core_snapshot_t {
             date: "x",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -336,6 +338,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -343,6 +346,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -350,6 +354,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -357,6 +362,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -364,6 +370,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -371,6 +378,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -378,6 +386,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -385,6 +394,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -392,6 +402,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -399,6 +410,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -406,6 +418,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -413,6 +426,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -420,6 +434,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -427,6 +442,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -434,6 +450,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -441,6 +458,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -448,6 +466,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -455,6 +474,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -462,6 +482,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -469,6 +490,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -476,6 +498,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -483,6 +506,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -490,6 +514,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -497,6 +522,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -504,6 +530,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -511,6 +538,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -518,6 +546,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -525,6 +554,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -532,6 +562,7 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
         sms_entry_t {
             id: 0,
@@ -539,6 +570,8 @@ core_snapshot_t {
             date: "",
             text: "",
             unread: 0,
+            code: "",
         },
     ],
+    latest_code: None,
 }

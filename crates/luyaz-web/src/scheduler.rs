@@ -946,10 +946,8 @@ pub fn check(f: &JobIn, l: Lang) -> Result<Draft, String> {
     };
     if !bad.is_empty() {
         let mut s = bad.join(l.pick("; ", "；"));
-        if let Some(c) = s.get(..1) {
-            if l == Lang::En {
-                s = c.to_ascii_uppercase() + &s[1..];
-            }
+        if let Some(c) = s.get(..1) && l == Lang::En {
+            s = c.to_ascii_uppercase() + &s[1..];
         }
         s.push_str(l.pick(".", "。"));
         return Err(s);

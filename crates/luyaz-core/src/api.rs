@@ -35,6 +35,7 @@ pub(crate) mod band_flap;
 pub(crate) mod hot_drain;
 pub(crate) mod long_idle;
 pub(crate) mod slow_signal;
+mod adblock;
 mod cell_detect;
 mod charge;
 mod health;
@@ -52,6 +53,7 @@ pub(crate) mod finding;
 pub(crate) mod approve;
 pub(crate) mod propose;
 pub(crate) mod roam_guard;
+pub(crate) mod stall_redial;
 pub(crate) mod manual_watch;
 pub(crate) mod reg_recovery;
 pub(crate) mod reg_rejects;
@@ -237,7 +239,7 @@ impl Compat {
         let root = root.trim_end_matches('/').to_string();
         let speed = Arc::new(
             luyaz_speedtest::SpeedTest::new(&src.speed_servers)
-                .with_config_path(format!("{root}/speedtest.json"))
+                .with_config_path(format!("{root}{}", speed::CONFIG))
                 .with_context(speed::context(
                     src.hub.clone(),
                     format!("{root}{}", speed::NET_TUNE_WANT).into(),
@@ -374,6 +376,7 @@ impl Compat {
                 self.path(crate::sms_journal::SALT_PATH),
             );
             tokio::spawn(crate::sms_journal::run(self.clone()));
+            tokio::spawn(crate::sms_outbox::run());
             // 短信暗号的队列和陌生卡的处理（lost-found.md 第 2 期）
             tokio::spawn(crate::lz_run::run());
             tokio::spawn(crate::lost_run::run());
@@ -562,6 +565,9 @@ impl Compat {
                     "/api/net-tune",
                     get(speed::net_tune_get).put(speed::net_tune_put),
                 )
+                // whole-home ad blocking (engines/adblock.rs)
+                .route("/api/adblock", get(adblock::get).put(adblock::put))
+                .route("/api/adblock/allow", axum::routing::put(adblock::put_allow))
                 .route("/api/esim/status", get(esim::status))
                 .route("/api/esim/profiles", get(esim::profiles))
                 .route("/api/esim/notifications", get(esim::notifications))
@@ -958,6 +964,8 @@ pub async fn utc_offset() -> i64 {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_adblock;
 #[cfg(test)]
 mod tests_charge;
 #[cfg(test)]

@@ -191,17 +191,13 @@ fn start_ticks(pid: i32) -> Option<u64> {
 pub fn find_comm(prefix: &str) -> Option<i32> {
     static LAST: Mutex<Vec<(String, i32, u64)>> = Mutex::new(Vec::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, pid, ticks)) = last.iter().find(|(p, ..)| p == prefix) {
-        if pid_is(pid, prefix) && start_ticks(pid) == Some(ticks) {
-            return Some(pid);
-        }
+    if let Some(&(_, pid, ticks)) = last.iter().find(|(p, ..)| p == prefix) && pid_is(pid, prefix) && start_ticks(pid) == Some(ticks) {
+        return Some(pid);
     }
     last.retain(|(p, ..)| p != prefix);
     let found = scan_comm(prefix);
-    if let Some(pid) = found {
-        if let Some(t) = start_ticks(pid) {
-            last.push((prefix.to_string(), pid, t));
-        }
+    if let Some(pid) = found && let Some(t) = start_ticks(pid) {
+        last.push((prefix.to_string(), pid, t));
     }
     found
 }
@@ -678,6 +674,14 @@ pub(crate) fn trusted_utc_file(path: &std::path::Path) -> Option<String> {
 }
 
 impl WorkerIo for RealWorker {
+    fn tz_offset_s(&mut self) -> Option<i64> {
+        let v = run(
+            Command::new("uci").args(["-q", "get", "zwrt_zte_sntp.settings.time_from_utc"]),
+            Duration::from_secs(5),
+        )
+        .ok()?;
+        parse_tz_offset_s(&v)
+    }
     fn utc_anchor(&mut self) -> Option<String> {
         trusted_utc_file(std::path::Path::new(luyaz_alerts::utc::ANCHOR_PATH))
     }
@@ -1180,6 +1184,12 @@ pub fn largest(path: &str, n: usize) -> String {
         .join(", ")
 }
 
+/// `time_from_utc` ("8.00", "-6.00", "5.50") -> seconds; anything else (or beyond +-15 h) None.
+pub fn parse_tz_offset_s(v: &str) -> Option<i64> {
+    let h: f64 = v.trim().parse().ok()?;
+    (h.is_finite() && h.abs() <= 15.0).then(|| (h * 3600.0).round() as i64)
+}
+
 /// The core is being replaced (D6): a core transaction with a live executor.
 pub fn core_being_replaced() -> bool {
     txn_live(&["core"])
@@ -1350,8 +1360,9 @@ impl luyaz_alerts::sms::SmsIo for SentinelSms {
     }
     fn delete_sent_copy(&mut self, number: &str) {
         std::thread::sleep(Duration::from_secs(1));
-        for store in [1, 0] {
-            let args = serde_json::json!({"tags": 2, "page": 0, "data_per_page": 5,
+        // tag 2 = the sent copy, tag 3 = a failed send (`newest_to` re-checks each row's tag)
+        for (tags, store) in [(2, 1), (2, 0), (3, 1), (3, 0)] {
+            let args = serde_json::json!({"tags": tags, "page": 0, "data_per_page": 5,
                 "mem_store": store, "order_by": "order by id desc"});
             let Ok(list) = ubus_json("zwrt_wms", "zte_libwms_get_sms_data", &args) else {
                 continue;
@@ -1364,12 +1375,12 @@ impl luyaz_alerts::sms::SmsIo for SentinelSms {
                 "zwrt_wms_delete_sms",
                 &serde_json::json!({"id": id}),
             ) {
-                Ok(_) => worker_log(&format!("sms: deleted the sent copy (id {id})")),
-                Err(e) => worker_log(&format!("sms: deleting the sent copy {id}: {e}")),
+                Ok(_) => worker_log(&format!("sms: deleted the outbox row (id {id})")),
+                Err(e) => worker_log(&format!("sms: deleting the outbox row {id}: {e}")),
             }
             return;
         }
-        worker_log("sms: sent copy not found to delete");
+        worker_log("sms: outbox row not found to delete");
     }
     fn log(&mut self, msg: &str) {
         worker_log(msg);

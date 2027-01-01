@@ -239,6 +239,13 @@ fn point(kind: &str, b: &str) -> Option<String> {
                 n[0], n[1], n[2]
             )
         }
+        "sms-nearly-full" => {
+            let n = c("SMS storage {} of {} used ({} failed sends); delete old messages")?;
+            format!(
+                "短信存储已用 {}/{}（其中发送失败 {} 条）：再满就收不到新短信，请删掉旧短信",
+                n[0], n[1], n[2]
+            )
+        }
         "home-exit-down" => {
             if b == "home exit silent 15 min; Rest via home turned off" {
                 "家里出口 15 分钟没回应，「其余都走家里」已关".into()

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 pub mod background;
+pub mod adblock;
 pub mod core_api;
 pub mod alerts;
 pub mod battery;
@@ -23,6 +24,7 @@ pub mod ladder;
 pub mod speedtest;
 pub mod tailscale;
 pub mod today;
+pub mod away;
 pub mod usage;
 #[cfg(test)]
 pub mod testsrv;

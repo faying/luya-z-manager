@@ -981,7 +981,8 @@ impl Host for Real {
             esim_busy: self.c.esim.busy() || crate::ops::engine::esim_switching(),
             apn_busy: self.c.net.apn_switching.load(Ordering::SeqCst)
                 || self.c.net.apn_trial.load(Ordering::SeqCst)
-                || self.c.net.roam_round.load(Ordering::SeqCst),
+                || self.c.net.roam_round.load(Ordering::SeqCst)
+                || self.c.net.stall_round.load(Ordering::SeqCst),
             searching,
             expected_outage: self
                 .c

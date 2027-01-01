@@ -950,7 +950,7 @@ _ml=
 # list is left as it is
 rm -rf "$R/data/luyaz/scripts"
 mkdir -p "$R/data/luyaz/scripts" && printf '#!/bin/sh\n# OLD other.sh\n' >"$R/data/luyaz/scripts/other.sh"
-for f in alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh VERSION; do
+for f in alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh adblock.sh VERSION; do
     printf '#!/bin/sh\n# NEW %s luyaz-write.lock\nexit 0\n' "$f" >"$R/data/luyaz/ship/stage/$TSC/$f"
     _ml="$_ml${_ml:+$NL}file=$f $(md5 "$R/data/luyaz/ship/stage/$TSC/$f")"
 done
@@ -964,7 +964,7 @@ stage $TSC
 check "$CASE: staged as v=5 (it brings the sentinel's, luyaz-web's and luyaz-core's inits)" '[ "$RC" = 0 ] && [ "$(txnv)" = 5 ]'
 run $TSC
 check "$CASE: done, the sentinel's, luyaz-web's and the core's inits are new" '[ "$(phase)" = done ] && grep -q "NEW luyaz-web" "$R/etc/init.d/luyaz-web" && grep -q "NEW luyaz-sentinel" "$R/etc/init.d/luyaz-sentinel" && grep -q "NEW luyaz-core" "$R/etc/init.d/luyaz-core" && grep -q "NEW doctor.sh" "$R/data/luyaz/scripts/doctor.sh"'
-check "$CASE: the scripts went to /data/luyaz/scripts, a file not in the list stays" '[ "$(ls "$R/data/luyaz/scripts" | wc -l)" = 11 ] && grep -q "NEW luyaz-fallback.sh" "$R/data/luyaz/scripts/luyaz-fallback.sh" && grep -q "OLD other.sh" "$R/data/luyaz/scripts/other.sh" && grep -q "/data/luyaz/scripts/doctor.sh" "$R/data/luyaz/ship/txn"'
+check "$CASE: the scripts went to /data/luyaz/scripts, a file not in the list stays" '[ "$(ls "$R/data/luyaz/scripts" | wc -l)" = 12 ] && grep -q "NEW luyaz-fallback.sh" "$R/data/luyaz/scripts/luyaz-fallback.sh" && grep -q "OLD other.sh" "$R/data/luyaz/scripts/other.sh" && grep -q "/data/luyaz/scripts/doctor.sh" "$R/data/luyaz/ship/txn"'
 check "$CASE: an init not in the list untouched" 'grep -q "OLD init" "$R/etc/init.d/other" && ! grep -q "init.d/other" "$R/data/luyaz/ship/txn"'
 recover_newboot
 check "$CASE: a quiet next boot" '[ "$RRC" = 0 ]'
@@ -1195,7 +1195,7 @@ CASE="ship scripts: a luyaz-recover.sh without formats 4"
 TSC=20261012-140000-scripts
 mkdir -p "$R/data/luyaz/ship/stage/$TSC"
 _ml=
-for f in alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh VERSION luyaz-core luyaz-sentinel luyaz-web; do
+for f in alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh adblock.sh VERSION luyaz-core luyaz-sentinel luyaz-web; do
     printf '#!/bin/sh\n# NEW %s luyaz-write.lock\n' "$f" >"$R/data/luyaz/ship/stage/$TSC/$f"
     _ml="$_ml${_ml:+$NL}file=$f $(md5 "$R/data/luyaz/ship/stage/$TSC/$f")"
 done
@@ -1211,7 +1211,7 @@ CASE="ship scripts: a luyaz-recover.sh without formats 5"
 TSC=20261014-140000-scripts
 mkdir -p "$R/data/luyaz/ship/stage/$TSC"
 _ml=
-for f in alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh VERSION luyaz-core luyaz-sentinel luyaz-web; do
+for f in alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh adblock.sh VERSION luyaz-core luyaz-sentinel luyaz-web; do
     printf '#!/bin/sh\n# NEW %s luyaz-write.lock\n' "$f" >"$R/data/luyaz/ship/stage/$TSC/$f"
     _ml="$_ml${_ml:+$NL}file=$f $(md5 "$R/data/luyaz/ship/stage/$TSC/$f")"
 done

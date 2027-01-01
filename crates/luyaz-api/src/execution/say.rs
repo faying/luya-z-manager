@@ -177,6 +177,13 @@ pub fn health(i: &network_health::Input) -> Option<Say> {
             detail: "移动网络正常，但经 CHILL 访问外网失败；可以换节点或重启 CHILL。".into(),
             detail_en: "Mobile data is fine, but traffic through CHILL does not get out; try another node or restart CHILL.".into(),
         }),
+        _ if i.ai_proxy == Some(false) && i.bearer == Some(true) => Some(Say {
+            id: "network.ai_proxy",
+            label: "AI 出口不通",
+            label_en: "AI exit not working",
+            detail: "CHILL 主出口正常，但 🤖 AI 用的出口不通；可以在 CHILL 页换 AI 的地区。".into(),
+            detail_en: "The main CHILL exit works, but the one 🤖 AI uses does not; pick another AI region on the CHILL page.".into(),
+        }),
         _ => None,
     }
 }

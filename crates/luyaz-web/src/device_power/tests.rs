@@ -135,7 +135,7 @@ fn battery_details_keep_every_old_row() {
     assert_eq!(v("健康度").unwrap(), "100%+（电量计估算）（原厂估算 100%）");
     assert_eq!(v("循环次数").unwrap(), "66（电量计）· 31（原厂记录）");
     assert_eq!(v("高电量时间").unwrap(), "26.6 天（共记录 42.1 天）");
-    assert_eq!(v("长充保护").unwrap(), "未开");
+    assert_eq!(v("长充保护").unwrap(), "默认");
     assert_eq!(v("充电器类型"), None, "not plugged: no charger type");
     let rows = battery_rows(&z, Some(true), Lang::En);
     assert_eq!(rows.iter().find(|r| r.label == "Charger type").unwrap().value, "DCP");
@@ -354,4 +354,37 @@ fn the_cores_refusals_are_shown() {
         shown(500, disk, None, Lang::En),
         "Not applied: could not save: charge override: No space left on device (os error 28)"
     );
+}
+
+#[test]
+fn the_stop_is_said_as_a_hold_or_a_cut_and_why_pps_can_only_cut() {
+    let with = |extra: Value, reason: &str| {
+        let mut v = state(reason, "none", 80);
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        charge(v)
+    };
+    let d = |g: &Got, l: Lang| status(g, l).2.unwrap();
+    // a Hold: the charger powers the device
+    let hold = with(json!({"stop_mode":"hold","hold_level":"near_zero","charger_type":"PD","hold_allowed":true}), "limit");
+    assert!(d(&hold, Lang::Zh).contains("停住（充电器直接供电）"));
+    assert!(d(&hold, Lang::En).contains("Held: the charger powers the device directly"));
+    // PPS: a Cut, and the page says why
+    let pps = with(json!({"stop_mode":"cut","charger_type":"PD_PPS","hold_allowed":false}), "limit");
+    let zh = d(&pps, Lang::Zh);
+    assert!(zh.contains("切断输入（电池供电）") && zh.contains("PPS") && zh.contains("只能限流"), "{zh}");
+    let en = d(&pps, Lang::En);
+    assert!(english(&en) && en.contains("Input cut: the battery powers the device") && en.contains("PPS"), "{en}");
+    // above the limit: the battery comes down first, whatever the charger type
+    let over = with(json!({"stop_mode":"cut","charger_type":"PD","hold_allowed":true,"over_limit":true}), "limit");
+    let zh = d(&over, Lang::Zh);
+    assert!(zh.contains("电量高于上限，先用电池放到上限") && !zh.contains("PD"), "{zh}");
+    assert!(english(&d(&over, Lang::En)));
+    // heat: always a Cut
+    let heat = with(json!({"stop_mode":"cut","charger_type":"PD","hold_allowed":true}), "heat");
+    assert!(d(&heat, Lang::Zh).contains("热保护暂停一律切断输入"));
+    // a core that says nothing about the stop: the old line only
+    let old = charge(state("limit", "none", 80));
+    assert!(!d(&old, Lang::Zh).contains("切断输入"));
 }

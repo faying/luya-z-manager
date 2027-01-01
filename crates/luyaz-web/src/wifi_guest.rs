@@ -557,7 +557,7 @@ pub fn check(f: &FormIn, cur: Option<&Guest>, l: Lang) -> Result<Save, write::Ou
             )));
         }
         let n = pw.len();
-        if n < 8 || n > 64 || (n == 64 && !pw.bytes().all(|b| b.is_ascii_hexdigit())) {
+        if !(8..=64).contains(&n) || (n == 64 && !pw.bytes().all(|b| b.is_ascii_hexdigit())) {
             return Err(bad(l.pick(
                 "The guest password needs 8–63 characters (or 64 hex digits)",
                 "访客密码要 8–63 个字符（或 64 位十六进制）",
@@ -808,6 +808,8 @@ fn take(t: &str) -> Option<Save> {
 }
 
 /// Sent changes by token: the `op_id` and the readback (no password), for the lost-reply post.
+// the type is used only here; an alias would only move it.
+#[allow(clippy::type_complexity)]
 fn sent() -> &'static Mutex<HashMap<String, (Instant, String, Save)>> {
     static S: std::sync::OnceLock<Mutex<HashMap<String, (Instant, String, Save)>>> =
         std::sync::OnceLock::new();

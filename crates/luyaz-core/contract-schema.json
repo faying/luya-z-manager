@@ -3044,8 +3044,42 @@
     },
     "sms_list": {
       "$defs": {
+        "LatestCode": {
+          "description": "The newest received message with a code that reached the device within the last 10 minutes.",
+          "properties": {
+            "at": {
+              "description": "when it reached the device (device clock: local time marked UTC, epoch seconds)",
+              "format": "int64",
+              "type": "integer",
+              "x-u60-level": "normal"
+            },
+            "code": {
+              "type": "string",
+              "x-u60-level": "secret"
+            },
+            "from": {
+              "type": "string",
+              "x-u60-level": "personal"
+            }
+          },
+          "required": [
+            "at",
+            "code",
+            "from"
+          ],
+          "type": "object"
+        },
         "SmsItem": {
           "properties": {
+            "code": {
+              "default": null,
+              "description": "the verification code in a received message's text (`luyaz_sms_code`); null otherwise",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-u60-level": "secret"
+            },
             "date": {
               "type": "string",
               "x-u60-level": "normal"
@@ -3081,6 +3115,18 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "latest_code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LatestCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-u60-level": "nested"
+        },
         "list": {
           "items": {
             "$ref": "#/$defs/SmsItem"
@@ -3628,6 +3674,111 @@
         }
       },
       "title": "UciDeviceInfo",
+      "type": "object"
+    },
+    "usb_link": {
+      "$defs": {
+        "UsbNetdev": {
+          "description": "The gadget netdev (`ecm0`, `rndis0` or `usb0`) of the `usb_link` block. `zombie`: the\n`/sys/class/net` entry is a link whose target directory is gone. `bridged`: listed in\n`br-lan/brif`; null when that could not be read.",
+          "properties": {
+            "bridged": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "x-u60-level": "normal"
+            },
+            "carrier": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "x-u60-level": "normal"
+            },
+            "name": {
+              "type": "string",
+              "x-u60-level": "normal"
+            },
+            "operstate": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-u60-level": "normal"
+            },
+            "zombie": {
+              "type": "boolean",
+              "x-u60-level": "normal"
+            }
+          },
+          "required": [
+            "name",
+            "zombie"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "USB link, read only (1217-U3, `usb_link.rs`). `udc_state`: `not attached` / `configured` /\n...; `speed`: the UDC's `current_speed`; `pid`: the gadget's `idProduct` (`0x1225`\ncharging, `0x1405` user, `0x1404` debug); `functions`: what `configs/c.1/f*` link to;\n`usbnet_type`: android_usb's. Every field is null when it could not be read.",
+      "properties": {
+        "functions": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "x-u60-level": "normal"
+        },
+        "max_speed": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-u60-level": "normal"
+        },
+        "netdev": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UsbNetdev"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-u60-level": "nested"
+        },
+        "pid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-u60-level": "normal"
+        },
+        "speed": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-u60-level": "normal"
+        },
+        "udc_state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-u60-level": "normal"
+        },
+        "usbnet_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-u60-level": "normal"
+        }
+      },
+      "title": "UsbLink",
       "type": "object"
     },
     "wifi": {

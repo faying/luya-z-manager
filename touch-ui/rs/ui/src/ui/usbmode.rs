@@ -153,7 +153,9 @@ impl Ui {
         let th = t();
         self.um_status(if self.um.pend >= 0 { tr("切换中…") } else { tr("选一项，再点「确定」") }, th.t3);
         self.um_paint();
-        // wake the screen: a phone was plugged in
+        // a phone was plugged in: no ring to turn first
+        self.rl_clear();
+        // wake the screen
         if !self.bl_is_on() {
             self.tgate.woke(lv::tick_get() as i64);
         }

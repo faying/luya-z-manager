@@ -71,6 +71,8 @@ pub struct NetCache {
     /// a registration-recovery try is running or being put back (`super::reg_recovery`): the
     /// card watcher and the roaming guard keep off (its manual select is ours, not the owner's)
     pub(super) reg_round: AtomicBool,
+    /// an early redial is running (`super::stall_redial`): the others keep off
+    pub(super) stall_round: AtomicBool,
     /// the last IMSI and the home network it gave
     pub(super) home_net: Mutex<(String, String)>,
     /// the op_id of the latest `apn_use` switch (an older task ending later leaves its state alone)

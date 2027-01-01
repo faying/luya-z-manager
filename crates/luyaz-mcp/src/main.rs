@@ -89,7 +89,7 @@ fn tools() -> Value {
         },
         {
             "name": "get_power_profile",
-            "description": format!("Battery level, charging state, time estimate, charger, modem operating mode and Wi-Fi power saving. No power measurement. {UNTRUSTED_NOTE}"),
+            "description": format!("Battery level, charging state, time estimate, charger, modem operating mode, Wi-Fi power saving, and the current and last time on the charger (current_charge / last_charge: battery % from and to, mAh into the battery, average and peak mW into the battery, seconds). The device's own power draw is not measured. {UNTRUSTED_NOTE}"),
             "inputSchema": none,
             "annotations": {"readOnlyHint": true, "openWorldHint": false},
         },

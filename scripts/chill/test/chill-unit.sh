@@ -44,7 +44,7 @@ CHILL_DIR=/tmp/chill-unit-fixture
 LOG=/tmp/chill-unit.log
 EVENTS="$CHILL_DIR/events.log"
 STATE="$CHILL_DIR/chill.state"
-CN_FOLLOW="$CHILL_DIR/cn-follow"; CN_SET_MARK="$CHILL_DIR/cnset"
+DIRECT_FOLLOW="$CHILL_DIR/direct-rule"; CN_FOLLOW="$CHILL_DIR/cn-follow"; CN_SET_MARK="$CHILL_DIR/cnset"
 CORE_PID="$CHILL_DIR/core.pid"
 PROFILE_FILE="$CHILL_DIR/profile"
 MODE_FILE="$CHILL_DIR/mode"
@@ -424,6 +424,13 @@ orphan_fixture "$ORPHAN_BAD"; : > "$SAFE_FLAG"
 restore_dns_if_orphan; rm -f "$SAFE_FLAG"
 eq "安全模式（程序都可执行、没 disabled）：照样回滚（1212-D2）" "$(reloads)/$(events_n)" "1/1"
 if cmp -s "$DHCP_BACKUP" "$DHCP_CONF"; then ok "安全模式：dhcp 与备份逐字节相同"; else ng "安全模式：dhcp 没回滚"; fi
+
+ADBLOCK_SH="$CHILL_DIR/adblock-fake.sh"; printf '#!/bin/sh\necho "$1" >>"%s"\n' "$CHILL_DIR/adblock.calls" > "$ADBLOCK_SH"
+orphan_fixture "$ORPHAN_GOOD"; : > "$SAFE_FLAG"; rm -f "$CHILL_DIR/adblock.calls"
+restore_dns_if_orphan; rm -f "$SAFE_FLAG"
+eq "安全模式：撤掉去广告（teardown）" "$(cat "$CHILL_DIR/adblock.calls" 2>/dev/null)" "teardown"
+rm -f "$CHILL_DIR/adblock.calls"; restore_dns_if_orphan
+eq "不在安全模式：不碰去广告" "$(cat "$CHILL_DIR/adblock.calls" 2>/dev/null)" ""
 
 orphan_fixture "$ORPHAN_BAD"; : > "$DISABLED"; rm -f "$DHCP_BACKUP"
 restore_dns_if_orphan
@@ -1064,6 +1071,24 @@ has "回到规则：加回的就是原来那条" "$(cat "$NFT_LOG")" 'add rule i
 eq "回到规则：记号 direct" "$(cat "$CN_FOLLOW")" "direct"
 : > "$NFT_LOG"; mode_sync direct
 eq "规则 → 全部直连：国内照旧直连、nft 不动" "$(cat "$NFT_LOG")" ""
+# I3：直连模式 = 局域网真实 IP 不进 TUN（规则 8997），离开就删；自愈快照不认它
+sec "直连：规则 8997"
+rm -f "$DIRECT_FOLLOW"; : > "$IP_LOG"; : > "$LOG"
+mode_sync direct
+has "直连：加 iif br-lan 回 main 的规则" "$(cat "$IP_LOG")" 'rule add iif br-lan priority 8997 lookup main'
+eq "直连：留记号" "$([ -f "$DIRECT_FOLLOW" ] && echo y || echo n)" "y"
+: > "$IP_LOG"; mode_sync direct
+eq "直连没变：不再动 ip" "$(cat "$IP_LOG")" ""
+mode_sync rule
+eq "离开直连：删 8997" "$(cat "$IP_LOG")" "rule del priority 8997"
+eq "离开直连：记号清掉" "$([ -f "$DIRECT_FOLLOW" ] && echo y || echo n)" "n"
+: > "$IP_LOG"; mode_sync global
+eq "本来就没有：切全局不碰 ip" "$(cat "$IP_LOG")" ""
+ip() { case "$*" in "rule show") printf '8995:\tfrom all iif br-lan to 198.18.0.0/16 lookup 2022\n8997:\tfrom all iif br-lan lookup main\n9000:\tfrom all lookup main suppress_prefixlength 0\n' ;; esac; return 0; }
+eq "自愈快照不含 8997" "$(owned_rules | grep -c '^8997:')" "0"
+eq "自愈快照仍含别的自管规则" "$(owned_rules | grep -c '^8995:\|^9000:')" "2"
+ip() { echo "$*" >> "$IP_LOG"; return 0; }
+rm -f "$DIRECT_FOLLOW"
 : > "$NFT_LOG"; mode_sync ""
 eq "问不到模式：什么都不动" "$(cat "$NFT_LOG")" ""
 rm -f "$CN_SET_MARK" "$CN_FOLLOW"; : > "$LOG"; : > "$NFT_LOG"
@@ -1380,6 +1405,36 @@ FAKE_NOW=1725; dns_reload_tick; eq "没变化：不试" "$RL" 5
 NEW_D4=''; dns_reload_tick; eq "拿不到 v4（断网中）：不试" "$RL" 5
 unset -f render curl do_reload direct_dns4 boot_now
 rm -f "$MODE_FILE"
+
+# ─────────────────────────────────────────────────────────────────────────────
+sec "时钟跳了马上重新对时，失败有限次重试"
+
+CONFIG_WAS="$CONFIG"; CONFIG="$CHILL_DIR/run/clock.yaml"
+printf 'ntp:\n  enable: true\nproxy-providers:\n  # x\n  a1:\n    type: file\n  b2:\n    type: http\nproxy-groups:\n  zz: 1\n' > "$CONFIG"
+: > "$LOG"; RL=0; RL_OK=0; HC="$CHILL_DIR/hc"; : > "$HC"; ROUTE="default via 1.1.1.1"
+do_reload() { RL=$((RL + 1)); [ "$RL_OK" = 0 ]; }
+boot_now() { echo "$FAKE_NOW"; }
+wall_now() { echo "$FAKE_WALL"; }
+ip() { [ -n "$ROUTE" ] && echo "$ROUTE"; }
+curl() { echo "$*" >> "$HC"; }
+adv() { FAKE_NOW=$((FAKE_NOW + 60)); FAKE_WALL=$((FAKE_WALL + 60 + ${1:-0})); clock_tick; }
+fail_line() { echo "$FAKE_NOW Sync time failed: x" >> "$LOG"; }
+FAKE_NOW=100; FAKE_WALL=1735689700
+clock_arm; adv; adv; eq "时钟没动、对时没失败：不重载" "$RL" 0
+adv 3; eq "差 3 秒：不管" "$RL" 0
+adv 62000000; eq "开机后拨正：马上重载一次" "$RL" 1
+adv; wait; eq "对好后重测各来源" "$(grep -c '/healthcheck' "$HC")" 2
+has "只测 proxy-providers 里的来源" "$(cat "$HC")" 'proxies/b2/healthcheck'
+adv; adv; eq "之后不再重载" "$RL" 1
+adv -28800; eq "往回拨也算" "$RL" 2
+RL=0; clock_arm; fail_line; adv; eq "启动时对时失败：重载" "$RL" 1
+fail_line; adv; fail_line; adv; fail_line; adv; fail_line; adv; eq "一直失败：最多 3 次" "$RL" 3
+RL=0; clock_arm; ROUTE=""; adv 5000; adv; eq "断网：先不重载" "$RL" 0
+ROUTE="default via 1.1.1.1"; adv; eq "有网了：补上" "$RL" 1
+RL=0; clock_arm; RL_OK=1; adv 5000; RL_OK=0; adv; adv; eq "热重载失败：下一拍再试一次就好" "$RL" 2
+RL=0; clock_arm; printf 'dns:\n' > "$CONFIG"; adv 5000; eq "配置里没有 ntp：不重载" "$RL" 0
+CONFIG="$CONFIG_WAS"
+unset -f do_reload boot_now wall_now ip curl adv fail_line
 
 # ─────────────────────────────────────────────────────────────────────────────
 sec "外层直连态只进一次、外层也截日志（1212-D5）"

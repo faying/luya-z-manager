@@ -100,8 +100,7 @@ pub fn routes() -> Router<Shared> {
         .route("/router/scenario/ask/defaults", post(ask_defaults))
         .route("/router/scenario/set", post(set))
         .route("/router/scenario/cancel", post(cancel));
-    let r = r.merge(chill::routes());
-    r
+    r.merge(chill::routes())
 }
 
 // ---- the scenario config as JSON ----
@@ -585,6 +584,8 @@ fn nets(v: &Value) -> Vec<Net> {
 const KEEP_SCAN: Duration = Duration::from_secs(1800);
 
 /// The last scan of each session (the list survives a reconnect of the push stream).
+// the type is used only here; an alias would only move it.
+#[allow(clippy::type_complexity)]
 fn scans() -> &'static Mutex<HashMap<String, (Instant, Vec<Net>)>> {
     static S: std::sync::OnceLock<Mutex<HashMap<String, (Instant, Vec<Net>)>>> =
         std::sync::OnceLock::new();
@@ -1261,11 +1262,10 @@ async fn ask_engine(
                 "设备开始按看到的网络自己切换情景；认出在家时会关掉自己的 Wi-Fi。",
             )
         } else {
-            let off = l.pick(
+            l.pick(
                 "The device stops switching scenarios and goes back to the away settings: Wi-Fi on, a changed CHILL node put back. This can take up to a minute.",
                 "设备不再切换情景，回到「外出」的设置：Wi-Fi 打开，改过的 CHILL 节点恢复。最长要一分钟左右。",
-            );
-            off
+            )
         };
         let action = match (l, on) {
             (Lang::En, true) => "Confirm: turn the engine on",

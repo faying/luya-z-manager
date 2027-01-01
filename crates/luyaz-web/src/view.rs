@@ -481,7 +481,9 @@ pub fn signal_view(st: &St, now: Instant, l: Lang) -> SignalView {
         int(&sig["nr_cell_id"]).or_else(|| int(&sig["lte_cell_id"]))
     };
     let band = serving.map(|c| {
-        if c.nr {
+        if c.nr && c.band.is_empty() {
+            "5G".to_owned()
+        } else if c.nr {
             format!("n{}", c.band)
         } else {
             format!("B{}", c.band)

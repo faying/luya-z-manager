@@ -552,7 +552,7 @@ const LIVE_CALL: &str = "/data/luyaz/phone/live-call.json";
 /// A call may be on: the core's call state says so, or its call list file is not empty, or phone
 /// bridges one. Not the modem: with AT stranded it cannot be asked, and after CLCC gives up the
 /// core's own list is already cleared (volte-keep `busy()` reads the same two files).
-fn call_may_be_on() -> bool {
+pub(crate) fn call_may_be_on() -> bool {
     in_call()
         || std::path::Path::new(&crate::state::host_path(LIVE_CALL)).exists()
 }

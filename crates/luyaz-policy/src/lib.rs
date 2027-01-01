@@ -19,4 +19,5 @@ pub mod roam_guard;
 pub mod scenario;
 pub mod scheduler;
 pub mod sms_forward;
+pub mod stall;
 pub mod thermal;

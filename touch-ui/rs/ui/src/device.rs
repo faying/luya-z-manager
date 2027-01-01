@@ -41,6 +41,13 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// something asked for a redraw since the last push (cleared by a refresh's last flush)
 static INVAL: AtomicBool = AtomicBool::new(false);
 static PUSHES: AtomicU64 = AtomicU64::new(0);
+/// microseconds spent in DIRTYFB and in copying to the scanout buffer (the lock's frame log)
+static PUSH_US: AtomicU64 = AtomicU64::new(0);
+static COPY_US: AtomicU64 = AtomicU64::new(0);
+/// main loop passes, µs slept at their end, µs in the data pump (the lock's frame log)
+static PASSES: AtomicU64 = AtomicU64::new(0);
+static SLEEP_US: AtomicU64 = AtomicU64::new(0);
+static PUMP_US: AtomicU64 = AtomicU64::new(0);
 /// the panel holds the black frame put up when the backlight went off
 static BLANKED: AtomicBool = AtomicBool::new(false);
 /// a whole frame reached the panel (every DIRTYFB of a refresh succeeded)
@@ -48,6 +55,12 @@ static FIRST_PUSHED: AtomicBool = AtomicBool::new(false);
 
 pub fn frames() -> u64 {
     FRAMES.load(Ordering::Relaxed)
+}
+
+/// Running totals for the lock's frame log: µs in DIRTYFB pushes, in copies to the scanout
+/// buffer, slept at the end of loop passes, in the data pump; and the loop passes.
+pub fn loop_totals() -> [u64; 5] {
+    [&PUSH_US, &COPY_US, &SLEEP_US, &PUMP_US, &PASSES].map(|a| a.load(Ordering::Relaxed))
 }
 
 /// The backlight just went off: a black frame over the panel. The panel keeps showing its last
@@ -127,9 +140,13 @@ unsafe extern "C" fn flush_cb(d: *mut sys::lv_display_t, a: *const sys::lv_area_
             }
             if let Some(p) = p.borrow_mut().as_mut() {
                 let before = p.pushes;
+                let at = std::time::Instant::now();
                 p.put(Rect { x: a.x1 as usize, y: a.y1 as usize, w, h }, pix, w);
+                COPY_US.fetch_add(at.elapsed().as_micros() as u64, Ordering::Relaxed);
                 if last {
+                    let at = std::time::Instant::now();
                     p.commit();
+                    PUSH_US.fetch_add(at.elapsed().as_micros() as u64, Ordering::Relaxed);
                     if p.take_frame_ok() {
                         FIRST_PUSHED.store(true, Ordering::Relaxed);
                     }
@@ -415,9 +432,12 @@ pub fn run(args: &[String]) -> i32 {
             break;
         }
         // the data side's transport: the snapshot moves only when the stream is drained
-        let at = perf.then(std::time::Instant::now);
+        let at = std::time::Instant::now();
         ui::with(|u| { if u.src.pump(now) { u.refresh_data(); } });
-        if let Some(at) = at { pump_us = pump_us.max(at.elapsed().as_micros()); }
+        let us = at.elapsed().as_micros();
+        PUMP_US.fetch_add(us as u64, Ordering::Relaxed);
+        PASSES.fetch_add(1, Ordering::Relaxed);
+        if perf { pump_us = pump_us.max(us); }
         let at = perf.then(std::time::Instant::now);
         // SAFETY: one thread
         let idle = unsafe { sys::lv_timer_handler() };
@@ -453,6 +473,9 @@ pub fn run(args: &[String]) -> i32 {
         let (key_fd, data_fd, wake_fd, lit, held) = ui::with(|u| (u.src.key_fd(), u.src.data_fd(), u.src.wake_fd(), u.bl_is_on(), u.key_held()));
         // lit by someone else (the vendor key daemon sees the key too): our content back first
         if BLANKED.load(Ordering::Relaxed) && ui::with(|u| u.src.bl_panel_lit(&u.model)) {
+            // the ring lock decides before the first frame (a screen that only just dimmed
+            // comes back without it)
+            ui::with(|u| u.rl_wake());
             unblank();
         }
         // a power key held on a dark screen keeps being polled, or its long press is lost
@@ -521,6 +544,8 @@ pub fn run(args: &[String]) -> i32 {
                 || unsafe { sys::lv_anim_count_running() } > 0
                 || held
                 || holding
+                // a finger lifting the lock's door: LVGL sees no press (the gate keeps it)
+                || ui::with(|u| u.rl_lifting())
                 || unsafe { sys::lv_indev_get_state(indev) } == sys::lv_indev_state_t::LV_INDEV_STATE_PRESSED
                 || unsafe { !sys::lv_indev_get_scroll_obj(indev).is_null() };
             last_frames = frames();
@@ -537,7 +562,9 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         // render promptly during animations
+        let at = std::time::Instant::now();
         std::thread::sleep(std::time::Duration::from_millis(idle.min(8) as u64));
+        SLEEP_US.fetch_add(at.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     if perf {

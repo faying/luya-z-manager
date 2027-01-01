@@ -3,6 +3,7 @@
 {% block main %}
 <div class="sm-page grid gap-6" data-signals="{_f: 'all', _n: 0, _u: 0, _st: false, _r: 0, _x: ''}">
 <div class="mt-2 flex flex-wrap items-center gap-3"><h1 class="nd-title flex-1">{{ l.pick("SMS Inbox", "短信收件箱") }}</h1><a class="nd-btn nd-btn--primary" href="/sms/compose">{{ crate::shell::icon("NotePencil", false, 20, "")|safe }}{{ l.pick("Compose", "写短信") }}</a></div>
+{{ self.leaf("sms-code")|safe }}
 {{ self.leaf("sms-status")|safe }}
 <section aria-labelledby="sms-list-t"><h2 id="sms-list-t" class="sr-only">{{ l.pick("Messages", "短信列表") }}</h2>
 <div class="sm-bar">

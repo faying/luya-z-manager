@@ -67,7 +67,7 @@ async fn u60d_sends_alert_sms_and_keeps_lan_v6_off_once_the_guard_hands_over() {
         ubus: Arc::new(move |o, m, a| {
             let r = match (o, m) {
                 ("zwrt_wms", "zte_libwms_get_sms_data") if a["mem_store"] == json!(1) => {
-                    Ok(json!({"messages": [{"id": "41", "number": "+8613800000000"}]}))
+                    Ok(json!({"messages": [{"id": "41", "number": "+8613800000000", "tag": 2}]}))
                 }
                 ("zwrt_wms", "zte_libwms_get_sms_data") => Ok(json!({"messages": []})),
                 _ => Err("not faked".to_string()),

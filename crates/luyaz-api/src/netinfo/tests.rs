@@ -1016,3 +1016,15 @@ fn client_width_is_read_from_its_own_bitrate_lines() {
         "not read: absent"
     );
 }
+
+#[test]
+fn mcc_from_an_operators_name() {
+    assert_eq!(mcc_by_name("SoftBank"), Some(440));
+    assert_eq!(mcc_by_name("SOFTBANK"), Some(440));
+    assert_eq!(mcc_by_name("China Telecom"), Some(460));
+    assert_eq!(mcc_by_name("中国电信"), Some(460));
+    assert_eq!(mcc_by_name("T-Mobile"), Some(310));
+    assert_eq!(mcc_by_name("AT&T"), Some(310));
+    assert_eq!(mcc_by_name("nobody"), None);
+    assert_eq!(mcc_by_name(""), None);
+}

@@ -248,6 +248,26 @@ fn cache_last_ok(cache: &Cache<Result<Value, String>>, key: &str) -> Option<Valu
     c.as_ref()?.get(key)?.value.as_ref().ok().cloned()
 }
 
+/// 基带 SSR 之后 mdm 可能一直把 get_imei 答成 `{}`（主力机 2026-12-18，IMEI2 也成了 FFFF…），
+/// 而它存在 uci 的 `zwrt_zte_mdm.device_info.imei` 还在：答案里没有数字 IMEI 时退回那个值，
+/// 形状照旧 `{"imei": …}`。
+async fn imei_or_uci(got: Result<Value, String>) -> Result<Value, String> {
+    if imei_digits(got.as_ref().ok()) {
+        return got;
+    }
+    let u = uci_show_ttl(300, "zwrt_zte_mdm").await;
+    match u.get("zwrt_zte_mdm.device_info.imei") {
+        Some(v) if imei_digits(Some(&json!({ "imei": v }))) => Ok(json!({ "imei": v })),
+        _ => got,
+    }
+}
+
+/// `{"imei": "<14–17 位数字>"}`
+fn imei_digits(v: Option<&Value>) -> bool {
+    v.and_then(|v| v["imei"].as_str())
+        .is_some_and(|s| (14..=17).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// 按块间隔读一个 UCI 包（R19）：`ttl_s` 就是间隔（阶段 2 迁完之前沿用 UCI_CACHE 的 TTL）。
 async fn uci_show_ttl(ttl_s: u64, package: &str) -> BTreeMap<String, String> {
     uci_show_ttl_inner(ttl_s, package, None).await
@@ -1093,7 +1113,7 @@ async fn read_inputs(hub: &crate::block::Hub) -> Inputs {
     if let Ok(v) = &mut sim {
         fill_iccid(v).await;
     }
-    let imei = ubus_ttl(300, "zwrt_zte_mdm.api", "get_imei", json!({})).await;
+    let imei = imei_or_uci(ubus_ttl(300, "zwrt_zte_mdm.api", "get_imei", json!({})).await).await;
     let lan_clients = ubus_ttl(
         10,
         "zwrt_router.api",
@@ -1207,11 +1227,23 @@ async fn read_inputs(hub: &crate::block::Hub) -> Inputs {
     } else {
         None
     };
+    let sms_replies = [object(sms_nv.clone()), object(sms_sim.clone())];
     let sms_list = match &sms_capacity {
-        Ok(_) => Some(
-            crate::sms::normalize_lists(&[object(sms_nv.clone()), object(sms_sim.clone())]).await,
-        ),
+        Ok(_) => Some(crate::sms::normalize_lists(&sms_replies).await),
         Err(_) => None,
+    };
+    let sms_latest_code = match &sms_list {
+        Some(items) if items.iter().any(|m| m.code.is_some()) => {
+            let offset = crate::api::utc_offset().await;
+            let journal = crate::sms_journal::global();
+            crate::sms::latest_code(items, &sms_replies, unix_now(), offset, |id, date| {
+                journal?
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .arrived_at(id, date)
+            })
+        }
+        _ => None,
     };
     // 同步读文件一次交给阻塞线程池，先后和原来一样：thermal、runtime、key.log、租约、电源轨。
     let qos_token = hub.firmware().token();
@@ -1280,6 +1312,7 @@ async fn read_inputs(hub: &crate::block::Hub) -> Inputs {
         now_epoch: crate::qmi_nas::now(),
         standby_signal: crate::qmi_nas::last(),
         sms_list,
+        sms_latest_code,
         lan_if,
         wan4_if,
         wan6_if,
@@ -2065,6 +2098,15 @@ mod tests {
         let empty = interface(&json!({}));
         assert!(empty["up"] == false && empty["ipv4"] == json!([]));
     }
+    #[test]
+    fn imei_digits_wants_a_real_imei() {
+        assert!(imei_digits(Some(&json!({"imei": "861234567890123"}))));
+        assert!(!imei_digits(Some(&json!({}))));
+        assert!(!imei_digits(Some(&json!({"imei": "FFFFFFFFFFFFFFF"}))));
+        assert!(!imei_digits(Some(&json!({"imei": ""}))));
+        assert!(!imei_digits(None));
+    }
+
     /// 旧采集读到的对象（块的两个也算），mock ubusd 上都注册上，正常时回 `{}`。
     const COLLECT_CALLS: &[(&str, &str)] = &[
         ("zwrt_bsp.battery", "list"),

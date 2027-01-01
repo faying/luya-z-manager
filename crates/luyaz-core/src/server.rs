@@ -131,6 +131,12 @@ impl App {
         if crate::plugin::enabled() {
             crate::plugin::install(&hub);
         }
+        // per time on the charger (longterm/charges.rs), fed by the hook installed above
+        if crate::longterm::enabled() {
+            crate::longterm::charges::start(PathBuf::from(crate::state::host_path(
+                crate::longterm::DIR,
+            )));
+        }
         let cfg = executor::Config {
             cache: state::cache_enabled(),
             cooldown: executor::Config::cooldown_from(
@@ -225,6 +231,8 @@ impl App {
         crate::engines::chill_dns_orphan::spawn();
         // the AI gate: AI only out through 🤖 AI's region; off unless CHILL_AI_STRICT=1 in chill.env
         crate::engines::chill_ai_gate::spawn(app.inner.exec.hub().clone());
+        // whole-home ad blocking: the boot restore, a pause's end, the weekly rule pull (off unless switched on)
+        crate::engines::adblock::spawn();
         // the plugin's card: published as soon as it changes, not at the next round
         crate::plug::display::spawn(app.inner.exec.hub().clone());
         // component versions: the daily look at the public repo's versions.json; LUYAZ_VERSION_CHECK=0
@@ -266,7 +274,10 @@ impl App {
         let sms_exec = app.inner.exec.clone();
         let usb_exec = app.inner.exec.clone();
         let usb: Arc<dyn Fn() + Send + Sync> =
-            Arc::new(move || usb_exec.kick(&["typec", "powerbank", "charger"]));
+            Arc::new(move || {
+                crate::usb_link::mark_dirty();
+                usb_exec.kick(&["typec", "powerbank", "charger"]);
+            });
         let context_hub = app.inner.exec.hub().clone();
         // B31：上次核心在重拨中途没了（标记还在），先把数据会话开回来；见 ops/reconnect.rs。
         tokio::task::spawn_blocking(crate::ops::reconnect::recover);
@@ -384,6 +395,11 @@ impl App {
     pub fn start_roam_guard(&self, c: crate::api::Compat) {
         tokio::spawn(crate::api::reg_rejects::run(c.clone()));
         tokio::spawn(crate::api::reg_recovery::run(c.clone()));
+        tokio::spawn(crate::api::stall_redial::run(
+            c.clone(),
+            self.inner.ops.clone(),
+            self.hub(),
+        ));
         tokio::spawn(crate::api::roam_guard::run(
             c,
             self.inner.ops.clone(),
@@ -451,6 +467,12 @@ impl App {
             Ok(crate::plugin::charge_policy::report(hub)),
             tokio::time::Instant::now(),
         );
+        // USB link (1217-U3): sysfs read, cached until a typec kick or 60 s
+        self.inner.exec.hub().record(
+            "usb_link",
+            Ok(crate::usb_link::report()),
+            tokio::time::Instant::now(),
+        );
         // the plugin's card on the touch screen: handed in every round too (deadline, link lost)
         self.inner.exec.hub().record(
             "display",
@@ -515,6 +537,10 @@ impl App {
                 Ok(())
             }
         };
+        // last, so nothing engages it again after
+        crate::plugin::charge_hold::release_at_stop(&crate::plugin::charge_hold::Fs::new(
+            &crate::state::host_path(""),
+        ));
         result?;
         Ok(())
     }
@@ -549,7 +575,9 @@ impl App {
             .route("/v2/netrec/ring", get(netrec_ring))
             .route("/v2/latency/direct", get(latency_direct))
             .route("/v2/timeline/today", get(timeline_today))
+            .route("/v2/timeline/away", get(timeline_away))
             .route("/v2/battery/history", get(battery_history))
+            .route("/v2/battery/charges", get(battery_charges))
             .route("/v2/versions/check", post(versions_check));
         // M6b: the screen's agent-shaped API (`/v2/api/...`, compat's `/api/...` routes), loopback
         // listener only. Nested at `/v2`: the routes above are static and win over the nest's tail.
@@ -593,7 +621,9 @@ async fn starting_gate(State(app): State<App>, request: Request, next: Next) -> 
             | "/v2/netrec/ring"
             | "/v2/latency/direct"
             | "/v2/timeline/today"
+            | "/v2/timeline/away"
             | "/v2/battery/history"
+            | "/v2/battery/charges"
             | "/state"
             | "/events"
             | "/auth/login"
@@ -1039,12 +1069,38 @@ async fn timeline_today(State(app): State<App>) -> Json<Value> {
     Json(json!({"ok": true, "data": v}))
 }
 
+/// `GET /v2/timeline/away?s=<seconds>` (longterm/today.rs): `{ok, data: {available,
+/// clock_trusted, items: [{kind, n, text_zh, text_en, tone}]}}`, what happened in the last `s`
+/// seconds, worst first. Reads files only.
+async fn timeline_away(State(app): State<App>, uri: axum::http::Uri) -> Json<Value> {
+    let secs = query_param(&uri, "s").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let v = tokio::task::spawn_blocking(move || app.inner.timeline.away(secs))
+        .await
+        .unwrap_or(Value::Null);
+    Json(json!({"ok": true, "data": v}))
+}
+
 /// `GET /v2/battery/history` (longterm/today.rs): `{ok, data}`; `data.available` false when the
 /// long-term layer is off.
 async fn battery_history(State(app): State<App>) -> Json<Value> {
     let v = tokio::task::spawn_blocking(move || app.inner.timeline.battery())
         .await
         .unwrap_or(Value::Null);
+    Json(json!({"ok": true, "data": v}))
+}
+
+/// `GET /v2/battery/charges` (longterm/charges.rs): `{ok, data}`; `data.available` false when the
+/// long-term layer is off.
+async fn battery_charges() -> Json<Value> {
+    let v = tokio::task::spawn_blocking(|| {
+        if !crate::longterm::enabled() {
+            return json!({"available": false});
+        }
+        let dir = crate::state::host_path(crate::longterm::DIR);
+        crate::longterm::charges::report(std::path::Path::new(&dir))
+    })
+    .await
+    .unwrap_or(Value::Null);
     Json(json!({"ok": true, "data": v}))
 }
 

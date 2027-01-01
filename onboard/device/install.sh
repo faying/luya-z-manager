@@ -137,7 +137,7 @@ install_scripts() {
     done
     mkdir -p "$S" "$CORE_DIR" "$SCREEN_DIR"
     for f in alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh \
-             luyaz-fallback.sh net-tune.sh; do
+             luyaz-fallback.sh net-tune.sh adblock.sh; do
         put "$P/scripts/$f" "$S/$f" 755
     done
     # the device scripts' version (docs/designs/component-versions.md); older kits have none

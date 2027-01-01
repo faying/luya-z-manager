@@ -223,9 +223,11 @@ pub(crate) fn hub_inputs(hub: &Hub) -> HubInputs {
                 .map(|v| v != 0)
         })
         .flatten();
+    // the vendor Cut flag, or an engaged Hold (a Hold leaves the flag off)
     let stopped = charger
         .as_ref()
-        .and_then(|c| c.data["direct_supply"]["enabled"].as_bool());
+        .and_then(|c| c.data["direct_supply"]["enabled"].as_bool())
+        .map(|cut| cut || super::charge_hold::engaged());
     let plug = match (&battery, &charger) {
         (Some(b), Some(_)) => Some((
             b.data["charger_connect"].as_i64(),

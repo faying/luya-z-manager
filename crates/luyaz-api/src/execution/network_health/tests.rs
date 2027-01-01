@@ -132,3 +132,16 @@ fn proxy_down_speaks_only_when_below_is_fine() {
         assert!(v["say"].is_null());
     }
 }
+
+#[test]
+fn ai_exit_down_speaks_after_the_main_one_and_only_when_below_is_fine() {
+    let i = Input { bearer: Some(true), ai_proxy: Some(false), ..Input::default() };
+    let v = build(&i);
+    assert_eq!(v["layers"]["ai_proxy"], "down");
+    assert_eq!(v["say"]["id"], "network.ai_proxy");
+    assert!(super::super::say::health(&i).unwrap().detail.len() <= super::super::say::DETAIL_MAX);
+    let v = build(&Input { proxy: Some(false), ..i.clone() });
+    assert_eq!(v["say"]["id"], "network.proxy", "the main exit is the bigger story");
+    let v = build(&Input { bearer: Some(true), ai_proxy: Some(true), ..Input::default() });
+    assert!(v["say"].is_null());
+}

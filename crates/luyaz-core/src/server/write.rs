@@ -163,6 +163,8 @@ struct AgentPass {
 
 /// 有效批准者是 mcp 时：只读动作放过；白名单外拒绝（含 `op.keep`/`op.revert`）；APN 层看敏感（读漫游和卡号）；
 /// 带着有效的票（`agent_ticket`）是同一次操作的后续一步，不再计数；否则按层占位。
+// the Err is the ready-made HTTP reply; boxing it is not worth changing the signature.
+#[allow(clippy::result_large_err)]
 async fn agent_gate(action: &str, body: &Value) -> Result<Option<AgentPass>, Response> {
     use crate::ops::agent::{self, Layer, Refusal};
     let Some(who) = who_of(body) else {

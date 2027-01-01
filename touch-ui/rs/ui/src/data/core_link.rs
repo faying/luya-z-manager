@@ -10,7 +10,7 @@ use super::util::{find, jget, jstr, mono_ms32, text, trunc, wall};
 use crate::json;
 use crate::lang::tr;
 use crate::logic::{self, Ctl};
-use ui_model::{card_slot_t, cards_t, data_notice_t, core_snapshot_t, display_t, lan_client_t, regress_item_t, regress_t, sms_entry_t, sim_dual_t, sim_slot_t};
+use ui_model::{card_slot_t, cards_t, data_notice_t, core_snapshot_t, display_t, lan_client_t, regress_item_t, regress_t, sms_code_t, sms_entry_t, sim_dual_t, sim_slot_t};
 use std::os::fd::{AsRawFd, OwnedFd};
 
 pub const INBOX_CAP: usize = 32;
@@ -370,10 +370,15 @@ fn read_sms(s: &[u8], d: &mut core_snapshot_t) {
             date: jget(o, "date", 16),
             text: jget(o, "text", SMS_BODY_CAP),
             unread: small(o, "unread"),
+            code: jstr(o, "code", 12),
         };
         n += 1;
     }
     d.inbox_n = n as i32;
+    d.latest_code = json::get(s, "latest_code", 256).filter(|o| o.first() == Some(&b'{')).and_then(|o| {
+        let c = sms_code_t { at: num(&o, "at", 0), code: jstr(&o, "code", 12), from: jstr(&o, "from", 40) };
+        (c.at > 0 && !c.code.is_empty()).then_some(c)
+    });
 }
 
 /// Mobile data on (1), off (0) or unknown (-1). `enable` is only the last value written: right
@@ -953,6 +958,11 @@ impl CoreLink {
                 && let Some(sub) = json::get(&self.blk[B_SMS_LIST].data, "list", SNAPSHOT_CAP)
             {
                 cat(&[b",\"list\":", &sub]);
+            }
+            if self.blk[B_SMS_LIST].fresh
+                && let Some(c) = json::get(&self.blk[B_SMS_LIST].data, "latest_code", 256).filter(|c| c.first() == Some(&b'{'))
+            {
+                cat(&[b",\"latest_code\":", &c]);
             }
             cat(&[b"}"]);
         }

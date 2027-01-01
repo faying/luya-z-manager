@@ -121,6 +121,8 @@ const ON_U60D: &[&str] = &[
     "/api/router/wan-ipv6",
     // the battery curve: the long-term layer's hours (u60d longterm/today.rs; not under /api)
     "/battery/history",
+    // one record per time on the charger (u60d longterm/charges.rs; not under /api either)
+    "/battery/charges",
     "/api/network/clients",
     // LAN client identification: every source per MAC, and the user's aliases (u60d lanid.rs)
     "/api/lanid",
@@ -173,6 +175,8 @@ const ON_U60D: &[&str] = &[
     "/api/at/",
     "/api/system/",
     "/api/router/dns",
+    "/api/adblock",
+    "/api/adblock/allow",
     "/api/usb/mode",
     // 8d-2: the charge control and the battery estimate (device_power.rs)
     "/api/device/charge-control",
@@ -182,7 +186,7 @@ const ON_U60D: &[&str] = &[
 const ESIM: &str = "/api/esim/";
 const ESIM_TIMEOUT: Duration = Duration::from_secs(60);
 /// 5c paths that wait on the modem or the network as long as eSIM does.
-const SLOW: &[&str] = &["/api/at/", "/api/sim/", "/api/stk/", "/api/ussd/", "/api/location/scan", "/api/locate/key"];
+const SLOW: &[&str] = &["/api/adblock", "/api/at/", "/api/sim/", "/api/stk/", "/api/ussd/", "/api/location/scan", "/api/locate/key"];
 
 fn on_u60d(path: &str) -> bool {
     let p = path.split('?').next().unwrap_or(path);
@@ -422,9 +426,7 @@ pub fn bytes(n: Option<f64>) -> Option<String> {
         x /= 1000.0;
         i += 1;
     }
-    let digits = if i == 0 {
-        0
-    } else if x >= 100.0 {
+    let digits = if i == 0 || x >= 100.0 {
         0
     } else if x >= 10.0 {
         1
@@ -432,92 +434,6 @@ pub fn bytes(n: Option<f64>) -> Option<String> {
         2
     };
     Some(format!("{x:.digits$} {}", units[i]))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn which_paths_go_to_u60d() {
-        for p in [
-            "/api/netinfo?lite=1&apn=1",
-            "/api/speedtest/progress",
-            "/api/ladder/result",
-            "/api/diagnose",
-            "/api/diagnose/feedback",
-            "/api/cell/signal-detect/start",
-            "/api/device/reboot",
-            "/api/wifi/power-save",
-            "/api/alerts",
-            "/api/health?refresh=1",
-            "/api/esim/profiles",
-            "/api/sms/forward/rules/toggle",
-            "/api/device/charge-control",
-            "/api/battery",
-            "/api/netinfo/apn",
-        ] {
-            assert!(on_u60d(p), "{p}");
-        }
-        for p in [
-            "/api/speedtest",
-            "/api/netinfo/apnx",
-            "/api/wifi/apply",
-            "/api/alertsx",
-            "/api/esim",
-            "/api/cpux",
-            "/api/batteryx",
-            "/api/device/charge-controlx",
-        ] {
-            assert!(!on_u60d(p), "{p}");
-        }
-        assert!(not_mine(
-            501,
-            &serde_json::json!({"ok":false,"error":"not_in_compat_yet"})
-        ));
-        assert!(not_mine(
-            404,
-            &serde_json::json!({"ok":false,"error":"not_in_compat_yet","path":"/api/x"})
-        ));
-        assert!(not_mine(
-            409,
-            &serde_json::json!({"ok":false,"error":"这项还在 agent 那边","not_owner":true})
-        ));
-        assert!(
-            !not_mine(409, &serde_json::json!({"ok":false,"error":"正在诊断"})),
-            "a real refusal is u60d's answer"
-        );
-        assert!(!not_mine(
-            404,
-            &serde_json::json!({"ok":false,"error":"no such job"})
-        ));
-    }
-
-    #[test]
-    fn a_refusal_reads_in_the_page_language() {
-        let f = refused(
-            409,
-            &serde_json::json!({"ok":false,"error":"正在诊断，约 5 秒后再试","error_en":"Diagnosing; try again in about 5 s"}),
-        );
-        assert_eq!(f.text(Lang::En), "Diagnosing; try again in about 5 s");
-        assert_eq!(f.text(Lang::Zh), "正在诊断，约 5 秒后再试");
-        assert_eq!(
-            refused(500, &serde_json::json!({})).text(Lang::En),
-            "HTTP 500"
-        );
-    }
-
-    #[test]
-    fn number_formats_match_the_old_web() {
-        assert_eq!(mbps(Some(1_450_000.0)).as_deref(), Some("11.6"));
-        assert_eq!(mbps(Some(37_500.0)).as_deref(), Some("0.30"));
-        assert_eq!(bytes(Some(1_940_000_000.0)).as_deref(), Some("1.94 GB"));
-        assert_eq!(bytes(Some(999.0)).as_deref(), Some("999 B"));
-        assert_eq!(
-            hhmm(std::time::UNIX_EPOCH + Duration::from_secs(3600 * 26 + 60 * 7)),
-            "02:07"
-        );
-    }
 }
 
 // ---- the per-tab stream of an agent-backed page ----
@@ -618,4 +534,90 @@ pub fn stream<P: Polled>(
     });
     axum::response::sse::Sse::new(s)
         .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn which_paths_go_to_u60d() {
+        for p in [
+            "/api/netinfo?lite=1&apn=1",
+            "/api/speedtest/progress",
+            "/api/ladder/result",
+            "/api/diagnose",
+            "/api/diagnose/feedback",
+            "/api/cell/signal-detect/start",
+            "/api/device/reboot",
+            "/api/wifi/power-save",
+            "/api/alerts",
+            "/api/health?refresh=1",
+            "/api/esim/profiles",
+            "/api/sms/forward/rules/toggle",
+            "/api/device/charge-control",
+            "/api/battery",
+            "/api/netinfo/apn",
+        ] {
+            assert!(on_u60d(p), "{p}");
+        }
+        for p in [
+            "/api/speedtest",
+            "/api/netinfo/apnx",
+            "/api/wifi/apply",
+            "/api/alertsx",
+            "/api/esim",
+            "/api/cpux",
+            "/api/batteryx",
+            "/api/device/charge-controlx",
+        ] {
+            assert!(!on_u60d(p), "{p}");
+        }
+        assert!(not_mine(
+            501,
+            &serde_json::json!({"ok":false,"error":"not_in_compat_yet"})
+        ));
+        assert!(not_mine(
+            404,
+            &serde_json::json!({"ok":false,"error":"not_in_compat_yet","path":"/api/x"})
+        ));
+        assert!(not_mine(
+            409,
+            &serde_json::json!({"ok":false,"error":"这项还在 agent 那边","not_owner":true})
+        ));
+        assert!(
+            !not_mine(409, &serde_json::json!({"ok":false,"error":"正在诊断"})),
+            "a real refusal is u60d's answer"
+        );
+        assert!(!not_mine(
+            404,
+            &serde_json::json!({"ok":false,"error":"no such job"})
+        ));
+    }
+
+    #[test]
+    fn a_refusal_reads_in_the_page_language() {
+        let f = refused(
+            409,
+            &serde_json::json!({"ok":false,"error":"正在诊断，约 5 秒后再试","error_en":"Diagnosing; try again in about 5 s"}),
+        );
+        assert_eq!(f.text(Lang::En), "Diagnosing; try again in about 5 s");
+        assert_eq!(f.text(Lang::Zh), "正在诊断，约 5 秒后再试");
+        assert_eq!(
+            refused(500, &serde_json::json!({})).text(Lang::En),
+            "HTTP 500"
+        );
+    }
+
+    #[test]
+    fn number_formats_match_the_old_web() {
+        assert_eq!(mbps(Some(1_450_000.0)).as_deref(), Some("11.6"));
+        assert_eq!(mbps(Some(37_500.0)).as_deref(), Some("0.30"));
+        assert_eq!(bytes(Some(1_940_000_000.0)).as_deref(), Some("1.94 GB"));
+        assert_eq!(bytes(Some(999.0)).as_deref(), Some("999 B"));
+        assert_eq!(
+            hhmm(std::time::UNIX_EPOCH + Duration::from_secs(3600 * 26 + 60 * 7)),
+            "02:07"
+        );
+    }
 }

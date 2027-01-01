@@ -126,6 +126,11 @@ fn every_known_shape_reads_in_chinese() {
             "第 7 条 10 分钟没发出去（设备不回应，会一直重试），后面还有 2 条在等",
         ),
         (
+            "sms-nearly-full",
+            "SMS storage 93 of 100 used (4 failed sends); delete old messages",
+            "短信存储已用 93/100（其中发送失败 4 条）：再满就收不到新短信，请删掉旧短信",
+        ),
+        (
             "home-exit-down",
             "home exit silent 15 min; Rest via home turned off",
             "家里出口 15 分钟没回应，「其余都走家里」已关",

@@ -83,5 +83,69 @@ pub fn say(c: &Value, l: Lang) -> Option<Said> {
             _ => facts(c, l),
         }
     };
+    let detail = match stop_line(c, reason, l) {
+        Some(line) => match l {
+            Lang::En => format!("{detail}. {line}"),
+            Lang::Zh => format!("{detail}。{line}"),
+        },
+        None => detail,
+    };
     Some(Said { tone, head, detail })
+}
+
+/// Which stop is on, from the core's `stop_mode` (`hold` / `cut`), with why it can only be a cut
+/// when the charger is not one Hold works on (measured on u60g, 2026-12-22: a fixed-PD charger
+/// holds the battery at about 0 mA; on PPS the same writes only lower the current, +2.3 A).
+/// `None` for a core that does not say, or when charging is not stopped.
+fn stop_line(c: &Value, reason: &str, l: Lang) -> Option<String> {
+    let mode = c["stop_mode"].as_str()?;
+    let ty = c["charger_type"].as_str().unwrap_or("");
+    Some(match mode {
+        "hold" => l
+            .pick(
+                "Held: the charger powers the device directly",
+                "停住（充电器直接供电）",
+            )
+            .to_owned(),
+        "cut" => {
+            let base = l.pick(
+                "Input cut: the battery powers the device",
+                "切断输入（电池供电）",
+            );
+            let why = if reason == "heat" {
+                Some(l.pick(
+                    "A heat pause always cuts the input",
+                    "热保护暂停一律切断输入",
+                ).to_owned())
+            } else if c["over_limit"].as_bool() == Some(true) {
+                Some(l.pick(
+                    "The battery is above the limit, so it runs on the battery down to the limit first",
+                    "电量高于上限，先用电池放到上限",
+                ).to_owned())
+            } else if ty == "PD_PPS" {
+                Some(l.pick(
+                    "On a PPS charger holding only lowers the current (the battery still charges at about 2 A), so the input has to be cut",
+                    "这个充电器走 PPS：停住在 PPS 下只能限流（电池仍以约 2 A 充电），所以只能切断输入",
+                ).to_owned())
+            } else if c["hold_given_up"].as_bool() == Some(true) {
+                Some(l.pick(
+                    "Holding did not take on this charger, so the input is cut",
+                    "这个充电器上停住没有生效，所以改为切断输入",
+                ).to_owned())
+            } else if c["hold_allowed"].as_bool() == Some(false) {
+                Some(match l {
+                    Lang::En => format!("Holding is only proven on fixed PD chargers (this one: {}), so the input is cut", if ty.is_empty() { "unknown" } else { ty }),
+                    Lang::Zh => format!("停住只在固定 PD 充电器上验证过（这个：{}），所以切断输入", if ty.is_empty() { "未知" } else { ty }),
+                })
+            } else {
+                None
+            };
+            match (why, l) {
+                (Some(w), Lang::En) => format!("{base} ({w})"),
+                (Some(w), Lang::Zh) => format!("{base}（{w}）"),
+                (None, _) => base.to_owned(),
+            }
+        }
+        _ => return None,
+    })
 }

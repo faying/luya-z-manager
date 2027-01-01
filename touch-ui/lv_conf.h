@@ -35,6 +35,7 @@
 
 /* == Extras == */
 #define LV_USE_QRCODE 1 /* Wi-Fi sharing QR code */
+#define LV_USE_SNAPSHOT 1 /* the lock's door drawn once into a picture while a finger lifts it */
 
 /* TTF fonts loaded at run time (Chinese text, Nunito digits) go through FreeType; the files are
  * read with plain stdio rather than LVGL's file-system layer. */

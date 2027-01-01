@@ -1,5 +1,5 @@
 //! ui.conf: speed_bits, autooff, bright,
-//! appearance*, lang, usb_attach. Saving writes only the keys the owner has a say in (1213-J2): those
+//! appearance*, lang, usb_attach, ring_lock, lock_code. Saving writes only the keys the owner has a say in (1213-J2): those
 //! already in the file, those changed since it was read, and any not at the default. A key never set
 //! stays out, so a later release's new default reaches it; a key once written is never dropped, so
 //! an upgrade never changes what the owner chose (even when they chose today's default).
@@ -10,8 +10,18 @@ use crate::lang;
 use crate::logic::{self, Appear, UsbPref};
 
 /// The file's keys, in the order they are written.
-const KEYS: [&str; 8] =
-    ["speed_bits", "autooff", "bright", "appearance", "appearance_dark_from", "appearance_dark_to", "lang", "usb_attach"];
+const KEYS: [&str; 10] = [
+    "speed_bits",
+    "autooff",
+    "bright",
+    "appearance",
+    "appearance_dark_from",
+    "appearance_dark_to",
+    "lang",
+    "usb_attach",
+    "ring_lock",
+    "lock_code",
+];
 
 /// With the program.
 pub const CONF_FILE: &str = "/data/luyaz/ui/ui.conf";
@@ -26,6 +36,10 @@ pub struct Conf {
     pub dark_to: String,
     pub lang_en: bool,
     pub usb: UsbPref,
+    /// a screen back from dark shows the ring lock first (ringlock.rs)
+    pub ring_lock: bool,
+    /// the lock shows a verification code that just arrived (no switch on the screen)
+    pub lock_code: bool,
     /// where save() writes; None = nowhere (the offscreen harness)
     pub path: Option<String>,
     /// which keys the file keeps (bookkeeping, not a setting: equal for any two)
@@ -36,7 +50,7 @@ pub struct Conf {
 /// read or written (None = the defaults'), to spot what the owner changed since.
 #[derive(Clone, Debug, Default)]
 pub struct Track {
-    kept: u8,
+    kept: u16,
     seen: Option<Vec<String>>,
 }
 
@@ -57,6 +71,8 @@ impl Default for Conf {
             dark_to: "07:00".into(),
             lang_en: false,
             usb: UsbPref::Ask,
+            ring_lock: true,
+            lock_code: true,
             path: None,
             track: Track::default(),
         }
@@ -112,6 +128,10 @@ impl Conf {
                 c.dark_to = v.into();
             } else if let Some(v) = line.strip_prefix("lang=") {
                 c.lang_en = lang::parse(v);
+            } else if let Some(v) = line.strip_prefix("ring_lock=").and_then(int_prefix) {
+                c.ring_lock = v != 0;
+            } else if let Some(v) = line.strip_prefix("lock_code=").and_then(int_prefix) {
+                c.lock_code = v != 0;
             } else if let Some(v) = line.strip_prefix("usb_attach=") {
                 match logic::usb_pref_parse(v) {
                     Some(p) => c.usb = p,
@@ -141,13 +161,15 @@ impl Conf {
             self.dark_to.clone(),
             (if self.lang_en { "en" } else { "zh" }).to_string(),
             logic::usb_pref_name(self.usb).to_string(),
+            (self.ring_lock as i32).to_string(),
+            (self.lock_code as i32).to_string(),
         ];
         KEYS.iter().zip(v).map(|(k, v)| format!("{k}={v}\n")).collect()
     }
 
     /// Which keys the file keeps now: kept before, changed since last read or written, or not
     /// at the default.
-    fn kept_now(&self) -> u8 {
+    fn kept_now(&self) -> u16 {
         let (now, def) = (self.lines(), Conf::default().lines());
         let seen = self.track.seen.as_ref().unwrap_or(&def);
         (0..KEYS.len()).fold(self.track.kept, |k, i| {
@@ -234,6 +256,12 @@ mod tests {
         assert!(!c.speed_bits && c.bright == 120 && c.appear == Appear::Light && c.usb == UsbPref::Share && c.dark_from == "20:30");
         assert!(!Conf::parse("lang=zh\n").lang_en);
         assert_eq!(Conf::parse("").autooff_ms, 60000);
+        // the ring lock: on unless the file turns it off; off is written, on (the default) not
+        assert!(Conf::parse("").ring_lock && !Conf::parse("ring_lock=0\n").ring_lock);
+        assert!(Conf::parse("").lock_code && !Conf::parse("lock_code=0\n").lock_code);
+        let off = Conf { ring_lock: false, ..Conf::default() };
+        assert_eq!(off.text(), "ring_lock=0\n");
+        assert_eq!(Conf::parse(&off.text()), off);
     }
 
     #[test]

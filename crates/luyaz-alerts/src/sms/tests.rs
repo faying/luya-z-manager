@@ -472,6 +472,8 @@ fn a_failed_send_is_logged_alerted_and_not_texted_about() {
     // the same round went on to the sms-failed it added: skipped, no SMS about a failed SMS
     assert!(io.sent().is_empty());
     assert_eq!(a.read_u64("sms-done"), 2);
+    // the refused send left a failed-send row (tag 3) in the firmware: cleaned up all the same
+    assert_eq!(*io.deleted.lock().unwrap(), 1);
 }
 
 #[test]
@@ -591,6 +593,8 @@ fn not_reaching_the_device_keeps_the_alert_pending() {
     assert!(!a.exists("sms-sending"));
     assert!(log_results(&a).is_empty());
     assert!(a.events().iter().all(|e| e.kind != "sms-failed"));
+    // never reached the device: no row of ours to delete
+    assert_eq!(*io.deleted.lock().unwrap(), 0);
     io.unreachable = false;
     assert_eq!(a.sms_round("core", 10, &mut io), Round::Done(1));
     assert_eq!(io.sent().len(), 1);
@@ -646,15 +650,31 @@ fn sntp_zone_in_whole_hours() {
 #[test]
 fn newest_sent_copy_to_the_number() {
     let l = serde_json::json!({"messages": [
-        {"id": "12", "number": "+861"},
-        {"id": "11", "number": "+862"},
-        {"id": "10", "number": "+862"}]});
+        {"id": "12", "number": "+861", "tag": 2},
+        {"id": "11", "number": "+862", "tag": "3"},
+        {"id": "10", "number": "+862", "tag": 2}]});
     assert_eq!(
         newest_to(&l, "+862").as_deref(),
         Some("11"),
-        "first match (id desc)"
+        "first match (id desc), a failed send (tag 3) counts"
     );
     assert_eq!(newest_to(&l, "+863"), None);
+    // received (0/1), draft (4) or untagged rows are never ours to delete
+    for tag in [serde_json::json!(0), serde_json::json!(1), serde_json::json!(4), serde_json::json!(null)] {
+        assert_eq!(
+            newest_to(
+                &serde_json::json!({"messages": [{"id": "5", "number": "+1", "tag": tag}]}),
+                "+1"
+            ),
+            None,
+            "tag {tag}"
+        );
+    }
+    let mixed = serde_json::json!({"messages": [
+        {"id": "9", "number": "+1", "tag": 0},
+        {"id": "8", "number": "+1", "tag": 4},
+        {"id": "7", "number": "+1", "tag": 3}]});
+    assert_eq!(newest_to(&mixed, "+1").as_deref(), Some("7"));
     for id in [
         serde_json::json!("1;x"),
         serde_json::json!(""),
@@ -664,7 +684,7 @@ fn newest_sent_copy_to_the_number() {
     ] {
         assert_eq!(
             newest_to(
-                &serde_json::json!({"messages": [{"id": id, "number": "+1"}]}),
+                &serde_json::json!({"messages": [{"id": id, "number": "+1", "tag": 2}]}),
                 "+1"
             ),
             None,
@@ -673,7 +693,7 @@ fn newest_sent_copy_to_the_number() {
     }
     assert_eq!(
         newest_to(
-            &serde_json::json!({"messages": [{"id": 7, "number": "+1"}]}),
+            &serde_json::json!({"messages": [{"id": 7, "number": "+1", "tag": 2}]}),
             "+1"
         )
         .as_deref(),

@@ -123,7 +123,7 @@ pub fn parse(v: &Value) -> Result<Status, String> {
             exit_node_option: m["exit_node_option"].as_bool().unwrap_or(false),
             key_expiry: m
                 .get("key_expiry")
-                .map(|k| s(k)),
+                .map(s),
             routes: m["primary_routes"].is_array().then(|| strs(&m["primary_routes"])),
         }
     });

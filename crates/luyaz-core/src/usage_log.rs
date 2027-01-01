@@ -279,7 +279,12 @@ pub fn delta(base: &Base, r: &Reading) -> (u64, u64) {
 /// cards are the lines for `days.jsonl`). The delta of the interval that crosses midnight goes
 /// to the new day.
 pub fn step(today: &mut Today, r: &Reading, day: &str) -> Option<Today> {
-    let closed = if today.day != day {
+    // The zone moved west (12-17: +8 -> -6, the wall back 14 h): the date may go back a day. The
+    // open day then stays open until the date catches up, so no day is closed twice (a second
+    // `days.jsonl` block for it, and a closed block the open day hides in the read).
+    let went_back = today.day.as_str() > day
+        && today.day.as_str() <= crate::dsds_log::date(r.t + 2 * 86_400).as_str();
+    let closed = if today.day != day && !went_back {
         let base = today.base.take();
         let old = std::mem::replace(
             today,
@@ -685,6 +690,23 @@ mod tests {
         );
         assert_eq!((d.day.as_str(), d.cards["a"].rx), ("2026-10-22", 30));
         assert_eq!(lines(&closed)[0]["day"], "2026-10-21");
+    }
+
+    #[test]
+    fn the_date_going_back_after_a_zone_move_keeps_the_day_open() {
+        // 2026-12-17 02:00 +8 -> 12:00 on 12-16 at -6; t is the device wall
+        let t0 = 1_781_000_000 - 1_781_000_000 % 86_400 + 7_200;
+        let (a, b) = (crate::dsds_log::date(t0), crate::dsds_log::date(t0 - 50_400));
+        assert!(b.as_str() < a.as_str());
+        let mut d = Today::default();
+        step(&mut d, &r(t0, 0, 0, 0, Some("a")), &a);
+        step(&mut d, &r(t0 + 60, 100, 10, 60, Some("a")), &a);
+        // the wall steps back a day's worth of date: nothing is closed, counting goes on
+        assert!(step(&mut d, &r(t0 - 50_400, 150, 15, 90, Some("a")), &b).is_none());
+        assert_eq!((d.day.as_str(), d.cards["a"].rx), (a.as_str(), 150));
+        // a date far in the past of the open day (more than the zone move allows) still closes
+        let far = crate::dsds_log::date(t0 - 10 * 86_400);
+        assert!(step(&mut d, &r(t0 - 10 * 86_400, 160, 16, 95, Some("a")), &far).is_some());
     }
 
     #[test]

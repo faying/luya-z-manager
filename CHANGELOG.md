@@ -21,6 +21,8 @@ A Chinese copy is in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
 ## Unreleased
 
+- tailscale: a carrier that uses 100.64.0.0/10 itself no longer turns off routing for the LAN: kernel TUN mode stays on, and tailscaled's `ts-input` rule is applied to new connections only, so replies from that range pass.
+- mcp: `get_power_profile` adds `current_charge` and `last_charge`.
 - recover: `luyaz-recover.sh` runs `chill.sh ai-gate boot` first thing every boot, safe mode and CHILL off included, in the background with its output dropped (never holds up the boot; without CHILL it does nothing). Installed with `tools/luyaz install-recover`.
 - policy: `charge_hold` (not wired to any write yet): the judgement and transitions for a future charge hold (`qcom-battery restrict_*`, battery current near zero with the input on) next to the existing stop (vendor direct supply, input cut): level from the battery current, never from the nodes; engage before release; a failed hold falls back to the cut, never to charging; heat always uses the cut.
 - kit: re-installing admin or ui on a device that already has them keeps the previous `luyaz-web` / `luyaz-ui` / `luyaz-sentinel` / `luyaz-core` as `<file>.prev-kit`; when the new ones fail their checks (admin web does not start, open or pass the login check; UI does not start; on a re-install, core does not start) the kit puts the previous ones back, starts them again and then stops with an error that says so. A first install behaves as before. The space check counts the kept programs. Offline test `onboard/test/kit-prev.sh`.
@@ -32,6 +34,183 @@ A Chinese copy is in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 - mcp: `get_location`, `get_location_history` (read-only) and `locate_now` (act token, changes nothing on the device).
 - esim bundle: `qmi_uim_probe` gains `close <chan> [slot]`, `iccid [slot]` (card session 6/7; read-only check on u60g 11-16: session 7 is slot 2) and per-slot USIM for `apps`/`provision`; its usage line names `close <chan> [slot]`, and core closes by slot only when it sees that (an older probe would close on slot 1, so it does not). The kit reads the EID in both slots, and no longer uses `flock -w` (the device's busybox has no `-w`, so that read always came back empty).
 
+## core 1.151.2 — 2027-01-02
+
+- saving custom LibreSpeed servers works on the device: the list goes to `/data/luyaz/core/speedtest.json`, as documented, instead of the read-only `/` (#14).
+
+## lweb 1.85.2 — 2026-12-27
+
+- the stock long-charge protection in its default mode reads "default", not "off" (whether it acts by itself is not known).
+
+## core 1.151.1 — 2026-12-27
+
+- the stock long-charge protection in its default mode reads "default", not "off" (whether it acts by itself is not known).
+- stopping core lets go of its charge hold (it does not end on unplug, so without core the battery would not charge until a reboot); a hold that could not be undone after a failed write stays marked as ours, so it is released later.
+- the remembered CHILL exit and mode are replaced whole instead of rewritten in place.
+- the charge hold's journal (`/data/luyaz/core/charge-hold.json`) is replaced whole instead of rewritten in place: with /data full, or core killed in the middle, a restart no longer takes its own hold for someone else's and leaves the battery not charging until a reboot.
+
+## core 1.151.0 — 2026-12-25
+
+- abroad, when the stock cutoff guard has re-registered and the registration drops again, its "already re-registered" mark is cleared, so it re-registers once more instead of rebooting the device (at most 6 times without data in between; not when the registration holds and only the data is stuck). The early redial acts after 15 s instead of 25, stays out while the stock check is running, and keeps watching while there is no service.
+
+## core 1.150.2 — 2026-12-23
+
+- on a network where the vendor leaves the roaming flag empty (seen in Japan), a change of bands or network mode is confirmed as usual when roaming data is on, instead of being undone after two minutes.
+
+## lweb 1.85.1 — 2026-12-23
+
+- a 5G carrier without a band reads `5G`, not `n`.
+
+## core 1.150.1 — 2026-12-23
+
+- when the firmware reports the 5G band as `n-2147483647` (seen on SoftBank NSA), name it from the channel number (`n77/78` when more than one band fits, `5G` when the channel is gone too).
+- after a modem crash abroad the firmware keeps the network's name but loses its code and the roaming flag; the screen then showed only the home operator. The name now decides the country, so it says "Roaming on SoftBank" again.
+
+## core 1.150.0 — 2026-12-22
+
+- while roaming, when the data session says connected but nothing comes back for about 25 s (three bound connections go unanswered too), redial it once before the stock cutoff guard re-registers and reboots. The stock guard is left as it is. Not during a call, with data or roaming off, or within 10 minutes of a person's network change; at least 10 minutes apart, and no more for a day after three in a row that did not help. Every stall is logged in `/data/luyaz/core/stall.jsonl`; `"stall": false` in `roam-guard.json` only logs. Design: `docs/designs/stall-redial.md`.
+
+## chill 1.8.3 — 2026-12-22
+
+- when the device clock jumps (it starts at 2025-01-01 on every boot and is set right after network registration), mihomo re-syncs its own time within a minute instead of up to 30 minutes later, so ss-2022 nodes no longer all time out after a reboot; a failed sync is retried up to three times.
+
+## lweb 1.85.0 — 2026-12-22
+
+- the charging card says which stop is on (held, running from the charger / input off, running on battery) and why.
+
+## core 1.149.0 — 2026-12-22
+
+- at the charge limit, a fixed-PD charger now holds the battery (`qcom-battery` `restrict_cur=0`, `restrict_chg=1`: about 0 mA, the router runs from the charger) instead of switching the input off. Every other type (PPS, where the cap only limits to about 2.3 A, DCP, unknown) keeps the input switch-off. Above the limit it switches the input off until the battery is down to it; heat always switches the input off; a hold that does not take (judged by battery current) falls back to that too. The saved values are written back on resume, unplug and after a crash. `GET /api/device/charge-control` adds `stop_mode`, `hold_level`, `charger_type`, `hold_allowed`, `hold_given_up`, `over_limit`. Before going back to an older core, turn the limit off: it does not know a hold and would leave the battery uncharged until a reboot.
+
+## core 1.148.1 — 2026-12-22
+
+- `qmi-signal` shows the operator name right when the modem sends it as UCS-2 (China Telecom read as `-N�V5u�O`, now 中国电信).
+
+## lweb 1.84.0 — 2026-12-21
+
+- Device → under the battery curve, "Charge records": this time on the charger while plugged in, then the last 10.
+
+## core 1.148.0 — 2026-12-21
+
+- doctor checks all eight ZTE FOTA hosts (not only `dmcn`/`dl14`), and where the owner turned the FOTA block on (`/data/u60-cloud/fota`) also that the firewall-level block (`U60_FOTA` in OUTPUT) is still there; gone after a firewall reload = warning.
+- switching the access points on/off (`wifi_radio::apply`) also watches the firmware's own reload-finished line (`/tmp/zteqcawifi_test.txt`) and checks hostapd as soon as it appears; success and the deadline are judged exactly as before. The result carries `vendor_reload` (`done`/`failed`/`none` and how long).
+- one record per time on the charger (start/end, battery % from→to, mAh into the battery, average/peak power, top battery temperature, full or not, how it ended), last 100 in `/data/luyaz/core/long/charges.json`; read-only `GET /v2/battery/charges`. Needs `LUYAZ_LONGTERM=1` (the default).
+
+## core 1.147.0, lweb 1.83.0, touch 1.53.0 — 2026-12-21
+
+Requires: `lweb` 1.83.0 and `touch` 1.53.0 need `core` 1.147.0 for the code that just arrived (with an older core the codes in the web's message list still show).
+
+- core: received messages in the SMS snapshot carry their verification code (`code`), and `latest_code` `{code, from, at}` is the newest one that reached the router in the last 10 minutes, read or not. The code picker moved into its own crate (`luyaz-sms-code`).
+- touch: the lock shows a code that just arrived in large digits, with the sender and how long ago, for 10 minutes (`ui.conf` `lock_code=0` leaves it off; no switch on the screen). The SMS list shows each message's code on its own.
+- lweb: the SMS page shows the code that just arrived in a card on top, and every message with a code shows it with a Copy button. The admin web is plain HTTP, so where the browser will not copy, the code is selected and the button says so.
+
+## scripts 1.16.2 — 2026-12-21
+
+- scripts: ad blocking waits after a dnsmasq restart until dnsmasq actually answers on the LAN address (up to 10 s), not just until the process exists, before it installs the DNS redirect and reports done. On the main device a query right after resume used to fail for 1–6 s; now on / resume return when DNS already answers.
+
+## scripts 1.16.1 — 2026-12-21
+
+- scripts: ad blocking rebuilds the running rule list after a weekly update or an allow-list change on the device too: the change check used `cksum`, which the device's busybox does not have (the stamp came out empty and matched forever, so new lists and newly allowed names only took effect after off/on). It now uses `md5sum`, and a checksum that cannot be taken always rebuilds.
+
+## core 1.146.0, lweb 1.82.0, touch 1.52.0, scripts 1.16.0, chill 1.8.2 — 2026-12-21
+
+Requires: ad blocking needs `scripts` 1.16.0 (`adblock.sh`) with `core` 1.146.0; `lweb` 1.82.0 and `touch` 1.52.0 need that core.
+
+- Whole-home ad blocking at the router's DNS, off by default: anti-AD plus HaGeZi Light, pulled weekly by the device itself while it is on (not while roaming), checked and rewritten before use; while on, LAN DNS to other servers is redirected to the router (IPv4). Switch, pause (10 min / 1 h / till morning) and resume on the admin web (`/router/adblock`) and the screen (System → Ad blocking); own allow-list on the web. It cannot block encrypted DNS or ads from the same domain as the content.
+- chill: `dnsmasq` restarts share one lock with ad blocking; in safe mode the ad-block rules and redirect are taken out.
+
+## core 1.145.1 — 2026-12-19
+
+- IMEI: after a modem SSR the stock mdm can keep answering `get_imei` with `{}` (main unit since 12-18); the core then falls back to the IMEI stored in uci `zwrt_zte_mdm.device_info.imei`, so the admin web, the touch screen and the passport no longer show it empty.
+
+## chill 1.8.1 — 2026-12-18
+
+
+## touch 1.51.1 — 2026-12-18
+
+- The lock's 「今日已用」 row gives download and upload apart: 「↓ 2.2GB  ↑ 182MB」.
+
+## touch 1.51.0 — 2026-12-18
+
+- The lock's status card gets two more rows: 「运营商」 (the operator and RAT as on Home, 漫游 when roaming, 「没有 SIM 卡」 without one) and 「今日已用」 (today's data). To fit up to five rows the clock and the card move up, rows go 40 → 34, and the handle moves down 14 px (its press zone to y 362–458).
+
+## touch 1.50.0 — 2026-12-18
+
+- after 10 minutes or more out of use, the lock says in one grey line under the verdict what happened meanwhile (「离开 2 小时：短信 1 条，切到外出」); nothing happened, no line. Read once per wake, nothing in the dark (1217-P2). Requires: core 1.145.0 (older: SMS and battery only).
+
+## core 1.145.0 — 2026-12-18
+
+- `GET /v2/timeline/away?s=<seconds>`: what happened in the last `s` seconds (incidents, cellular drops, scenario switch, automatic repairs), one item per kind with its count, worst first, across midnight; a drop written twice counts once, a scenario that came back is left out (1217-P2).
+
+## lweb 1.81.0 — 2026-12-17
+
+- lweb: `/usb` has a 「USB 链路」 group (1217-U3, read only, no buttons): host link, speed, the gadget's functions and product id, and the gadget network port (carrier, in the LAN bridge). A leftover ("zombie") network port gets one sentence saying it needs nothing. An older core without the block shows dashes.
+- lweb: the home notice for `network.ai_proxy` links to the CHILL page like `network.proxy` (was committed in 6e771c86 without a version bump).
+
+## core 1.144.0 — 2026-12-17
+
+- USB link, read only (1217-U3): new block `usb_link` (UDC state and speed, gadget product id and linked functions, `usbnet_type`, the `ecm0`/`rndis0`/`usb0` netdev with carrier, bridge membership and a zombie flag when the `/sys/class/net` link has lost its directory). Read on a `BSP_TYPEC_EVENT`/powerbank kick and otherwise every 60 s, like `typec`; unreadable fields are `null`. Nothing is written to sysfs/configfs. The doctor has a 「USB 链路」 row (zombie netdev = warn).
+
+## core 1.143.0 — 2026-12-17
+
+- CHILL exit repair (1217-H1): once the exit check judges an exit broken, the core tests only the node that exit ends at (one single-node check, never the group delay), reads the url-test group's `now` back after 11 s, and asks that node's provider to re-test only if the group is still on the dead node. A node the owner pinned or picked is never moved, only reported; at most one test per node per 9 minutes. Nothing is restarted.
+- CHILL AI exit (1217-H2): when 🤖 AI ends at another node than 🚀, the same 204 check also goes through the local AI entry (7895) in the same probe slot, with the same two-in-a-row rule. A miss shows as "AI exit not working" in `network.health` (`layers.ai_proxy`, say id `network.ai_proxy`) and as `reach.ai_ok` on the CHILL page.
+- chill 1.8.0 (`scripts/chill`): in mihomo mode `direct` the LAN's real-IP traffic no longer goes into the TUN (ip rule 8997 `iif br-lan lookup main`, fake-ip still goes in first), so hardware offload is not bypassed for nothing; leaving direct removes it. Not part of the self-heal snapshot (1217-I3).
+
+## core 1.142.1 — 2026-12-17
+
+- the usage ledger no longer closes a day twice when the date goes back after a time-zone move west (the open day stays open until the date catches up; before, a second block for the same day was written and the open day hid the closed one in `/v2/usage/days`).
+
+## sentinel 1.8.0 — 2026-12-17
+
+- a clock step over 10 minutes that equals the firmware's own time-zone change (`zwrt_zte_sntp.settings.time_from_utc` read every round; within 90 s, first seen within 30 min of the zone change: crossing a border with the device on, landing back home, local DST) is trusted again after the usual 3 rounds, with a log line naming both offsets (12-17, Mexico: +8 → −6, the wall moved −14 h and `clock-ok` stayed revoked). A step that does not match the zone change, or a zone that cannot be read, stays latched as before.
+
+## touch 1.49.0 — 2026-12-17
+
+- The lock takes the pages' own look instead of the dark steel door and dial: the theme's background (light and dark follow the page), the time large, a status card like Home's (the verdict on its tone, then a row each for the scenario and the exit, or direct and CHILL), and the handle is a 「上推解锁」 pill with an up chevron that turns blue as the thumb pushes. Same gesture.
+
+## touch 1.48.1 — 2026-12-16
+
+- Lock log: each lift records where its frames' time went (drawing, copying, pushing to the panel, in ms), to find why the door does not move smoothly enough.
+
+## touch 1.48.0 — 2026-12-16
+
+- lock: unlocked by lifting the door, not turning the dial (one-handed, the thumb flicks up). Press the handle at the door's foot and push up: the bolts draw and the dial spins, then the door follows the finger; let go past the line or fling it and it flies off at the finger's speed, short of it falls back with a bounce and the bolts shoot home. While it moves the door is one picture (LVGL snapshot, now built in), so it is not redrawn each frame. The door also shows the scenario and the exits (place and IP; CHILL's too when it leaves elsewhere).
+
+## touch 1.47.2 — 2026-12-16
+
+- ring lock: the dial's numbers stay upright as they go round (each number laid along the rim was a rotated layer redrawn every frame: 14 fps while turning).
+
+## touch 1.47.1 — 2026-12-16
+
+- ring lock: the dial draws less per frame (no knurled rim: 17 fps on the device with it); the log counts the turn and the door apart.
+
+## touch 1.47.0 — 2026-12-16
+
+- ring lock, new look: a safe door. Dark brushed steel (both themes) with screws and two bolts, a combination dial numbered 0–90, a grip on the rim and a fixed index at 12 o'clock; the time and date sit on the dial's fixed hub. The whole dial turns under the finger and the groove round it lights blue to green. Done: the dial snaps the rest of the way home and clicks against the index, the bolts draw, the door kicks and slides off to the left (0.64 s); no touch reaches the page until it is gone. The ring's radius is now where the grip sits (126 px, was 100). The log lines `turned` and `door open` give the frames drawn and the slowest one.
+
+## touch 1.46.2 — 2026-12-16
+
+- ring lock: a contact resting on the knob no longer keeps the lock lit (only a turn that moves restarts the 8 s); a power menu opened over the lock (a key held in a bag) closes and goes dark with it, and a new press on the menu restarts the 8 s; only locks woken by a double tap count towards resting the double tap (a glance with the key does not).
+
+## touch 1.46.1 — 2026-12-16
+
+- the first touch after a wake is no longer lost when the screen had sat still since the wake (the gate waited for a release it never read); a finger already down at the wake still counts only after it lifts. The ring lock's help line is back at rest when a lock nobody turned goes dark.
+
+## touch 1.46.0 — 2026-12-16
+
+- ring lock against presses in a bag. A screen back from dark shows a lock first (the home verdict, the time and date inside a ring); holding the knob at 12 o'clock and going round clockwise unlocks, and nothing on the page can be pressed until then. A lock nobody turns goes dark again after 8 s; three of those in 2 minutes stop the double tap from waking the screen for 10 minutes (the power key still does). A screen that dimmed by itself less than 5 s before comes back unlocked; the USB sheet, the pairing card and the way back from standby are never locked. Setting 系统 › 屏幕 › 转环解锁 (`ring_lock` in `ui.conf`, on by default).
+
+## sentinel 1.7.1 — 2026-12-14
+
+- the alert SMS also deletes the row a failed send leaves in the firmware's store (tag 3), not only the sent copy (tag 2); only rows tagged 2 or 3 are ever picked.
+
+## core 1.142.0 — 2026-12-14
+
+- sms: the firmware's SMS store no longer fills up with failed sends. A send (alert SMS, `sms.send`, plugin `sms.send`) now deletes the outbox row it left (tag 2 sent copy or tag 3 failed send, by tag, never a received message or a draft); a sweep two minutes after start and then hourly deletes failed-send rows older than 1 h (at most 50 a time). Cause: 76 failed alert sends had taken a device to 95/100 and the firmware refuses new SMS when full.
+- sms: the doctor has a row 「短信容量」 (`NV 19/100 (failed 0), SIM 8/40`, from the per-box totals; `sms_nvused_total` is always 0); NV at 90/100 or more puts one `sms-nearly-full` line in the inbox (not texted; again after 24 h while it stays full).
+- sms: the legacy list (`normalize_lists`) keeps a row it cannot decrypt, as the main path does; the journal's dedup key for an unopened envelope is the firmware id and time, so one SMS read with different ciphertext is one entry (1128-S2).
+
 ## core 1.141.1 — 2026-12-13
 
 - the doctor's 「电池健康」 row no longer says how much of the high-charge time was 「偏热」: the driver's bands above "Good" start near 38 °C, not at the 47 °C the 温度 row calls warm. `high_soc_warm_min` in `/api/battery` stays, documented as those bands.
@@ -39,6 +218,10 @@ A Chinese copy is in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 ## touch 1.45.2 — 2026-12-13
 
 - `ui.conf` keeps only the keys the owner has a say in: those already in the file, those changed since it was read (even back to the default), and any not at the default. A key never set stays out, so a later release's new default reaches it; a key once written is never dropped, so an upgrade never changes a choice. Files from before (every key in them) keep every key.
+
+## lweb 1.80.0 — 2026-12-14
+
+- lweb: new page 「谁在走代理」 (`/services/chill/who`, opened from the CHILL page's dashboard row; 1214-D1): reads mihomo's own `/connections` once when opened or on 刷新 (no poll, no stream, nothing sent) and lists the targets going through the proxy, grouped by host and exit node, with connection count and bytes up/down. CHILL off or unreadable shows a line, not an error.
 
 ## lweb 1.79.0 — 2026-12-13
 
@@ -150,10 +333,6 @@ A Chinese copy is in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
 - kill-bloat stops only what it says it stopped. It reads the device's own `zte_topsw_daemon.conf` each time and never touches a daemon listed there (the global device lists `zte_topsw_tr069_sub`, which was on the kill list and got SIGKILL); unreadable, the whole request is refused and `top` marks nothing killable. A daemon with an init script is stopped through it (they all respawn under procd, so a SIGKILL came straight back yet was reported killed); the rest get SIGTERM, then SIGKILL. A target counts as killed only once gone with no new instance; the others are skipped with a `reason` (`protected`, `not_listed`, `restarted`, `still_running`). Waits at most 6 s.
 - a login session's 12 h now runs on the boot clock, so a wall-clock jump (NITZ, SNTP) no longer ends or stretches it; `expires_at` in the reply is still unix seconds.
-
-## phone 1.34.1 — 2026-12-11
-
-- an SMS push carries `apns-collapse-id` = the first 16 bytes of `HMAC-SHA256(pushKey, label ‖ inbox key)` (32 hex digits): when a push timed out and goes again, the lock screen keeps one notification. The inbox key itself is never sent: Apple sees this header, and a code SMS could be guessed back from it.
 
 ## sentinel 1.5.5 — 2026-12-11
 

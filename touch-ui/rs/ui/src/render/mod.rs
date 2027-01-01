@@ -220,7 +220,9 @@ impl Source for Replay {
             landing: false,
             direct_lat: false,
             today: false,
+            away: false,
             usage: false,
+            adblock: false,
             alerts: true,
             lost: false,
             diagnose: a.diag,
@@ -1029,7 +1031,7 @@ fn share_fix(list: Option<Result<crate::data::wifi_share::ShareList, crate::data
 fn lit_model(sms: usize) -> Rc<Model> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let inbox: Vec<ui_model::sms_entry_t> = (0..sms)
-        .map(|k| ui_model::sms_entry_t { id: 100 + k as i64, num: "10086".into(), date: "12-05 10:00".into(), text: "fake".into(), unread: 0 })
+        .map(|k| ui_model::sms_entry_t { id: 100 + k as i64, num: "10086".into(), date: "12-05 10:00".into(), text: "fake".into(), code: String::new(), unread: 0 })
         .collect();
     Rc::new(Model {
         data_ok: 1,
@@ -1539,6 +1541,20 @@ pub fn run(args: &[String]) -> i32 {
                 }
                 (Some("ui_arm_clear(&s_hx_arm)"), _) => {
                     ui::with(|u| u.cp.hx_arm.clear());
+                    true
+                }
+                // the lock as it shows lit, its door lifted v px (0 = at rest)
+                (Some("lock_lift"), Some(v)) => {
+                    ui::with(|u| u.rl_show_for_test(v));
+                    true
+                }
+                // the unlock (the dial snaps home, clicks, the bolts draw, the door slides) t ms in
+                (Some("lock_open"), Some(t)) => {
+                    ui::with(|u| u.rl_open_for_test(t));
+                    true
+                }
+                (Some("ring_unlock()"), _) => {
+                    ui::with(|u| u.rl_clear_for_test());
                     true
                 }
                 (Some("power_menu_set"), Some(v)) => {

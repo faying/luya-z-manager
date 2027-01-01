@@ -405,6 +405,49 @@ pub struct Row {
     /// "sim" | "dev" | "" (the filter's key).
     pub s: &'static str,
     pub preview: String,
+    /// The verification code of a received message.
+    pub code: Option<String>,
+}
+
+/// How long the top card stays after the message reached the device (u60d's `latest_code`).
+const CODE_FRESH_SECS: i64 = 600;
+
+/// The top card: the `sms_list` block's `latest_code`, while it is fresh.
+#[derive(Debug, PartialEq)]
+pub struct Latest {
+    pub code: String,
+    pub from: String,
+    /// 「14:32 · 3 分钟前」 (device wall time).
+    pub when: String,
+}
+
+/// `now` is the device's clock, the one `at` was taken on (local time marked UTC).
+fn latest(data: &Value, now: i64, l: Lang) -> Option<Latest> {
+    let c = &data["latest_code"];
+    let code = c["code"].as_str().filter(|s| !s.is_empty())?;
+    let at = c["at"].as_i64()?;
+    let age = now - at;
+    if age > CODE_FRESH_SECS {
+        return None;
+    }
+    let day = at.rem_euclid(86_400);
+    let ago = match (age / 60, l) {
+        (..=0, _) => l.pick("just now", "刚刚").to_owned(),
+        (n, Lang::En) => format!("{n} min ago"),
+        (n, Lang::Zh) => format!("{n} 分钟前"),
+    };
+    let from = c["from"].as_str().filter(|s| !s.is_empty());
+    Some(Latest {
+        code: code.to_owned(),
+        from: from.map_or_else(|| unknown(l).to_owned(), str::to_owned),
+        when: format!("{:02}:{:02} · {ago}", day / 3600, day % 3600 / 60),
+    })
+}
+
+fn device_now() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 pub enum List {
@@ -415,6 +458,8 @@ pub enum List {
 
 pub struct View {
     pub l: Lang,
+    /// The card with the code that just arrived.
+    pub latest: Option<Latest>,
     /// "neutral" | "ok" | "warn" | "bad" | "stale"
     pub tone: &'static str,
     pub state: String,
@@ -486,6 +531,7 @@ fn preview(t: &str) -> String {
 /// `list: false` = the list as loading (the page's own render: rows come with the first push,
 /// so a long inbox never weighs on the first screen).
 pub fn view(st: &St, got: &Got, cap: Option<&Value>, l: Lang, list: bool) -> View {
+    let pushed = list;
     let block = st.blocks.get("sms");
     let block_unread = block
         .filter(|b| !b.stale)
@@ -589,6 +635,9 @@ pub fn view(st: &St, got: &Got, cap: Option<&Value>, l: Lang, list: bool) -> Vie
                         None => "",
                     },
                     preview: preview(&m.text),
+                    code: matches!(m.tag.as_str(), "0" | "1")
+                        .then(|| luyaz_sms_code::code_of(&m.text))
+                        .flatten(),
                 })
                 .collect();
             let stores = !rows.is_empty() && rows.iter().all(|r| !r.s.is_empty());
@@ -604,6 +653,12 @@ pub fn view(st: &St, got: &Got, cap: Option<&Value>, l: Lang, list: bool) -> Vie
     };
     View {
         l,
+        // with the rows: not part of the page's first load
+        latest: st
+            .blocks
+            .get("sms_list")
+            .filter(|_| pushed)
+            .and_then(|b| latest(&b.data, device_now(), l)),
         tone,
         state,
         reason,
@@ -631,6 +686,13 @@ pub const RECOUNT: &str = "$_n = document.querySelectorAll('#sms-list input[name
 pub const CLEAR: &str = "document.querySelectorAll('#sms-list input[type=checkbox]').forEach(c => c.checked = false); $_n = 0; $_u = 0";
 /// 全选: every row the filter shows takes 全选's state.
 pub const ALL: &str = "document.querySelectorAll('#sms-list .sm-row' + ($_f === 'all' ? '' : '[data-s=' + $_f + ']') + ' input[name=id]').forEach(c => c.checked = el.checked)";
+
+/// A click on a code's 复制 button (the code is read from the page, never put in here). The admin
+/// web is plain HTTP on the LAN, where `navigator.clipboard` does not exist: then the code is
+/// selected, and copied from the selection where the browser still allows that. The button says
+/// which of the two happened. One expression with no `;` (Datastar splits a script there), on the card and the list
+/// as pushed, so it is no part of the page's first load (≤ 40 KiB).
+pub const COPY: &str = "(b=>b&&((c,s,p=()=>s((getSelection().selectAllChildren(c),document.execCommand('copy'))?b.dataset.ok:b.dataset.sel))=>navigator.clipboard?navigator.clipboard.writeText(c.textContent).then(()=>s(b.dataset.ok),p):p())(b.closest('[data-code-box]').querySelector('[data-code]'),w=>(b.dataset.w??=b.textContent,b.textContent=w,clearTimeout(b.t),b.t=setTimeout(()=>b.textContent=b.dataset.w,2500))))(evt.target.closest('[data-copy]'))";
 
 // ---- templates ----
 
@@ -750,7 +812,7 @@ impl Polled for Poll {
         (self.leaves(app, true), CAP_EVERY)
     }
     fn watches(&self, block: &str) -> bool {
-        block == "sms"
+        block == "sms" || block == "sms_list"
     }
     fn render(&mut self, app: &Shared) -> Option<Vec<(String, String)>> {
         ensure(app);

@@ -132,6 +132,27 @@ fn flag(v: Option<&Value>, key: &str) -> Option<bool> {
     }
 }
 
+/// The switches and the registration out of the `signal` and `interfaces` blocks, without a
+/// finding check (`super::stall_redial`). Unreadable = `None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Switches {
+    pub roaming: Option<bool>,
+    pub registered: Option<bool>,
+    pub data_on: Option<bool>,
+    pub roam_allowed: Option<bool>,
+}
+
+pub(super) fn switches(signal: &Value, interfaces: &Value) -> Switches {
+    let cell = interfaces.get("cellular");
+    let ty = signal["type"].as_str().unwrap_or("").trim();
+    Switches {
+        roaming: roaming(signal),
+        registered: (!ty.is_empty()).then(|| crate::ops::registered(ty)),
+        data_on: cell.and_then(crate::ops::data_switch),
+        roam_allowed: flag(cell, "roam_enable"),
+    }
+}
+
 impl Inputs {
     fn fresh(&self) -> bool {
         self.observed

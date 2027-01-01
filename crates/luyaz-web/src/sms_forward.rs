@@ -643,6 +643,8 @@ async fn send(
 }
 
 /// Send, then read the config again until `check` holds.
+// each argument is a distinct input of this one helper; a params struct would not make the calls clearer.
+#[allow(clippy::too_many_arguments)]
 async fn write_cfg(
     app: &Shared,
     who: &Caller,

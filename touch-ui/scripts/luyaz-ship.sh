@@ -194,7 +194,7 @@ RC_LOCAL=${U60S_RC_LOCAL:-$ROOT/etc/rc.local}
 VERDICT=$SHIP_DIR/verdict                 # the trial judge's line (core, §7)
 # The scripts component: the device scripts in /data/luyaz/scripts. web-auth.sh writes
 # /data/luyaz/web.env, which luyaz-web logs in with.
-SCRIPTS_FILES="alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh VERSION"
+SCRIPTS_FILES="alert-lib.sh web-auth.sh chaos.sh doctor.sh config-backup.sh wan-sources.sh rpc-acl.sh luyaz-fallback.sh net-tune.sh adblock.sh VERSION"
 # luyaz-web's init rides here too, as the sentinel's does (needs luyaz-recover.sh
 # formats 4); it refuses to start while /data/luyaz/luyaz-web is not there.
 # luyaz-core's (10e, formats 5) too.

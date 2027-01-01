@@ -73,6 +73,9 @@ pub async fn status(State(c): State<Compat>) -> Response {
         "ok": crate::engines::chill_probe::now(),
         "why": why.as_ref().map(|w| w.0.clone()),
         "why_en": why.map(|w| w.1),
+        // 1217-H2: 🤖 AI's own exit when it ends elsewhere (null: not measured separately)
+        "ai_ok": crate::engines::chill_probe::ai_now(),
+        "ai_why": crate::engines::chill_probe::ai_why().map(|w| w.0),
     });
     // the AI gate: the mode is there whether the gate is on or not (a scenario saves it and puts it back)
     data["ai_gate"] = crate::engines::chill_ai_gate::view();
@@ -120,7 +123,7 @@ pub async fn regions(State(c): State<Compat>, body: Bytes) -> Response {
         // While manual-first holds a backup region, the owner's choice is still 🎯.
         let keep = ch::main_to_remember(now, &backup(&c));
         if !keep.is_empty() && keep != "DIRECT" {
-            let _ = std::fs::write(c.path(ch::LAST_MAIN), keep);
+            let _ = super::ops::atomic_write(&c.path(ch::LAST_MAIN), keep.as_bytes());
         }
     }
     let r = with_secret(

@@ -6,6 +6,7 @@
 //!  agent (tab's own session; u60d first for the 5c paths, else "not mine" → the agent)
 //!   /api/battery               every 5 s   ─▶ dc-battery (details + estimate; plugged = hub battery block)
 //!   /battery/history           every 10 min ─▶ dc-history (the 24-hour and 7-day curves)
+//!   /battery/charges           every 30 s   ─▶ dc-sessions (one record per time on the charger)
 //!   /api/device/charge-control every 30 s  ─▶ dc-status, dc-cap, dc-modes (stop charging), dc-form (once)
 //!   POST /api/device/power-save, /api/device/fast-boot
 //!                              on open, after a write, on 重试 ─▶ dc-modes
@@ -125,6 +126,7 @@ pub struct Got {
     pub ps: Src,
     pub fb: Src,
     pub hist: Src,
+    pub sessions: Src,
 }
 
 /// "1"/"0" (or 1/0/true/false) → bool; a missing key or an odd shape → unknown.
@@ -184,6 +186,7 @@ pub struct View {
     pub bat: Option<Result<Vec<Row>, (String, bool)>>,
     pub bat_stale: bool,
     pub history: crate::battery_history::History,
+    pub sessions: crate::charge_sessions::Sessions,
     pub form: String,
     pub modes: Vec<ModeRow>,
     pub mode_err: Option<String>,
@@ -483,7 +486,8 @@ fn battery_rows(b: &Value, plugged: Option<bool>, l: Lang) -> Vec<Row> {
         ));
     }
     let lcm = match int(&z["customer_mode"]) {
-        Some(1) => Some(l.pick("Off", "未开")),
+        // default, not "off": whether it acts by itself after long charging is not known
+        Some(1) => Some(l.pick("Default", "默认")),
         Some(2) => Some(l.pick("On", "开着")),
         _ => None,
     };
@@ -728,6 +732,7 @@ pub fn view(app: &Shared, g: &Got, form: &str, l: Lang) -> View {
         bat,
         bat_stale: g.bat.stale(),
         history: crate::battery_history::view(g.hist.v.as_ref(), g.hist.err.is_some(), l),
+        sessions: crate::charge_sessions::view(g.sessions.v.as_ref(), g.sessions.err.is_some(), l),
         form: form.to_owned(),
         modes,
         mode_err,
@@ -792,7 +797,7 @@ impl Polled for Poll {
         );
         let hist = due(self.last_hist, HISTORY_EVERY);
         let who = &self.who;
-        let (c, b, p, f, h) = tokio::join!(
+        let (c, b, p, f, h, s) = tokio::join!(
             async {
                 if charge {
                     Some(crate::agent::get(app, who, CHARGE).await)
@@ -828,10 +833,20 @@ impl Polled for Poll {
                     None
                 }
             },
+            async {
+                if charge {
+                    Some(crate::agent::get(app, who, "/battery/charges").await)
+                } else {
+                    None
+                }
+            },
         );
         if let Some(r) = h {
             self.last_hist = Some(now);
             self.got.hist.put(r);
+        }
+        if let Some(r) = s {
+            self.got.sessions.put(r);
         }
         if let Some(r) = c {
             self.last_charge = Some(now);
@@ -1245,7 +1260,7 @@ pub async fn mode_ask(
     };
     // the state as it is now: a switch the device didn't report is never written
     let known = match k {
-        "dps" => crate::agent::get(&app, &who, CHARGE).await.map(|c| Some(c)),
+        "dps" => crate::agent::get(&app, &who, CHARGE).await.map(Some),
         "ps" => read_ps(&app, &who).await.map(|v| flag(&v["power_saver_mode"]).map(|_| v)),
         _ => crate::agent::get(&app, &who, FAST_BOOT)
             .await

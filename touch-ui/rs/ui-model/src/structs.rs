@@ -33,6 +33,18 @@ pub struct sms_entry_t {
     pub date: String,
     pub text: String,
     pub unread: i32,
+    /// the verification code in the text (empty: none, or a core that does not say)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+}
+
+/// The core's `latest_code`: the newest code that reached the device in the last 10 minutes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct sms_code_t {
+    /// when (device clock, epoch seconds)
+    pub at: i64,
+    pub code: String,
+    pub from: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -221,6 +233,8 @@ pub struct core_snapshot_t {
     pub sms_new: i32,
     pub inbox_n: i32,
     pub inbox: Vec<sms_entry_t>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_code: Option<sms_code_t>,
 }
 
 /// The regress block as the screen keeps it (design review 4A/14A): what was last seen, whether it
@@ -755,6 +769,21 @@ pub struct today_event_t {
     pub text: String,
     /// NET_OK / NET_WARN / NET_BAD / NET_NEUTRAL
     pub tone: i32,
+}
+
+/// One thing that happened while the screen was dark, in the UI's language.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct away_item_t {
+    pub text: String,
+    /// NET_OK / NET_WARN / NET_BAD / NET_NEUTRAL
+    pub tone: i32,
+}
+
+/// What happened since `since` (boot seconds the screen was last in use), worst first.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct away_t {
+    pub since: i64,
+    pub items: Vec<away_item_t>,
 }
 
 /// One hour of today's signal: the average SINR (None = no reading), the RAT, link drops.

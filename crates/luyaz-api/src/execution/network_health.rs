@@ -42,6 +42,9 @@ pub struct Input {
     /// CHILL's forwarding, from the core's background probe: Some(false) = two misses in a row
     /// through mihomo while its API answers; None = not probed lately (off, idle, no clients)
     pub proxy: Option<bool>,
+    /// 🤖 AI's own exit (1217-H2), measured only when it ends at another node than the main one:
+    /// Some(false) = two misses in a row through the AI entry
+    pub ai_proxy: Option<bool>,
 }
 
 /// How long "recovered, checking the proxy" stays up after the last hold clears.
@@ -108,6 +111,7 @@ pub fn build(i: &Input) -> Value {
             "bearer": bearer,
             "finding": i.finding.as_ref().map(|f| f.layer.as_str()),
             "proxy": i.proxy.map(|up| if up { "up" } else { "down" }),
+            "ai_proxy": i.ai_proxy.map(|up| if up { "up" } else { "down" }),
         },
         "finding": i.finding.as_ref().map(|f| f.kind.as_str()),
         "paused": i.paused,

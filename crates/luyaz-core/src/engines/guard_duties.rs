@@ -192,8 +192,9 @@ impl sms::SmsIo for Host {
     }
     fn delete_sent_copy(&mut self, number: &str) {
         std::thread::sleep(Duration::from_secs(1)); // let the firmware store it
-        for store in [1, 0] {
-            let args = json!({"tags": 2, "page": 0, "data_per_page": 5, "mem_store": store,
+        // tag 2 = the sent copy, tag 3 = a failed send (`newest_to` re-checks each row's tag)
+        for (tags, store) in [(2, 1), (2, 0), (3, 1), (3, 0)] {
+            let args = json!({"tags": tags, "page": 0, "data_per_page": 5, "mem_store": store,
                 "order_by": "order by id desc"});
             let Ok(list) = self.handle.block_on((self.c.src.ubus)(
                 "zwrt_wms",
@@ -206,12 +207,12 @@ impl sms::SmsIo for Host {
                 continue;
             };
             match self.control("sms.delete", &json!({"ids": id})) {
-                Ok(_) => eprintln!("[compat] alert sms: deleted the sent copy (id {id})"),
-                Err(e) => eprintln!("[compat] alert sms: deleting the sent copy {id}: {e}"),
+                Ok(_) => eprintln!("[compat] alert sms: deleted the outbox row (id {id})"),
+                Err(e) => eprintln!("[compat] alert sms: deleting the outbox row {id}: {e}"),
             }
             return;
         }
-        eprintln!("[compat] alert sms: sent copy not found to delete");
+        eprintln!("[compat] alert sms: outbox row not found to delete");
     }
     fn log(&mut self, msg: &str) {
         eprintln!("[compat] alert {msg}");

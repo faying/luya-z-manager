@@ -515,11 +515,9 @@ pub fn view(got: &Got, want: &Want, snap: &mut Option<Value>, stuck: bool, l: La
 pub fn fold(rows: impl Iterator<Item = Row>) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
     for r in rows {
-        if let Some(p) = out.last_mut() {
-            if p.tone == r.tone && p.what == r.what && p.change == r.change && p.key == r.key && p.agent == r.agent {
-                p.more += 1;
-                continue;
-            }
+        if let Some(p) = out.last_mut() && p.tone == r.tone && p.what == r.what && p.change == r.change && p.key == r.key && p.agent == r.agent {
+            p.more += 1;
+            continue;
         }
         out.push(r);
     }

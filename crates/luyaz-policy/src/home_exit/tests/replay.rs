@@ -110,7 +110,6 @@ fn random_steps_replay_exactly() {
     for run in 0..80 {
         let mut m = Machine::default();
         let mut now = 1_000_000 + run * 13;
-        let mut env = Items::default();
         let mut mcc = Some(440);
         for k in 0..800 {
             let step = if k == 0 || r.chance(1) {
@@ -124,11 +123,11 @@ fn random_steps_replay_exactly() {
                 }
             } else {
                 now += r.pick(&[30, 30, 30, 30, 300, 600]);
-                if r.chance(3) {
-                    env = items(&mut r);
+                let env = if r.chance(3) {
+                    items(&mut r)
                 } else {
-                    env = m.p.items;
-                }
+                    m.p.items
+                };
                 if r.chance(2) {
                     mcc = r.pick(&[Some(460), Some(440), None]);
                 }

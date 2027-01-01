@@ -415,10 +415,17 @@ impl TGate {
         if lit {
             self.taps = 0;
             if self.suppress {
-                if pressed || now_ms - self.wake_ms < WAKE_QUIET_MS {
+                // a new press after the quiet time is a touch even if no release was read in
+                // between (a quiet loop reads nothing until the finger comes: 2026-12-16, the
+                // first touch after a wake was lost); a finger down since the wake stays out
+                // until it lifts
+                if down && now_ms - self.wake_ms >= WAKE_QUIET_MS {
+                    self.suppress = false;
+                } else if pressed || now_ms - self.wake_ms < WAKE_QUIET_MS {
                     return 0;
+                } else {
+                    self.suppress = false;
                 }
-                self.suppress = false;
             }
             return if pressed { TG_FORWARD } else { 0 };
         }
@@ -449,6 +456,172 @@ impl TGate {
         }
         0
     }
+}
+
+// ---- the lock (2026-12-16: the bag pressed buttons) ----
+/// The handle at the foot of the lock's door (screen px): a lift must start on it, so a press
+/// anywhere else is a miss. The thumb's easiest stroke is a flick up from there.
+pub const LIFT_X0: i32 = 40;
+pub const LIFT_X1: i32 = 280;
+pub const LIFT_Y0: i32 = 362;
+pub const LIFT_Y1: i32 = 458;
+/// Let go this far up: the door opens.
+pub const LIFT_DONE: i32 = 180;
+/// Or flung up at least this fast (px/s, over the last [`LIFT_VEL_MS`]) once this far up.
+pub const LIFT_FLICK_V: i32 = 900;
+pub const LIFT_FLICK_DY: i32 = 80;
+pub const LIFT_VEL_MS: i32 = 60;
+/// Wandering this far sideways, or a jump this far between two samples (two contacts in a
+/// bag, a press somewhere else), drops the lift.
+pub const LIFT_DRIFT: i32 = 110;
+pub const LIFT_STEP_MAX: i32 = 120;
+/// Lit and locked this long with nobody turning: dark again.
+pub const LOCK_SHOW_MS: i64 = 8000;
+/// An auto-off this short before the wake leaves the screen unlocked (reading, it dimmed, a
+/// double tap brings it back). A screen the key put out always locks.
+pub const LOCK_GRACE_MS: i64 = 5000;
+/// This many lock screens nobody unlocked within [`BAG_WINDOW_MS`] = it is in a bag: the double
+/// tap stops waking the screen for [`BAG_HOLD_MS`] (the key still does).
+pub const BAG_STRIKES: usize = 3;
+pub const BAG_WINDOW_MS: i64 = 120_000;
+pub const BAG_HOLD_MS: i64 = 600_000;
+
+/// What a touch did to the door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiftEv {
+    None,
+    /// a press away from the handle (the lock screen shows how)
+    Miss,
+    /// lifting: px up from where the press started (a little below 0 = pulled down)
+    Lift(i32),
+    /// let go short, or wandered off, or jumped: the door falls back from this height
+    Drop(i32),
+    /// let go high enough or flung up: open, from this height at this speed (px/s, up)
+    Done(i32, i32),
+}
+
+/// A finger lifting the door by its handle. Nothing carries over a lift of the finger.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Lift {
+    was: bool,
+    /// a lift is on (the press started on the handle)
+    pub lifting: bool,
+    /// done or dropped: nothing more until the finger lifts
+    hold: bool,
+    x0: i32,
+    y0: i32,
+    last_y: i32,
+    pub dy: i32,
+    /// recent (ms, y) samples, newest at `n - 1`, for the fling speed
+    hist: [(i64, i32); 8],
+    n: usize,
+}
+
+impl Lift {
+    pub fn reset(&mut self) {
+        *self = Lift { was: self.was, hold: self.was, ..Lift::default() };
+    }
+
+    fn push(&mut self, now_ms: i64, y: i32) {
+        if self.n == self.hist.len() {
+            self.hist.copy_within(1.., 0);
+            self.n -= 1;
+        }
+        self.hist[self.n] = (now_ms, y);
+        self.n += 1;
+    }
+
+    /// Upward speed (px/s) over about the last [`LIFT_VEL_MS`].
+    fn speed(&self, now_ms: i64) -> i32 {
+        let Some(&(t1, y1)) = self.hist[..self.n].last() else { return 0 };
+        let old = self.hist[..self.n].iter().find(|&&(t, _)| now_ms - t <= i64::from(LIFT_VEL_MS) * 2).copied();
+        match old {
+            Some((t0, y0)) if t1 - t0 >= 15 => ((y0 - y1) as i64 * 1000 / (t1 - t0)) as i32,
+            _ => 0,
+        }
+    }
+
+    pub fn step(&mut self, pressed: bool, x: i32, y: i32, now_ms: i64) -> LiftEv {
+        let down = pressed && !self.was;
+        self.was = pressed;
+        if !pressed {
+            self.hold = false;
+            if !self.lifting {
+                return LiftEv::None;
+            }
+            self.lifting = false;
+            let (dy, v) = (self.dy, self.speed(now_ms));
+            self.dy = 0;
+            if dy >= LIFT_DONE || (dy >= LIFT_FLICK_DY && v >= LIFT_FLICK_V) {
+                return LiftEv::Done(dy, v.max(0));
+            }
+            return LiftEv::Drop(dy);
+        }
+        if self.hold {
+            return LiftEv::None;
+        }
+        if down {
+            if !(LIFT_X0..=LIFT_X1).contains(&x) || !(LIFT_Y0..=LIFT_Y1).contains(&y) {
+                // a finger already down that slides onto the handle later does not count either
+                self.hold = true;
+                return LiftEv::Miss;
+            }
+            *self = Lift { was: true, lifting: true, x0: x, y0: y, last_y: y, ..Lift::default() };
+            self.push(now_ms, y);
+            return LiftEv::Lift(0);
+        }
+        if !self.lifting {
+            return LiftEv::None;
+        }
+        if (x - self.x0).abs() > LIFT_DRIFT || (y - self.last_y).abs() > LIFT_STEP_MAX {
+            let dy = self.dy;
+            self.lifting = false;
+            self.hold = true;
+            self.dy = 0;
+            return LiftEv::Drop(dy);
+        }
+        self.last_y = y;
+        self.push(now_ms, y);
+        self.dy = self.y0 - y;
+        LiftEv::Lift(self.dy)
+    }
+}
+
+/// Lock screens that went dark again unlocked: three in two minutes and the double tap rests.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Bag {
+    strikes: [i64; BAG_STRIKES],
+    n: usize,
+    pub hold_until: i64,
+}
+
+impl Bag {
+    /// A lock screen timed out at `now_ms`; true when that made it a bag.
+    pub fn strike(&mut self, now_ms: i64) -> bool {
+        self.strikes[self.n % BAG_STRIKES] = now_ms;
+        self.n += 1;
+        if self.n >= BAG_STRIKES && now_ms - self.strikes[self.n % BAG_STRIKES] <= BAG_WINDOW_MS {
+            self.hold_until = now_ms + BAG_HOLD_MS;
+            self.n = 0;
+            return true;
+        }
+        false
+    }
+
+    /// Unlocked: whoever did it has the device in hand.
+    pub fn clear(&mut self) {
+        *self = Bag::default();
+    }
+
+    pub fn dtap_ok(&self, now_ms: i64) -> bool {
+        now_ms >= self.hold_until
+    }
+}
+
+/// Lock on the way back from dark? `auto` = the screen went off by itself; `dark_ms` = how long
+/// it stayed dark.
+pub fn lock_on_wake(enabled: bool, auto: bool, dark_ms: i64) -> bool {
+    enabled && !(auto && dark_ms < LOCK_GRACE_MS)
 }
 
 // ---- status bar ----
@@ -1153,6 +1326,24 @@ mod tests {
         g.step(true, false, false, 50, 50, t);
         t += 10;
         assert_eq!(g.step(true, false, true, 50, 50, t), TG_FORWARD);
+
+        // woken by the key, nothing read until the first press a second later: it counts
+        g = TGate::default();
+        t += 1000;
+        g.woke(t);
+        t += 1000;
+        assert_eq!(g.step(true, false, true, 50, 50, t), TG_FORWARD);
+        // a finger already down at the wake stays out, however long, until it lifts
+        g = TGate::default();
+        t += 1000;
+        g.step(false, false, true, 50, 50, t);
+        g.woke(t);
+        t += 1000;
+        assert_eq!(g.step(true, false, true, 60, 60, t), 0);
+        t += 10;
+        g.step(true, false, false, 60, 60, t);
+        t += 10;
+        assert_eq!(g.step(true, false, true, 60, 60, t), TG_FORWARD);
     }
 
     #[test]
@@ -1306,5 +1497,120 @@ mod tests {
         assert!(!a.live(-1, 11, 4000));
         a = Arm { at: 0xffff_fff0, id: 4 };
         assert!(a.live(4, 0x10, 5000));
+    }
+
+    /// A pressed drag from the handle straight up `to` px in `steps` samples `ms` apart
+    /// (a down first, no up), drifting `dx` px sideways in all.
+    fn lift(l: &mut Lift, to: i32, steps: i32, ms: i64, dx: i32) -> (Vec<LiftEv>, i64) {
+        let (x0, y0) = (160, 400);
+        let mut evs = vec![l.step(true, x0, y0, 0)];
+        let mut t = 0;
+        for i in 1..=steps {
+            t += ms;
+            evs.push(l.step(true, x0 + dx * i / steps, y0 - to * i / steps, t));
+        }
+        (evs, t)
+    }
+
+    #[test]
+    fn handle_zone_fits_the_screen() {
+        const _: () = assert!(LIFT_X0 >= 0 && LIFT_X1 < 320 && LIFT_Y1 < 480 && LIFT_Y0 - LIFT_DONE > 26);
+    }
+
+    #[test]
+    fn a_slow_lift_past_the_line_opens() {
+        let mut l = Lift::default();
+        let (evs, t) = lift(&mut l, 200, 20, 30, 12);
+        assert_eq!(evs[0], LiftEv::Lift(0));
+        assert!(matches!(evs.last(), Some(LiftEv::Lift(200))));
+        // let go after it stopped: slow, but high enough
+        assert_eq!(l.step(false, 0, 0, t + 200), LiftEv::Done(200, 0));
+        assert_eq!(l.step(false, 0, 0, t + 220), LiftEv::None);
+    }
+
+    #[test]
+    fn a_short_flick_opens_a_short_push_falls_back() {
+        let mut l = Lift::default();
+        // 100 px in 80 ms: 1250 px/s
+        let (_, t) = lift(&mut l, 100, 8, 10, 0);
+        assert!(matches!(l.step(false, 0, 0, t + 5), LiftEv::Done(100, v) if v >= LIFT_FLICK_V));
+        // the same 100 px slowly: back down
+        let mut l = Lift::default();
+        let (_, t) = lift(&mut l, 100, 20, 40, 0);
+        assert_eq!(l.step(false, 0, 0, t + 5), LiftEv::Drop(100));
+        // fast but only 50 px: back down
+        let mut l = Lift::default();
+        let (_, t) = lift(&mut l, 50, 4, 10, 0);
+        assert_eq!(l.step(false, 0, 0, t + 5), LiftEv::Drop(50));
+    }
+
+    #[test]
+    fn pocket_shapes_never_open() {
+        // off the handle
+        let mut l = Lift::default();
+        assert_eq!(l.step(true, 160, 200, 0), LiftEv::Miss);
+        for i in 1..30 {
+            assert_eq!(l.step(true, 160, 200 - i * 5, i64::from(i) * 10), LiftEv::None);
+        }
+        assert_eq!(l.step(false, 0, 0, 400), LiftEv::None);
+        // sideways along the handle
+        let mut l = Lift::default();
+        let (evs, _) = lift(&mut l, 40, 20, 20, 200);
+        assert!(evs.iter().any(|e| matches!(e, LiftEv::Drop(_))), "{evs:?}");
+        assert_eq!(l.step(false, 0, 0, 900), LiftEv::None);
+        // a jump (another contact far up)
+        let mut l = Lift::default();
+        l.step(true, 160, 400, 0);
+        assert_eq!(l.step(true, 160, 380, 10), LiftEv::Lift(20));
+        assert_eq!(l.step(true, 160, 120, 20), LiftEv::Drop(20));
+        assert_eq!(l.step(true, 160, 110, 30), LiftEv::None);
+        assert_eq!(l.step(false, 0, 0, 40), LiftEv::None);
+        // pulled down
+        let mut l = Lift::default();
+        let (_, t) = lift(&mut l, -60, 6, 20, 0);
+        assert_eq!(l.step(false, 0, 0, t), LiftEv::Drop(-60));
+    }
+
+    #[test]
+    fn reset_while_pressed_waits_for_the_lift() {
+        let mut l = Lift::default();
+        l.step(true, 160, 400, 0);
+        l.reset();
+        assert_eq!(l.step(true, 160, 300, 10), LiftEv::None);
+        assert_eq!(l.step(false, 0, 0, 20), LiftEv::None);
+        assert_eq!(l.step(true, 160, 400, 30), LiftEv::Lift(0));
+    }
+
+    #[test]
+    fn three_unlocked_lock_screens_rest_the_double_tap() {
+        let mut b = Bag::default();
+        assert!(!b.strike(0) && !b.strike(50_000) && b.dtap_ok(60_000));
+        assert!(b.strike(110_000));
+        assert!(!b.dtap_ok(110_000 + BAG_HOLD_MS - 1) && b.dtap_ok(110_000 + BAG_HOLD_MS));
+        // spread out: never
+        let mut b = Bag::default();
+        for i in 0..10 {
+            assert!(!b.strike(i * 61_000));
+        }
+        // the oldest of the last three counts, not the first ever
+        let mut b = Bag::default();
+        b.strike(0);
+        b.strike(200_000);
+        b.strike(250_000);
+        assert!(b.strike(300_000));
+        // an unlock starts over
+        let mut b = Bag::default();
+        b.strike(0);
+        b.strike(1000);
+        b.clear();
+        assert!(!b.strike(2000) && b.dtap_ok(2000));
+    }
+
+    #[test]
+    fn lock_on_wake_rules() {
+        assert!(lock_on_wake(true, false, 100), "the key put it out: always");
+        assert!(!lock_on_wake(true, true, LOCK_GRACE_MS - 1), "just dimmed while reading");
+        assert!(lock_on_wake(true, true, LOCK_GRACE_MS));
+        assert!(!lock_on_wake(false, false, 1_000_000));
     }
 }

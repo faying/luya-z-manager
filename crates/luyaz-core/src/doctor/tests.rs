@@ -772,7 +772,7 @@ fn clock_row_requires_fresh_boot_bound_evidence_and_does_not_claim_sync_for_an_e
     fx.env
         .insert("DOC_BOOT_ID_FILE".into(), boot.to_str().unwrap().into());
     let c = cfg(&fx);
-    let wall = digits(&sh_out(&c.date, &["+%s"], false)).unwrap() as i64;
+    let wall = digits(&sh_out(&c.date, &["+%s"], false)).unwrap();
     let e = ClockEvidence::observation(
         wall,
         BootTime {
@@ -906,18 +906,26 @@ fn ages_read_in_seconds_minutes_hours_and_days() {
 
 #[test]
 fn fota_off_reports_what_gets_around_the_switches() {
-    let blocked = "127.0.0.1 localhost\n0.0.0.0 dmcn.ztems.com # u60-cloud-fota\n:: dmcn.ztems.com\n0.0.0.0 dl14.ztems.com\n";
+    let all: String = FOTA_HOSTS.iter().map(|h| format!("0.0.0.0 {h} # u60-cloud-fota\n:: {h}\n")).collect();
+    let blocked = format!("127.0.0.1 localhost\n{all}");
     let pkg = ["delta.package".to_owned()];
-    assert_eq!(fota_off_text(false, &[], true, blocked).0, "ok");
-    // 别人的设备没封过：不算问题
-    assert_eq!(fota_off_text(false, &[], false, "").0, "ok");
-    let (lv, z, _) = fota_off_text(false, &[], true, "127.0.0.1 localhost\n0.0.0.0 dmcn.ztems.com\n");
+    assert_eq!(fota_off_text(false, &[], true, &blocked, None).0, "ok");
+    assert_eq!(fota_off_text(false, &[], true, &blocked, Some(true)).0, "ok");
+    // 防火墙层开过但没了
+    let (lv, z, _) = fota_off_text(false, &[], true, &blocked, Some(false));
     assert_eq!(lv, "warn");
-    assert!(z.contains("dl14.ztems.com") && !z.contains("dmcn"), "{z}");
+    assert!(z.contains("防火墙"), "{z}");
+    // 别人的设备没封过：不算问题
+    assert_eq!(fota_off_text(false, &[], false, "", None).0, "ok");
+    // 只封了老的两台：其余六台要报
+    let (lv, z, _) =
+        fota_off_text(false, &[], true, "127.0.0.1 localhost\n0.0.0.0 dmcn.ztems.com\n0.0.0.0 dl14.ztems.com\n", None);
+    assert_eq!(lv, "warn");
+    assert!(z.contains("dmcan6.ztems.com") && !z.contains("dl14"), "{z}");
     // 注释掉、或指向别处的都不算封
-    assert_eq!(fota_off_text(false, &[], true, "#0.0.0.0 dmcn.ztems.com\n1.2.3.4 dl14.ztems.com\n").0, "warn");
-    assert_eq!(fota_off_text(false, &pkg, false, "").0, "bad");
-    assert_eq!(fota_off_text(true, &[], false, "").0, "bad");
+    assert_eq!(fota_off_text(false, &[], true, "#0.0.0.0 dmcn.ztems.com\n1.2.3.4 dl14.ztems.com\n", None).0, "warn");
+    assert_eq!(fota_off_text(false, &pkg, false, "", None).0, "bad");
+    assert_eq!(fota_off_text(true, &[], false, "", None).0, "bad");
 }
 
 /// P-10: the /tmp row shows only when it runs low.
@@ -1037,7 +1045,7 @@ fn the_battery_health_row_says_the_vendor_records_and_nothing_without_them() {
     let (zh, en) = battery_health_text(&h).unwrap();
     assert_eq!(
         zh,
-        "原厂估算 100%、原厂记录充电循环 31 次、高电量时间累计 26.6 天（共记录 42.1 天）、原厂长充保护未开、充电器 DCP"
+        "原厂估算 100%、原厂记录充电循环 31 次、高电量时间累计 26.6 天（共记录 42.1 天）、原厂长充保护为默认模式、充电器 DCP"
     );
     assert!(en.contains("26.6 days at high charge") && en.contains("charger DCP"), "{en}");
     assert!(!zh.contains("停充") && !zh.contains("直供"), "mode 5 is our stops too: not shown");
@@ -1137,4 +1145,21 @@ fn a_stranded_at_command_gets_a_row() {
     assert!(en.contains("300 s") && en.contains("modem untouched"), "{en}");
     assert!(super::at_stranded_text("[]", 1300).is_none());
     assert!(super::at_stranded_text("garbage", 1300).is_none());
+}
+
+/// USB link row (1217-U3) from the `usb_link` block.
+#[test]
+fn usb_link_row_reads_the_block() {
+    assert!(usb_link_text(&serde_json::Value::Null).is_none(), "older core: no row");
+    let (lv, zh, _) = usb_link_text(&serde_json::json!({"udc_state":"not attached","speed":null,"pid":"0x1225","functions":["mass_storage.0"],"netdev":null})).unwrap();
+    assert_eq!((lv, zh.as_str()), ("ok", "未接主机"));
+    let (lv, zh, en) = usb_link_text(&serde_json::json!({"udc_state":"configured","speed":"super-speed-plus","pid":"0x1405","functions":["gsi.ecm"],"netdev":{"name":"ecm0","carrier":true,"operstate":"up","bridged":true,"zombie":false}})).unwrap();
+    assert_eq!(lv, "ok");
+    assert_eq!(zh, "已连接 · super-speed-plus · gsi.ecm(0x1405) · ecm0 有载波 已入桥");
+    assert!(en.starts_with("connected · super-speed-plus · gsi.ecm(0x1405) · ecm0 carrier, bridged"), "{en}");
+    let (lv, zh, _) = usb_link_text(&serde_json::json!({"udc_state":"not attached","pid":"0x1225","functions":[],"netdev":{"name":"ecm0","carrier":null,"operstate":null,"bridged":null,"zombie":true}})).unwrap();
+    assert_eq!(lv, "warn");
+    assert!(zh.contains("僵尸网卡"), "{zh}");
+    let (lv, zh, _) = usb_link_text(&serde_json::json!({"udc_state":null,"speed":null,"pid":null,"functions":null,"netdev":null})).unwrap();
+    assert_eq!((lv, zh.as_str()), ("warn", "读不到 UDC 状态"));
 }

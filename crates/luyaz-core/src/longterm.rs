@@ -36,6 +36,7 @@
 
 pub mod activity;
 pub mod boot;
+pub mod charges;
 pub mod energy;
 pub mod passport;
 pub mod places;

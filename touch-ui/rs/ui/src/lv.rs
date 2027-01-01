@@ -683,8 +683,64 @@ impl Obj {
     pub fn set_style_arc_rounded(self, on: bool, sel: u32) {
         unsafe { lv_obj_set_style_arc_rounded(self.0, on, sel) }
     }
+    pub fn set_style_arc_opa(self, opa: u8, sel: u32) {
+        unsafe { lv_obj_set_style_arc_opa(self.0, opa, sel) }
+    }
+    pub fn arc_get_value(self) -> i32 {
+        unsafe { lv_arc_get_value(self.0) }
+    }
     pub fn set_style_arc_color(self, rgb: u32, sel: u32) {
         unsafe { lv_obj_set_style_arc_color(self.0, color(rgb), sel) }
+    }
+    /// A gradient from the bg colour to `rgb` (top → bottom, or left → right); set once at build.
+    pub fn set_style_bg_grad(self, rgb: u32, hor: bool, sel: u32) {
+        unsafe {
+            lv_obj_set_style_bg_grad_color(self.0, color(rgb), sel);
+            lv_obj_set_style_bg_grad_dir(self.0, if hor { lv_grad_dir_t::LV_GRAD_DIR_HOR } else { lv_grad_dir_t::LV_GRAD_DIR_VER }, sel);
+        }
+    }
+    /// The gradient's two ends' opacity (a fade: `main` at the start, `grad` at the end).
+    pub fn set_style_bg_grad_opas(self, main: u8, grad: u8, sel: u32) {
+        unsafe {
+            lv_obj_set_style_bg_main_opa(self.0, main, sel);
+            lv_obj_set_style_bg_grad_opa(self.0, grad, sel);
+        }
+    }
+    /// Rotation in tenths of a degree about the object's own centre; set once at build.
+    pub fn set_style_transform_rotation(self, r: i32, sel: u32) {
+        unsafe {
+            lv_obj_set_style_transform_pivot_x(self.0, lv_pct(50), sel);
+            lv_obj_set_style_transform_pivot_y(self.0, lv_pct(50), sel);
+            lv_obj_set_style_transform_rotation(self.0, r, sel);
+        }
+    }
+    pub fn set_style_length(self, v: i32, sel: u32) {
+        unsafe { lv_obj_set_style_length(self.0, v, sel) }
+    }
+    pub fn scale(parent: Obj) -> Obj {
+        Obj(unsafe { lv_scale_create(parent.0) })
+    }
+    /// A round scale: `ticks` ticks over `deg` degrees, a major one every `major` (labels from
+    /// `text`, which must outlive the object; None = no labels).
+    pub fn scale_round(self, ticks: u32, major: u32, deg: u32, text: Option<&'static [*const std::ffi::c_char]>) {
+        unsafe {
+            lv_scale_set_mode(self.0, lv_scale_mode_t::LV_SCALE_MODE_ROUND_INNER);
+            lv_scale_set_total_tick_count(self.0, ticks);
+            lv_scale_set_major_tick_every(self.0, major);
+            lv_scale_set_range(self.0, 0, ticks as i32 - 1);
+            lv_scale_set_angle_range(self.0, deg);
+            lv_scale_set_label_show(self.0, text.is_some());
+            if let Some(t) = text {
+                lv_scale_set_text_src(self.0, t.as_ptr().cast_mut());
+            }
+        }
+    }
+    /// Whole degrees clockwise from 3 o'clock; skipped when unchanged.
+    pub fn scale_set_rotation(self, deg: i32) {
+        if unsafe { lv_scale_get_rotation(self.0) } == deg {
+            return;
+        }
+        unsafe { lv_scale_set_rotation(self.0, deg) }
     }
     /// 「#rrggbb word#」 in the text draws that word in the colour
     pub fn label_set_recolor(self, on: bool) {

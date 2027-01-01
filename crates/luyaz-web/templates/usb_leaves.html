@@ -22,5 +22,8 @@
 <!--leaf-->
 <div id="usb-port" class="nd-group{% if v.port_stale %} nd-stale{% endif %}">{% for r in v.port %}{% call row(r) %}{% endcall %}{% endfor %}</div>
 <!--leaf-->
+<div id="usb-link"><div class="nd-group{% if v.link_stale %} nd-stale{% endif %}">{% for r in v.link %}{% call row(r) %}{% endcall %}{% endfor %}</div>
+{% if let Some(n) = v.link_note %}<div class="mt-2 px-1"><span class="nd-aux">{{ n }}</span></div>{% endif %}</div>
+<!--leaf-->
 <div id="usb-chg"><div class="nd-group{% if v.chg_stale %} nd-stale{% endif %}">{% for r in v.chg %}{% call row(r) %}{% endcall %}{% endfor %}</div>
 {% if let Some(e) = v.chg_err %}<div class="mt-2 flex flex-wrap items-center gap-3 px-1" role="alert"><span class="nd-aux">{{ e }}</span><button type="button" class="nd-btn nd-btn--secondary nd-btn--sm" data-on:click="@post('/usb/refresh')">{{ v.l.pick("Retry", "重试") }}</button></div>{% endif %}</div>

@@ -8,7 +8,9 @@ use super::alerts::Alerts;
 use super::battery::{Ask, BatteryEst, ChargeCtl, CHARGE_PATH};
 use super::landing::Landing;
 use super::usage::Usage;
+use super::adblock::{self, AdPoll, AdView};
 use super::latency::DirectLat;
+use super::away::Away;
 use super::today::Today;
 use super::versions::Versions;
 use super::chill::Chill;
@@ -53,7 +55,12 @@ pub struct Live {
     landing: Cached<Landing>,
     direct_lat: Cached<DirectLat>,
     today: Cached<Today>,
+    away: Cached<Away>,
     usage: Cached<Usage>,
+    ab: Cached<AdPoll>,
+    /// 去广告's write out, and whether the last one failed
+    ab_put: Option<Task<super::core_api::Reply>>,
+    ab_failed: bool,
     chill: Cached<Chill>,
     aux: Option<Task<(i32, i32, i32)>>,
     /// 重新读取卡槽: the one request out
@@ -89,7 +96,11 @@ impl Live {
             landing: Cached::new(Landing::default()),
             direct_lat: Cached::new(DirectLat::default()),
             today: Cached::new(Today::default()),
+            away: Cached::new(Away::default()),
             usage: Cached::new(Usage::default()),
+            ab: Cached::new(AdPoll::default()),
+            ab_put: None,
+            ab_failed: false,
             chill: Cached::new(Chill::default()),
             aux: None,
             reread: None,
@@ -227,6 +238,7 @@ impl Live {
             landing: self.landing.get().cloned(),
             direct_lat: self.direct_lat.get().cloned(),
             today: self.today.get().cloned(),
+            away: self.away.get().cloned(),
             lost: self.lost.get().cloned(),
             usage_days: self.usage.get().to_vec(),
 
@@ -282,6 +294,25 @@ fn oper_up(ifname: &str) -> i32 {
     std::fs::read_to_string(format!("/sys/class/net/{ifname}/operstate")).is_ok_and(|s| s.starts_with("up")) as i32
 }
 
+impl Live {
+    /// 去广告's write came back: its reply carries the state read back. true = repaint.
+    fn adblock_step(&mut self) -> bool {
+        let Some(task) = &self.ab_put else { return false };
+        let (code, body) = match task.take() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(_) => (0, None),
+        };
+        self.ab_put = None;
+        self.ab_failed = code != 200;
+        if let Some(i) = body.and_then(|b| adblock::parse(&b)) {
+            // DerefMut: an older read still out is dropped
+            self.ab.info = Some(i);
+        }
+        true
+    }
+}
+
 impl Source for Live {
     fn pump(&mut self, now_ms: u32) -> bool {
         Live::pump(self, now_ms)
@@ -294,6 +325,10 @@ impl Source for Live {
         let mut p = Polled::default();
         let a = a.clone();
         self.core.set_pace(a.panel_lit);
+        p.adblock = self.adblock_step();
+        let mut ag = self.agent.clone();
+        let (page, sys) = (a.adblock, a.sys);
+        p.adblock |= self.ab.poll(move |s| s.poll(&mut ag, page, sys) as u32) != 0;
         let mut ag = self.agent.clone();
         let (home, lit) = (a.home, a.lit);
         p.scenario = self.scenario.poll(move |s| s.poll(&mut ag, home, lit) as u32) != 0;
@@ -358,6 +393,12 @@ impl Source for Live {
         p.direct_lat = self.direct_lat.poll(move |s| s.poll(&mut ag, active) as u32) != 0;
         let mut ag = self.agent.clone();
         p.today = self.today.poll(move |s| s.poll(&mut ag, active) as u32) != 0;
+        // the lock's 「离开」 line: only while a lock that was dark long enough is lit
+        if a.away.since != 0 {
+            let mut ag = self.agent.clone();
+            let ask = a.away;
+            p.away = self.away.poll(move |s| s.poll(&mut ag, ask) as u32) != 0;
+        }
         // 流量 (tapped from Home's 今日): only while the page is up
         let mut ag = self.agent.clone();
         let active = a.usage;
@@ -512,6 +553,18 @@ impl Source for Live {
             }
         }
         true
+    }
+    fn adblock(&self) -> AdView<'_> {
+        AdView { info: self.ab.info.as_ref(), read: self.ab.read, busy: self.ab_put.is_some(), failed: self.ab_failed }
+    }
+    fn adblock_ask(&mut self, body: &'static str) -> bool {
+        if self.ab_put.is_some() {
+            return false;
+        }
+        let mut api = self.agent.clone();
+        self.ab_put = Task::start_own(move || api.api_ms("PUT", adblock::PATH, Some(body), adblock::RESP_MAX, adblock::PUT_MS));
+        self.ab_failed = false;
+        self.ab_put.is_some()
     }
     fn charge_dismiss(&mut self) {
         self.charge.dismiss();

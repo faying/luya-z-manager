@@ -117,6 +117,11 @@ impl Ui {
         self.src.power_last_resort();
     }
 
+    /// 「正在关机…」 back over the ring lock that just went up.
+    pub(super) fn power_cover_front(&self) {
+        self.pw.cover.move_foreground();
+    }
+
     /// Killed by the shutdown we started: the main loop leaves the panel dark on the way out.
     pub fn powering_down(&self) -> bool {
         self.pw.going >= 0
@@ -140,6 +145,8 @@ impl Ui {
                 self.pw.quick_off = false;
                 self.pw.going = -1;
                 self.pw.cover.add_flag(lv::LV_OBJ_FLAG_HIDDEN);
+                // the owner brought it back from standby: no ring to turn first
+                self.rl_clear();
                 self.src.bl_on();
                 self.sync();
                 self.tgate.woke(now as i64);
@@ -182,6 +189,7 @@ impl Ui {
             lv::trigger_activity();
         }
         self.power_menu_tick(lv::tick_get());
+        self.rl_tick();
         if self.pw.going >= 0 {
             return; // shutting down: keep 「正在关机…」 lit
         }
@@ -229,8 +237,9 @@ impl Ui {
                     self.sync();
                     self.auto_slept = true;
                 }
-            } else if self.auto_slept {
-                // activity with the screen dark: only the key gets here
+            } else if self.auto_slept && !self.rl.locked {
+                // activity with the screen dark: only the key gets here (the key's own path
+                // lights a locked screen; a lock that timed out stays dark)
                 self.src.bl_on();
                 self.sync();
                 self.tgate.woke(lv::tick_get() as i64);

@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block head %}<link rel="stylesheet" href="{{ crate::assets::url("dev.css") }}">{% endblock %}
+{% block main %}
+<h1 class="nd-title mb-4 mt-2">{{ shell.title() }}</h1>
+<p class="nd-body mb-4 ab-desc">{{ l.pick("Block ads and trackers for every device on this network, at the router's DNS.", "在路由器的 DNS 上拦广告和追踪，对这个网络里的所有设备生效。") }}</p>
+<div class="ab-col">
+{{ self.leaf("ab-status")|safe }}
+{{ self.leaf("ab-ctl")|safe }}
+{{ op|safe }}
+{{ self.leaf("ab-facts")|safe }}
+<section aria-labelledby="ab-allow-t"><h2 id="ab-allow-t" class="nd-group-title">{{ l.pick("Allow-list", "白名单") }}</h2>
+<div class="nd-group ab-form" data-signals__ifmissing="{{ sigs }}">
+<p class="nd-aux">{{ l.pick("Work sign-in and VPN, Apple sign-in and push, Microsoft sign-in and Tailscale are always allowed. Add your own domains here, one per line; their subdomains are allowed too.", "公司登录和 VPN、Apple 登录和推送、微软登录、Tailscale 本来就放行。要另外放行的域名写在这里，一行一个，子域名一起放行。") }}</p>
+<textarea class="nd-field nd-mono ab-allow" rows="5" autocomplete="off" autocapitalize="off" spellcheck="false" aria-labelledby="ab-allow-t" placeholder="example.com" data-bind="al"></textarea>
+<div><button type="button" class="nd-btn nd-btn--secondary" data-on:click="@post('/router/adblock/ask?do=allow')">{{ l.pick("Save the allow-list", "保存白名单") }}</button></div>
+</div></section>
+<section aria-labelledby="ab-limit-t"><h2 id="ab-limit-t" class="nd-group-title">{{ l.pick("What it cannot block", "拦不到的情况") }}</h2>
+<div class="nd-group ab-form"><ul class="ab-limits">
+<li>{{ l.pick("Encrypted DNS: iCloud Private Relay, Android or browser private DNS, an app's own DoH.", "加密 DNS：iCloud 私密中继、Android 或浏览器的私人 DNS、应用自带的 DoH。") }}</li>
+<li>{{ l.pick("Ads served from the same domain as the content (video pre-rolls on YouTube, Bilibili and the like).", "和内容同一个域名的广告（YouTube、B 站等的贴片）。") }}</li>
+<li>{{ l.pick("A device that sends DNS over IPv6 to a server of its own choice.", "用 IPv6 把 DNS 发给自己指定服务器的设备。") }}</li>
+</ul></div></section>
+</div>
+{% endblock %}

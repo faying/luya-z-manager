@@ -850,7 +850,7 @@ pub fn confirm(act: &Act, a: Option<&Apn>, save: Option<&Save>, l: Lang) -> Resu
                 (Some(_), Lang::En) => (format!("Save changes to “{}”?", s.name), if s.redials {
                     format!("The data connection re-dials with APN {}. If the carrier doesn't accept it, mobile data stops.", s.apn)
                 } else if s.picks {
-                    format!("The saved profile changes and becomes the active manual profile. APN Mode is Auto, so it is used once you switch to Manual.")
+                    "The saved profile changes and becomes the active manual profile. APN Mode is Auto, so it is used once you switch to Manual.".to_string()
                 } else {
                     "The saved profile changes. It isn't in use, so the data connection is not affected.".into()
                 }),

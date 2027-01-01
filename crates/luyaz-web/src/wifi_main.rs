@@ -792,8 +792,8 @@ pub fn what(c: &Change, l: Lang) -> String {
             l.pick("Wi-Fi comes on.", "Wi-Fi 打开。").into()
         });
     }
-    for i in 0..2 {
-        let (b, x) = (c.titles[i], SUFFIX[i]);
+    for (i, &x) in SUFFIX.iter().enumerate() {
+        let b = c.titles[i];
         let f = &d.b[i];
         if c.has(&format!("radio{}_disabled", &x[..1])) {
             lines.push(match (l, f.radio) {

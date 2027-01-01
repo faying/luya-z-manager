@@ -37,6 +37,9 @@ pub struct Sms {
     num: [Obj; SMS_MAX_ROWS],
     date: [Obj; SMS_MAX_ROWS],
     body: [Obj; SMS_MAX_ROWS],
+    /// 「验证码」 and the digits, on a row whose message has one
+    code: [(Obj, Obj); SMS_MAX_ROWS],
+    has_code: [bool; SMS_MAX_ROWS],
     dot: [Obj; SMS_MAX_ROWS],
     pub row_id: [i64; SMS_MAX_ROWS],
     // 短信详情
@@ -207,6 +210,12 @@ impl Ui {
             s.body[i] = kit::label_w(c, f.cj13, th.t2, 20, 31, CARD_W - 20 - PAD, true, "");
             s.body[i].set_height(2 * f.cj13.line_height());
             s.body[i].set_long_mode(lv::LV_LABEL_LONG_MODE_DOTS);
+            let word = kit::label(c, f.cj12, th.t3, 20, 32, tr("验证码"));
+            let digits = kit::label(c, f.cj22b, th.acc_t, 66, 26, "");
+            s.code[i] = (word, digits);
+            s.has_code[i] = false;
+            kit::show(word, false);
+            kit::show(digits, false);
             kit::show(c, false);
         }
         s.smsd_id = -1;
@@ -462,6 +471,20 @@ impl Ui {
             self.set(date, &it.date);
             // only two lines show: cut on a UTF-8 boundary (the label adds the "…")
             self.set(body, utf8_prefix(&it.text, 150));
+            // a code takes the first of the two lines; the text keeps the second
+            let (word, digits) = self.sms.code[i];
+            let has = !it.code.is_empty();
+            if self.sms.has_code[i] != has {
+                self.sms.has_code[i] = has;
+                let lh = uf().cj13.line_height();
+                body.set_y(if has { 52 } else { 31 });
+                body.set_height(if has { lh } else { 2 * lh });
+                kit::show(word, has);
+                kit::show(digits, has);
+            }
+            if has {
+                self.set(digits, &it.code);
+            }
             kit::show(dot, it.unread != 0);
             kit::bg(row, if self.sms_delete_armed(i) { th.wash_b } else { th.card });
         }

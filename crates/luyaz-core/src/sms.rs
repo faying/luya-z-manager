@@ -165,6 +165,18 @@ fn open_envelope(key: Option<&[u8; 32]>, value: &str) -> Result<Option<String>, 
     Ok(Some(String::from_utf8_lossy(&plain).into_owned()))
 }
 
+/// Looks like a vendor envelope (what [`open_envelope`] would try to open): not plain hex, long
+/// enough, base64 of more than the header. A value that is one and reaches a reader unopened is
+/// ciphertext the reader cannot use.
+pub(crate) fn looks_sealed(value: &str) -> bool {
+    let plain_hex = value.len().is_multiple_of(2) && value.chars().all(|c| c.is_ascii_hexdigit());
+    value.len() >= 40
+        && !plain_hex
+        && STANDARD
+            .decode(value)
+            .is_ok_and(|raw| raw.len() > HEADER_LEN)
+}
+
 /// Decode UCS-2/UTF-16BE given as hex text. Non-hex characters are ignored and
 /// a trailing partial code unit is dropped.
 fn utf16be_hex(value: &str) -> String {
@@ -238,12 +250,10 @@ pub async fn normalize_lists(replies: &[Value]) -> Vec<crate::contract::SmsItem>
         }
         let raw_number = str_field(row, "num", "number");
         let raw_text = str_field(row, "text", "content");
-        // An envelope we cannot open (or authenticate) drops the row.
-        let (Ok(opened_number), Ok(opened_text)) =
-            (decrypt(raw_number).await, decrypt(raw_text).await)
-        else {
-            continue;
-        };
+        // An envelope we cannot open (or authenticate) keeps its raw value, as `plain_item` does
+        // on the main path: the row is not dropped (1214-S4).
+        let opened_number = decrypt(raw_number).await.unwrap_or(None);
+        let opened_text = decrypt(raw_text).await.unwrap_or(None);
         // Plain numbers are digits already; only decrypted ones are UCS-2 hex.
         let num = match opened_number {
             Some(hex) => utf16be_hex(&hex),
@@ -252,8 +262,14 @@ pub async fn normalize_lists(replies: &[Value]) -> Vec<crate::contract::SmsItem>
         let text = crate::lz::mask_plain(luyaz_sms_forward::readable_sms(utf16be_hex(
             opened_text.as_deref().unwrap_or(raw_text),
         )));
-        let unread = row.get("tag").and_then(loose_i64) == Some(1);
+        let tag = row.get("tag").and_then(loose_i64);
+        let unread = tag == Some(1);
+        // received ones only (0 read, 1 unread): not what we sent, not drafts
+        let code = matches!(tag, Some(0 | 1))
+            .then(|| luyaz_sms_code::code_of(&text))
+            .flatten();
         result.push(crate::contract::SmsItem {
+            code,
             id,
             num,
             date: sms_date(row.get("date").and_then(Value::as_str).unwrap_or("")),
@@ -262,6 +278,67 @@ pub async fn normalize_lists(replies: &[Value]) -> Vec<crate::contract::SmsItem>
         });
     }
     result
+}
+
+/// How long a code stays in `latest_code` after the message reached the device.
+pub const CODE_FRESH_SECS: i64 = 600;
+/// A message stamped a little ahead of the device clock (SMSC and NITZ disagree) still counts.
+const CODE_AHEAD_SECS: i64 = 120;
+
+/// The message's own time on the device clock. The vendor date is wall time in the zone of its
+/// 7th field (quarter hours, `+32` = UTC+8: the sender side's, not the device's); without one it
+/// is taken as the device's zone.
+fn stamped_at(date: &str, utc_offset: i64) -> Option<i64> {
+    let wall = crate::sms_outbox::row_wall(date)?;
+    let zone = date
+        .split(',')
+        .nth(6)
+        .and_then(|z| z.trim().parse::<i64>().ok())
+        .filter(|q| (-48..=56).contains(q))
+        .map_or(utc_offset, |q| q * 900);
+    Some(wall - zone + utc_offset)
+}
+
+/// The newest code that reached the device in the last [`CODE_FRESH_SECS`]. `items` are
+/// [`normalize_lists`] of `replies` (which still have the full vendor dates). `arrived` is when
+/// core took the message in while watching (the SMS journal); without it, the message's own time.
+/// `now` and the result are on the device clock.
+pub fn latest_code(
+    items: &[crate::contract::SmsItem],
+    replies: &[Value],
+    now: i64,
+    utc_offset: i64,
+    arrived: impl Fn(u64, &str) -> Option<i64>,
+) -> Option<crate::contract::LatestCode> {
+    let dates: std::collections::HashMap<i64, &str> = replies
+        .iter()
+        .flat_map(|r| {
+            r.get("list")
+                .or_else(|| r.get("messages"))
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice)
+        })
+        .filter_map(|row| Some((loose_i64(row.get("id")?)?, row.get("date")?.as_str()?)))
+        .collect();
+    items
+        .iter()
+        .filter_map(|m| {
+            let code = m.code.as_ref()?;
+            let date = dates.get(&m.id)?;
+            let at = u64::try_from(m.id)
+                .ok()
+                .and_then(|id| arrived(id, date))
+                .or_else(|| stamped_at(date, utc_offset))?;
+            (-CODE_AHEAD_SECS..=CODE_FRESH_SECS)
+                .contains(&(now - at))
+                .then_some((at, m.id, code, &m.num))
+        })
+        .max_by_key(|(at, id, ..)| (*at, *id))
+        .map(|(at, _, code, from)| crate::contract::LatestCode {
+            at,
+            code: code.clone(),
+            from: from.clone(),
+        })
 }
 
 /// `sms.list_after` 每页条数（`data_per_page`）。等于 `limit` 上限，也是真机上一直用的页大小。
@@ -381,6 +458,20 @@ fn plain_item(key: Option<&[u8; 32]>, item: Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// The session key, if one is registered.
+pub(crate) async fn session_key() -> Option<[u8; 32]> {
+    *SESSION_KEY.lock().await
+}
+
+/// A number as the firmware lists it: plain digits stay, a sealed one is opened (UCS-2 hex →
+/// text); one that cannot be opened is returned as it came (it then matches nothing).
+pub(crate) fn plain_number(key: Option<&[u8; 32]>, raw: &str) -> String {
+    match open_envelope(key, raw) {
+        Ok(Some(hex)) => utf16be_hex(&hex),
+        _ => raw.to_string(),
+    }
 }
 
 /// `/control` 的 `sms.list_after {after_id, limit}`（R16）：在控制任务里（执行者上）连着调完。
@@ -622,7 +713,11 @@ async fn send_host(number: &str, message: &str, sms_time: &str) -> Result<Value,
     let call = |method: &'static str, args: Value| async move {
         crate::executor::call("zwrt_wms", method, &args).await
     };
-    match send_host_via(call, number, message, sms_time).await {
+    let out = send_host_via(call, number, message, sms_time).await;
+    // sent or failed, the firmware left a row of ours (tag 2 / 3) in its store: take it out
+    // again (1214-S2). One list read when there is nothing to find.
+    crate::sms_outbox::after_send(number).await;
+    match out {
         Ok(v) => Ok(v),
         Err(HostFail::Refused(e)) => Err(e),
         Err(HostFail::Unknown(why)) => {
@@ -956,6 +1051,25 @@ mod tests {
         assert_eq!(out[0].text, "测试");
     }
 
+    /// 1214-S4: a row whose envelope cannot be opened (no session key, or it does not authenticate)
+    /// is kept with its raw value, as `plain_item` does, not dropped.
+    #[tokio::test]
+    async fn keeps_a_row_it_cannot_decrypt() {
+        let other = [3_u8; 32];
+        let sealed = encrypt(&other, "6D4B8BD5").unwrap();
+        assert!(looks_sealed(&sealed));
+        assert!(!looks_sealed("6D4B8BD5"));
+        assert!(!looks_sealed("10086"));
+        let row = json!({"id": 21, "num": "10086", "date": "26,08,27,04,00,00,+,0",
+                         "tag": 1, "text": sealed.clone()});
+        let plain = json!({"id": 22, "num": "10010", "date": "26,08,27,04,00,00,+,0",
+                           "tag": 1, "text": "6D4B8BD5"});
+        let out = normalize_lists(&[json!({ "list": [row, plain] })]).await;
+        assert_eq!(out.iter().map(|m| m.id).collect::<Vec<_>>(), vec![21, 22]);
+        assert_eq!(out[1].text, "测试");
+        assert_eq!(out[0].num, "10086");
+    }
+
     /// 假的 `zte_libwms_get_sms_data`：照固件的规矩，只接受 `order by id desc`，按 page/data_per_page 切页。
     fn fake_wms(nv: &[u64], sim: &[u64], args: &Value) -> Result<Value, String> {
         if args["order_by"] != "order by id desc" {
@@ -1142,5 +1256,87 @@ mod tests {
             block_data(&json!({}), &json!({}), &json!({"messages":[]})),
             json!({"unread":0,"max_id":0,"count":0})
         );
+    }
+
+    const NOW: i64 = 1_797_818_400; // 2026-12-21 02:00:00 on the device clock
+    const OFFSET: i64 = 8 * 3600;
+
+    /// A received row stamped `ago` seconds before [`NOW`], in the device's zone (UTC+8).
+    fn code_row(id: i64, ago: i64, tag: &str, text: &str) -> Value {
+        let t = NOW - ago;
+        let (h, m, s) = (t.rem_euclid(86_400) / 3600, t % 3600 / 60, t % 60);
+        let hex: String = text.encode_utf16().map(|u| format!("{u:04X}")).collect();
+        json!({"id": id, "number": "10086", "tag": tag, "content": hex,
+               "date": format!("26,12,21,{h:02},{m:02},{s:02},+32")})
+    }
+
+    async fn latest(rows: &[Value]) -> Option<crate::contract::LatestCode> {
+        let replies = [json!({"messages": rows})];
+        let items = normalize_lists(&replies).await;
+        latest_code(&items, &replies, NOW, OFFSET, |_, _| None)
+    }
+
+    #[tokio::test]
+    async fn the_latest_code_lasts_ten_minutes() {
+        let at = |ago| [code_row(1, ago, "1", "验证码 482913")];
+        let c = latest(&at(600)).await.unwrap();
+        assert_eq!(
+            (c.code.as_str(), c.from.as_str(), c.at),
+            ("482913", "10086", NOW - 600)
+        );
+        assert_eq!(latest(&at(601)).await, None);
+        // a little ahead of the device clock counts, far ahead does not
+        assert!(latest(&at(-120)).await.is_some());
+        assert_eq!(latest(&at(-121)).await, None);
+    }
+
+    #[tokio::test]
+    async fn sent_messages_and_drafts_have_no_code() {
+        for tag in ["2", "3", "4"] {
+            let rows = [code_row(1, 5, tag, "验证码 482913")];
+            assert_eq!(
+                normalize_lists(&[json!({"messages": rows})]).await[0].code,
+                None
+            );
+            assert_eq!(latest(&rows).await, None);
+        }
+        // read or unread both count
+        assert!(
+            latest(&[code_row(1, 5, "0", "验证码 482913")])
+                .await
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_newest_code_wins_and_messages_without_one_are_skipped() {
+        let rows = [
+            code_row(3, 10, "1", "hello 1234"),
+            code_row(2, 300, "1", "code 2222"),
+            code_row(1, 60, "0", "code 1111"),
+        ];
+        assert_eq!(latest(&rows).await.unwrap().code, "1111");
+        assert_eq!(latest(&[code_row(1, 10, "1", "你好")]).await, None);
+        assert_eq!(latest(&[]).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_time_it_arrived_beats_the_message_stamp() {
+        let replies = [json!({"messages": [code_row(7, 3000, "1", "验证码 482913")]})];
+        let items = normalize_lists(&replies).await;
+        let c = latest_code(&items, &replies, NOW, OFFSET, |id, date| {
+            (id == 7 && date.ends_with("+32")).then_some(NOW - 30)
+        });
+        assert_eq!(c.unwrap().at, NOW - 30);
+    }
+
+    #[test]
+    fn the_stamp_is_read_in_its_own_zone() {
+        // a UTC+8 sender, a device in UTC-6: 10:00:00+08:00 is 20:00 the day before, device wall
+        let wall = crate::sms_outbox::row_wall("26,12,20,20,00,00").unwrap();
+        assert_eq!(stamped_at("26,12,21,10,00,00,+32", -6 * 3600), Some(wall));
+        // no zone: the device's own
+        assert_eq!(stamped_at("26,12,20,20,00,00", -6 * 3600), Some(wall));
+        assert_eq!(stamped_at("not a date", 0), None);
     }
 }

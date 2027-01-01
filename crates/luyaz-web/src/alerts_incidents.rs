@@ -20,6 +20,8 @@ pub const CLOSED_SHOWN: usize = 50;
 /// instead of "reading…" (DESIGN §5 DR12: open details are not overwritten by a refresh).
 const KEEP_DETAIL: Duration = Duration::from_secs(600);
 
+// the type is used only here; an alias would only move it.
+#[allow(clippy::type_complexity)]
 fn details() -> &'static Mutex<HashMap<(String, &'static str), (Instant, String)>> {
     static D: std::sync::OnceLock<Mutex<HashMap<(String, &'static str), (Instant, String)>>> =
         std::sync::OnceLock::new();

@@ -78,6 +78,7 @@ pub struct Sys {
     bright_v: Obj,
     off_seg: Seg,
     ap_seg: Seg,
+    ring_sw: Obj,
     cpu: Obj,
     mem: Obj,
     up: Obj,
@@ -165,6 +166,12 @@ unsafe extern "C" fn bright_save_cb(e: *mut sys::lv_event_t) {
         u.conf.bright = v;
         u.conf.save();
     });
+}
+
+unsafe extern "C" fn ring_lock_cb(e: *mut sys::lv_event_t) {
+    // SAFETY: LVGL's event
+    let on = unsafe { lv::event_target(e) }.has_state(lv::LV_STATE_CHECKED);
+    super::with(|u| u.ring_lock_pick(on));
 }
 
 unsafe extern "C" fn offsel_cb(e: *mut sys::lv_event_t) {
@@ -444,6 +451,15 @@ impl Ui {
         self.conf.save();
     }
 
+    /// 转环解锁 on or off: takes effect at once and is kept in ui.conf.
+    fn ring_lock_pick(&mut self, on: bool) {
+        self.rl_set_enabled(on);
+        if self.conf.ring_lock != on {
+            self.conf.ring_lock = on;
+            self.conf.save();
+        }
+    }
+
     /// What the brightness row shows: the slider's value and its percentage text (--brightcheck).
     pub fn bright_probe(&self) -> (i32, String) {
         (self.sys.bright.slider_value(), String::from_utf8_lossy(&self.sys.bright_v.text()).into_owned())
@@ -478,7 +494,7 @@ impl Ui {
 
         kit::section(sc, y, tr("屏幕"));
         y += 20;
-        let card = kit::card(sc, MARGIN, y, CARD_W, 60 + 120);
+        let card = kit::card(sc, MARGIN, y, CARD_W, 60 + 160);
         // 语言 / Language: each in its own language (whoever switched by mistake finds the way
         // back)
         kit::label(card, f.cj14, th.t2, PAD, 11, "语言 / Language");
@@ -488,7 +504,7 @@ impl Ui {
         self.sys.lang_note = kit::label_w(card, f.cj12, th.t3, PAD, 39, CARD_W - 2 * PAD, false, lang_note());
         kit::sep(card, 60);
         // the rows below keep their offsets
-        let c = kit::bx(card, 0, 60, CARD_W, 120, th.card, 0);
+        let c = kit::bx(card, 0, 60, CARD_W, 160, th.card, 0);
         c.set_style_bg_opa(lv::OPA_TRANSP, 0);
         kit::label(c, f.cj14, th.t2, PAD, 11, tr("亮度"));
         // "Brightness" is wider than 亮度: in English the slider starts later, same right end
@@ -508,10 +524,15 @@ impl Ui {
         kit::sep(c, 80);
         kit::label(c, f.cj14, th.t2, PAD, 91, tr("外观"));
         self.sys.ap_seg = kit::seg(c, 116, 85, 170, &ap_lbl, Some(appearance_btn_cb));
+        // 转环解锁: a screen back from dark shows the ring first (ringlock.rs)
+        kit::sep(c, 120);
+        kit::label(c, f.cj14, th.t2, PAD, 131, tr("转环解锁"));
+        self.sys.ring_sw = kit::toggle(c, CARD_W - PAD, 127, Some(ring_lock_cb), 0);
+        kit::toggle_set(self.sys.ring_sw, self.conf.ring_lock);
         let sel = AUTOOFF_CHOICES.iter().rposition(|&ms| ms == self.autooff_ms).unwrap_or(0);
         kit::seg_set(&mut self.sys.off_seg, sel as i32);
         self.appearance_ui_sync();
-        y += 60 + 120 + 10;
+        y += 60 + 160 + 10;
 
         kit::section(sc, y, tr("插入手机等设备时"));
         y += 20;
@@ -530,6 +551,9 @@ impl Ui {
         }
         self.tile_sub[Sub::Battery as usize] = v;
         y += h + 10;
+        let c = kit::card(sc, MARGIN, y, CARD_W, ROW_H);
+        self.tile_sub[Sub::Adblock as usize] = kit::row_nav(c, 0, tr("去广告"), true, Some(super::tile_click_cb), Sub::Adblock as usize);
+        y += ROW_H + 10;
 
         kit::section(sc, y, tr("负载"));
         y += 20;
@@ -704,6 +728,7 @@ impl Ui {
         let g = battery::glance(d.charge.as_ref(), m.charge_write.as_ref(), d.charger_in, d.chg_volt_uv);
         let entry = battery::entry_line(&g, d.populated != 0, d.batt_pct, d.dps_mode);
         self.set(self.tile_sub[Sub::Battery as usize], entry);
+        self.adblock_entry_paint();
         self.set(s.cpu, cf!(tr("占用 %ld%% · %ld°C"), d.cpu_pct, d.soc_temp));
         self.set(s.mem, cf!("%ld%% · %ldM / %ldM", d.mem_pct, (d.mem_size - d.mem_free) / 1048576, d.mem_size / 1048576));
         let up = d.uptime_s;

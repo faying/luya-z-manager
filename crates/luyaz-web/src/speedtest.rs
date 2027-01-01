@@ -618,14 +618,13 @@ impl Poll {
         if self
             .net_at
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+            && let Ok(n) = crate::agent::get(app, &self.who, "/api/netinfo?lite=1").await
         {
-            if let Ok(n) = crate::agent::get(app, &self.who, "/api/netinfo?lite=1").await {
-                self.got.net = Some((
-                    n["roaming"].as_bool() == Some(true),
-                    n["chill_running"].as_bool() == Some(true),
-                ));
-                self.net_at = Some(Instant::now());
-            }
+            self.got.net = Some((
+                n["roaming"].as_bool() == Some(true),
+                n["chill_running"].as_bool() == Some(true),
+            ));
+            self.net_at = Some(Instant::now());
         }
     }
 

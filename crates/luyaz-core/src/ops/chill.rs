@@ -28,6 +28,8 @@ pub const EXIT: &str = "chill.exit";
 const PROFILE_FILE: &str = "/data/chill/profile";
 /// mihomo 的本机混合入口（`template.yaml` 的 `127.0.0.1:7894`）。
 pub const MIXED: &str = "http://127.0.0.1:7894";
+/// 本机 AI 入口（`template.yaml` 的 `netinfo-ai` 7895，直接交给「🤖 AI」，不过规则）。
+pub const MIXED_AI: &str = "http://127.0.0.1:7895";
 
 /// 一次只跑一个 CHILL 工作（`chill.sh start|stop|profile|reload`）：兼容层的 `ChillJobs` 和这里共用。
 pub fn slot() -> Arc<AtomicBool> {
@@ -115,18 +117,18 @@ pub enum Probe {
     Unknown,
 }
 
-fn mihomo() -> String {
+pub(super) fn mihomo() -> String {
     std::env::var("LUYAZ_MIHOMO_API").unwrap_or_else(|_| "http://127.0.0.1:9999".into())
 }
 
-fn secret() -> String {
+pub(super) fn secret() -> String {
     ch::env_var(
         &std::fs::read_to_string(ch::CHILL_ENV).unwrap_or_default(),
         "CHILL_SECRET",
     )
 }
 
-fn client(timeout: Duration) -> Result<reqwest::Client, String> {
+pub(super) fn client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .no_proxy()
         .timeout(timeout)
@@ -134,7 +136,7 @@ fn client(timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
-fn auth(r: reqwest::RequestBuilder, secret: &str) -> reqwest::RequestBuilder {
+pub(super) fn auth(r: reqwest::RequestBuilder, secret: &str) -> reqwest::RequestBuilder {
     if secret.is_empty() {
         r
     } else {
@@ -168,13 +170,22 @@ pub async fn probe() -> Probe {
 /// 11-13: twice a single 5 s miss, ten minutes apart, opened an incident while the owner's traffic
 /// through CHILL went on. Only a miss costs the extra requests.
 pub async fn probe_confirmed() -> Probe {
-    let mut p = probe_at(ch::PROBE_URL, 8).await;
+    probe_confirmed_via(MIXED).await
+}
+
+/// [`probe_confirmed`] through the AI entry (7895 → 🤖 AI), 1217-H2: same budget, same three tries.
+pub async fn probe_ai_confirmed() -> Probe {
+    probe_confirmed_via(MIXED_AI).await
+}
+
+async fn probe_confirmed_via(entry: &str) -> Probe {
+    let mut p = probe_via(entry, ch::PROBE_URL, 8).await;
     for url in [ch::PROBE_URL_ALT, ch::PROBE_URL] {
         if p != Probe::Down {
             break;
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
-        p = probe_at(url, 8).await;
+        p = probe_via(entry, url, 8).await;
     }
     p
 }
@@ -300,18 +311,23 @@ fn unix_of(t: &str) -> Option<i64> {
 }
 
 async fn probe_at(url: &str, secs: u64) -> Probe {
+    probe_via(MIXED, url, secs).await
+}
+
+async fn probe_via(entry_url: &str, url: &str, secs: u64) -> Probe {
     if get_json("/version").await.is_err() {
         return Probe::Unknown;
     }
+    let addr = entry_url.trim_start_matches("http://");
     let entry = tokio::time::timeout(
         Duration::from_secs(2),
-        tokio::net::TcpStream::connect("127.0.0.1:7894"),
+        tokio::net::TcpStream::connect(addr),
     )
     .await;
     if !matches!(entry, Ok(Ok(_))) {
         return Probe::Unknown;
     }
-    let Ok(proxy) = reqwest::Proxy::all(MIXED) else {
+    let Ok(proxy) = reqwest::Proxy::all(entry_url) else {
         return Probe::Unknown;
     };
     let Ok(cl) = reqwest::Client::builder()
@@ -461,7 +477,7 @@ pub async fn write_exit(want: &str) -> Result<Value, String> {
     let cl = client(Duration::from_secs(3))?;
     let secret = secret();
     if let Some(r) = &plan.remember {
-        let _ = std::fs::write(ch::LAST_MAIN, r);
+        let _ = crate::api::ops::atomic_write(std::path::Path::new(ch::LAST_MAIN), r.as_bytes());
     }
     if let Some(m) = &plan.member {
         put_member(&cl, &secret, m).await?;
@@ -476,7 +492,10 @@ pub async fn write_exit(want: &str) -> Result<Value, String> {
         .await;
     let err = match mode {
         Ok(r) if r.status().as_u16() < 400 => {
-            let _ = std::fs::write(ch::CHILL_MODE_FILE, format!("{}\n", plan.mode));
+            let _ = crate::api::ops::atomic_write(
+                std::path::Path::new(ch::CHILL_MODE_FILE),
+                format!("{}\n", plan.mode).as_bytes(),
+            );
             mode_sync_soon();
             // 和兼容层一样：在国外改了出口，回国由情景改回代理
             crate::api::ops::note_exit_abroad(

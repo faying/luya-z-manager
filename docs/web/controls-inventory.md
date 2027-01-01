@@ -455,6 +455,15 @@
 
 ---
 
+## /router/adblock 去广告（2026-12-21 新增，现行）
+
+| 控件 | 接口 | 读回 | 确认 |
+|---|---|---|---|
+| 开启去广告 / 关闭去广告 | PUT `/api/adblock` `{action: on\|off}` | 回应里的 `data.on` | 页内确认；经 Tailscale 时弹窗（DNS 重启） |
+| 保存白名单 | PUT `/api/adblock/allow` `{domains}` | 回应里的 `data.allow` | 同上 |
+| 暂停 10 分钟 / 1 小时 / 到明早、现在恢复 | PUT `/api/adblock` `{action: pause\|resume}` | `data.state` | 直接发（暂停会自己结束，恢复一点即回） |
+| 现在更新规则表 | PUT `/api/adblock` `{action: refresh}` | 无（后台下载，`data.fetching`） | 直接发 |
+
 ## /router/dns DNS 设置
 
 #### 数据项

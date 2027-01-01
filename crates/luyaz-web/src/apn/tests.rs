@@ -166,7 +166,7 @@ fn use_for_this_sim_on_carrier_rows() {
     assert_eq!(v.auto[1].marks, vec!["本卡在用"]);
     // switching: off
     let v = hub.read(|st| view(st, Some(&ni("auto", "ctiot", None, true, "")), None, Lang::Zh));
-    assert!(v.picking && Leaves { v: &v }.render().unwrap().contains("ctiot for this SIM\" disabled") == false);
+    assert!(v.picking && !Leaves { v: &v }.render().unwrap().contains("ctiot for this SIM\" disabled"));
     assert!(Leaves { v: &v }.render().unwrap().contains("只给这张卡用 ctiot\" disabled"));
     // one carrier profile: nothing to choose
     let mut one = block(0);

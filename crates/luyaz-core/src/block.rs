@@ -134,6 +134,8 @@ pub fn phase1_blocks() -> Vec<BlockSpec> {
         BlockSpec::derived("heat", Box::new(OnChange)),
         // 充电状态和停充原因（docs/designs/touch-battery-charging-core.md）：每轮现算，变了才发
         BlockSpec::derived("charge", Box::new(OnChange)),
+        // USB 链路（1217-U3，只读 sysfs）：UDC 状态、速率、gadget pid、功能、网卡；插拔 kick 或 60 秒读一次，变了才发
+        BlockSpec::derived("usb_link", Box::new(OnChange)),
         // 5G 信道守护（docs/designs/wifi-dfs-guard.md）：信道、频宽、DFS、接手中，变了才发
         // 守护平时每 300 秒才交一次：按 400 秒算过期（max_age = 3 倍），不按每轮
         BlockSpec {

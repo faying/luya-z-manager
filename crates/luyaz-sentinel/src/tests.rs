@@ -733,6 +733,8 @@ struct Dev {
     disks: HashMap<String, Disk>,
     /// BOOTTIME s of each `restart_core`.
     core_restarts: Vec<u64>,
+    /// `tz_offset_s` answer.
+    tz: Option<i64>,
 }
 
 impl Dev {
@@ -754,6 +756,9 @@ impl Dev {
 }
 
 impl WorkerIo for Dev {
+    fn tz_offset_s(&mut self) -> Option<i64> {
+        self.tz
+    }
     fn utc_anchor(&mut self) -> Option<String> {
         self.files.get(luyaz_alerts::utc::ANCHOR_PATH).cloned()
     }
@@ -3208,4 +3213,112 @@ fn an_hours_step_after_the_window_or_from_an_older_state_stays_latched() {
         tick(&mut restarted, &mut d, 60, 0);
         assert_eq!(clock_ok(&d), "0 revoked");
     }
+}
+
+// 12-17: abroad the firmware moves time_from_utc and the wall together.
+#[test]
+fn a_step_equal_to_the_zone_change_is_trusted_once_it_holds() {
+    for (from, to, dst) in [(8, -6, false), (-6, 8, false), (-6, -5, true), (-5, -6, true)] {
+        let (mut w, mut d) = (wk(), Dev::new());
+        d.tz = Some(from * 3600);
+        d.up = 1000;
+        w.round(&mut d);
+        assert_eq!(clock_ok(&d), "1 year", "{from}->{to}");
+        d.tz = Some(to * 3600);
+        // a minute's wobble on top of the hour step is within the tolerance
+        tick(&mut w, &mut d, 60, (to - from) * 3600 + 20);
+        assert_eq!(clock_ok(&d), "0 revoked", "the step's own round");
+        tick(&mut w, &mut d, 60, 0);
+        assert_eq!(clock_ok(&d), "0 revoked");
+        tick(&mut w, &mut d, 60, 0);
+        assert_eq!(clock_ok(&d), "1 continuity", "{from}->{to} dst={dst}");
+        assert!(
+            d.logs.iter().any(|l| l.contains("time zone moved")),
+            "{:?}",
+            d.logs
+        );
+        // trusted at the new offset afterwards
+        tick(&mut w, &mut d, 60, 0);
+        assert_eq!(clock_ok(&d), "1 continuity");
+    }
+}
+
+#[test]
+fn the_wall_may_step_before_the_zone_is_seen_to_change() {
+    let (mut w, mut d) = (wk(), Dev::new());
+    d.tz = Some(8 * 3600);
+    d.up = 1000;
+    w.round(&mut d);
+    tick(&mut w, &mut d, 60, -14 * 3600);
+    assert_eq!(clock_ok(&d), "0 revoked");
+    d.tz = Some(-6 * 3600);
+    for _ in 0..2 {
+        tick(&mut w, &mut d, 60, 0);
+        assert_eq!(clock_ok(&d), "0 revoked");
+    }
+    tick(&mut w, &mut d, 60, 0);
+    assert_eq!(clock_ok(&d), "1 continuity");
+}
+
+#[test]
+fn a_step_that_does_not_match_the_zone_change_stays_latched() {
+    // zone moved 14 h, wall moved 13 h / 1 h forward / the zone did not move / is unreadable
+    for (tz_after, step) in [
+        (Some(-6 * 3600), -13 * 3600),
+        (Some(-6 * 3600), 3600),
+        (Some(8 * 3600), -14 * 3600),
+        (None, -14 * 3600),
+    ] {
+        let (mut w, mut d) = (wk(), Dev::new());
+        d.tz = Some(8 * 3600);
+        d.up = 1000;
+        w.round(&mut d);
+        d.tz = tz_after;
+        tick(&mut w, &mut d, 60, step);
+        for _ in 0..6 {
+            assert_eq!(clock_ok(&d), "0 revoked", "{tz_after:?} {step}");
+            tick(&mut w, &mut d, 60, 0);
+        }
+    }
+    // a zone change long before the step does not vouch for it
+    let (mut w, mut d) = (wk(), Dev::new());
+    d.tz = Some(8 * 3600);
+    d.up = 1000;
+    w.round(&mut d);
+    d.tz = Some(-6 * 3600);
+    tick(&mut w, &mut d, 60, 0);
+    for _ in 0..40 {
+        tick(&mut w, &mut d, 60, 0);
+    }
+    tick(&mut w, &mut d, 60, -14 * 3600);
+    for _ in 0..5 {
+        assert_eq!(clock_ok(&d), "0 revoked");
+        tick(&mut w, &mut d, 60, 0);
+    }
+}
+
+#[test]
+fn the_zone_state_survives_a_sentinel_restart() {
+    let (mut w, mut d) = (wk(), Dev::new());
+    d.tz = Some(8 * 3600);
+    d.up = 1000;
+    w.round(&mut d);
+    d.tz = Some(-6 * 3600);
+    tick(&mut w, &mut d, 60, -14 * 3600);
+    let mut r = wk();
+    r.load(&mut d);
+    tick(&mut r, &mut d, 60, 0);
+    tick(&mut r, &mut d, 60, 0);
+    assert_eq!(clock_ok(&d), "1 continuity");
+}
+
+#[test]
+fn time_from_utc_parses_to_seconds() {
+    use crate::sys::parse_tz_offset_s as p;
+    assert_eq!(p("8.00\n"), Some(28_800));
+    assert_eq!(p("-6.00"), Some(-21_600));
+    assert_eq!(p("5.50"), Some(19_800));
+    assert_eq!(p(""), None);
+    assert_eq!(p("x"), None);
+    assert_eq!(p("99"), None);
 }

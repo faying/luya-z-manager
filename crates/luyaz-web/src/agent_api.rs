@@ -211,11 +211,15 @@ pub(crate) fn source_ip(req: &Request) -> Option<IpAddr> {
 }
 
 /// The checks in order; Ok = the client's name.
+// the Err is the ready-made HTTP reply; boxing it is not worth changing the signature.
+#[allow(clippy::result_large_err)]
 fn admit(req: &Request) -> Result<String, Response> {
     admit_perm(req).map(|(n, _)| n)
 }
 
 /// [`admit`], and what the token may do.
+// the Err is the ready-made HTTP reply; boxing it is not worth changing the signature.
+#[allow(clippy::result_large_err)]
 pub(crate) fn admit_perm(req: &Request) -> Result<(String, Perm), Response> {
     let (token_file, allow_file) = files();
     let lines = parse_tokens_perm(&std::fs::read_to_string(token_file).unwrap_or_default());
@@ -378,7 +382,22 @@ pub fn shape_diagnose(d: &Value, now: i64, offset: i64) -> Value {
 }
 
 /// Whitelisted `/agent-api/power`.
-pub fn shape_power(battery: Option<&Value>, modem: Option<&Value>, psm: Option<&Value>) -> Value {
+pub fn shape_power(
+    battery: Option<&Value>,
+    modem: Option<&Value>,
+    psm: Option<&Value>,
+    charges: Option<&Value>,
+    offset: i64,
+) -> Value {
+    // one time on the charger (core longterm/charges.rs); null when none or the layer is off
+    let charge = |r: &Value| {
+        r.is_object().then(|| {
+            let mut x = pick(r, &["duration_s", "charging_s", "soc_from", "soc_to", "mah", "avg_mw", "peak_mw", "temp_max_dc", "full", "end_reason", "gaps"]);
+            x["start"] = json!(r["start"].as_i64().map(|t| iso(t, offset)));
+            x["end"] = json!(r["end"].as_i64().map(|t| iso(t, offset)));
+            x
+        })
+    };
     let b = battery.map(|b| {
         json!({
             "capacity_pct": b["capacity"], "status": b["status"],
@@ -391,6 +410,8 @@ pub fn shape_power(battery: Option<&Value>, modem: Option<&Value>, psm: Option<&
         "battery": b,
         "modem_mode": modem.map(|m| m["operate_mode"].clone()),
         "wifi_power_save": psm.map(|p| p["enabled"].clone()),
+        "current_charge": charges.and_then(|c| charge(&c["current"])),
+        "last_charge": charges.and_then(|c| charge(&c["sessions"][0])),
     })
 }
 
@@ -703,7 +724,12 @@ async fn power(State(app): State<Shared>, req: Request) -> Response {
         .await
         .ok()
         .and_then(Result::ok);
-    reply(shape_power(b.as_ref(), m.as_ref(), p.as_ref()))
+    let c = read(&app, "/battery/charges")
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let offset = utc_offset(&app).await;
+    reply(shape_power(b.as_ref(), m.as_ref(), p.as_ref(), c.as_ref(), offset))
 }
 
 #[derive(serde::Deserialize)]

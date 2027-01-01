@@ -55,6 +55,13 @@ pub const RESTEP_ROUNDS: u32 = 3;
 /// later hour-scale steps stay latched.
 pub const FIRST_SYNC_WINDOW_S: u64 = 900;
 pub const FIRST_SYNC_MAX_S: u64 = 26 * 3600;
+/// The firmware follows NITZ abroad: `time_from_utc` and the wall change together (12-17, Mexico:
+/// +8 -> -6 and the wall moved -14 h; also a local DST change, +-1 h). A step over
+/// [`RESTEP_MAX_S`] that equals the zone change (within [`TZ_STEP_TOLERANCE_S`]), the step first
+/// seen within [`TZ_LINK_S`] of the zone change, is trusted after the same [`RESTEP_ROUNDS`].
+/// A step that does not match the zone change stays latched; an unreadable zone never matches.
+pub const TZ_STEP_TOLERANCE_S: u64 = 90;
+pub const TZ_LINK_S: u64 = 1800;
 /// A way in down this long after a promote goes back; nobody is waiting, so far longer than the
 /// ship's own 60 s.
 const WATCH_CONN_S: u64 = 600;
@@ -165,6 +172,11 @@ pub trait WorkerIo {
     fn boot_time(&mut self) -> Option<BootTime>;
     /// Trusted root-owned, non-symlink UTC attestation; adapters must validate file access.
     fn utc_anchor(&mut self) -> Option<String> {
+        None
+    }
+    /// The firmware's zone offset in seconds (`zwrt_zte_sntp.settings.time_from_utc` x 3600);
+    /// None = unreadable.
+    fn tz_offset_s(&mut self) -> Option<i64> {
         None
     }
     /// Whole seconds of `/proc/uptime` (0 when unreadable).
@@ -444,6 +456,11 @@ pub struct ClockState {
     /// This boot's first network time set ([`FIRST_SYNC_WINDOW_S`]) was taken. A state written
     /// before the field existed counts as taken.
     pub first_sync_done: bool,
+    /// The firmware zone offset in seconds as last read, the one before its last change, and the
+    /// BOOTTIME second that change was seen (see [`TZ_STEP_TOLERANCE_S`]).
+    pub tz: Option<i64>,
+    pub tz_prev: Option<i64>,
+    pub tz_changed_at: Option<u64>,
     pub last: Option<ClockEvidence>,
     pub persisted_at: Option<u64>,
 }
@@ -453,7 +470,8 @@ impl ClockState {
         serde_json::json!({"boot": self.boot, "first": self.first, "anchor": self.anchor,
             "last": self.last, "persisted_at": self.persisted_at,
             "pending": self.pending.map(|(o, n)| [o, i64::from(n)]),
-            "first_sync_done": self.first_sync_done})
+            "first_sync_done": self.first_sync_done,
+            "tz": self.tz, "tz_prev": self.tz_prev, "tz_changed_at": self.tz_changed_at})
         .to_string()
     }
 
@@ -469,6 +487,9 @@ impl ClockState {
                 .as_i64()
                 .zip(v["pending"][1].as_u64().and_then(|n| u32::try_from(n).ok())),
             first_sync_done: v["first_sync_done"].as_bool().unwrap_or(true),
+            tz: v["tz"].as_i64(),
+            tz_prev: v["tz_prev"].as_i64(),
+            tz_changed_at: v["tz_changed_at"].as_u64(),
         }
     }
 }
@@ -915,6 +936,13 @@ impl Worker {
             };
         }
         let first = *self.clock.first.get_or_insert(off);
+        if let Some(tz) = io.tz_offset_s() {
+            if self.clock.tz.is_some_and(|old| old != tz) {
+                self.clock.tz_prev = self.clock.tz;
+                self.clock.tz_changed_at = Some(at.seconds);
+            }
+            self.clock.tz = Some(tz);
+        }
         let last_wall = num(io.read(&self.paths.wall_last));
         self.restep(io, off, at.seconds);
         let source = if self
@@ -982,16 +1010,29 @@ impl Worker {
             return;
         };
         let step = off.abs_diff(anchor);
+        let c = &self.clock;
+        let zone_move = c
+            .tz
+            .zip(c.tz_prev)
+            .map(|(now, was)| now - was)
+            .filter(|_| step > RESTEP_MAX_S && step <= FIRST_SYNC_MAX_S)
+            .filter(|moved| (off - anchor).abs_diff(*moved) <= TZ_STEP_TOLERANCE_S)
+            .filter(|_| {
+                c.tz_changed_at
+                    .is_some_and(|t| boot_s.abs_diff(t) <= TZ_LINK_S)
+            });
         let held = match self.clock.pending {
             Some((p, n)) if off.abs_diff(p) <= WALL_STEP_TOLERANCE_S => n,
             _ => 0,
         };
-        let first_sync = step > RESTEP_MAX_S
+        let first_sync = zone_move.is_none()
+            && step > RESTEP_MAX_S
             && step <= FIRST_SYNC_MAX_S
             && !self.clock.first_sync_done
             // seen in the window; a hold that began there may finish after it
             && (held > 0 || boot_s <= FIRST_SYNC_WINDOW_S);
-        if step <= WALL_STEP_TOLERANCE_S || (step > RESTEP_MAX_S && !first_sync) {
+        let zone_move = zone_move.is_some();
+        if step <= WALL_STEP_TOLERANCE_S || (step > RESTEP_MAX_S && !first_sync && !zone_move) {
             self.clock.pending = None;
             return;
         }
@@ -1004,11 +1045,20 @@ impl Worker {
             "clock: {}wall stepped {} s and held {n} rounds; trusted again",
             if first_sync {
                 "first network time after boot: "
+            } else if zone_move {
+                "time zone moved: "
             } else {
                 ""
             },
             off - anchor
         ));
+        if zone_move {
+            io.log(&format!(
+                "clock: time zone offset {} s -> {} s",
+                self.clock.tz_prev.unwrap_or_default(),
+                self.clock.tz.unwrap_or_default()
+            ));
+        }
         self.clock.first_sync_done |= first_sync;
         self.clock.anchor = Some(off);
         self.clock.pending = None;

@@ -925,6 +925,8 @@ pub async fn apn_use(State(c): State<Compat>, req: axum::extract::Request) -> Re
 
 /// The agent's gate for a switch (second phase D5, D6): not sensitive, the APN layer free. The
 /// refusal is the reply.
+// the Err is the ready-made HTTP reply; boxing it is not worth changing the signature.
+#[allow(clippy::result_large_err)]
 async fn agent_ticket() -> Result<crate::ops::agent::Ticket, Response> {
     use crate::ops::agent::{self, Layer, Refusal};
     let now = agent::now_unix();
@@ -1228,7 +1230,7 @@ async fn chill_exit_write(
         Err(r) => return http(r),
     };
     if let Some(r) = &plan.remember {
-        let _ = std::fs::write(c.path(ch::LAST_MAIN), r);
+        let _ = atomic_write(&c.path(ch::LAST_MAIN), r.as_bytes());
     }
     if let Some(m) = &plan.member {
         match auth(

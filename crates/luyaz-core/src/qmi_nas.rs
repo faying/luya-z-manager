@@ -124,16 +124,14 @@ pub fn decode_signal(body: &[u8]) -> Option<Reading> {
     if !result_ok(body) {
         return None;
     }
-    if let Some(v) = tlv_find(body, 0x17) {
-        if let Some(rsrp) = i16_at(v, 0).and_then(rsrp_ok) {
-            return Some(Reading {
-                rat: "nr",
-                rsrp,
-                rsrq: tlv_find(body, 0x18).and_then(|q| i16_at(q, 0)).and_then(rsrq_ok),
-                snr: i16_at(v, 2).and_then(snr_ok),
-                serving: None,
-            });
-        }
+    if let Some(v) = tlv_find(body, 0x17) && let Some(rsrp) = i16_at(v, 0).and_then(rsrp_ok) {
+        return Some(Reading {
+            rat: "nr",
+            rsrp,
+            rsrq: tlv_find(body, 0x18).and_then(|q| i16_at(q, 0)).and_then(rsrq_ok),
+            snr: i16_at(v, 2).and_then(snr_ok),
+            serving: None,
+        });
     }
     let v = tlv_find(body, 0x14)?;
     let rsrp = i16_at(v, 2).and_then(rsrp_ok)?;
@@ -156,8 +154,28 @@ pub fn decode_serving(body: &[u8]) -> Option<(i64, i64, String)> {
     let u = |at: usize| v.get(at..at + 2).map(|b| i64::from(u16::from_le_bytes([b[0], b[1]])));
     let (mcc, mnc) = (u(0)?, u(2)?);
     let len = usize::from(*v.get(4).unwrap_or(&0));
-    let desc = v.get(5..5 + len).map_or(String::new(), |d| String::from_utf8_lossy(d).trim().to_string());
+    let desc = v.get(5..5 + len).map_or(String::new(), plmn_desc);
     (200..1000).contains(&mcc).then_some((mcc, mnc, desc))
+}
+
+/// The PLMN description is plain ASCII on some networks and UCS-2 little-endian on others
+/// (u60g on China Telecom: `2D 4E FD 56 35 75 E1 4F` = 中国电信). Clean UTF-8 is taken as is;
+/// otherwise an even length that decodes as UTF-16LE without control characters is UCS-2.
+fn plmn_desc(d: &[u8]) -> String {
+    if let Ok(t) = std::str::from_utf8(d)
+        && !t.chars().any(char::is_control)
+    {
+        return t.trim().to_string();
+    }
+    if d.len().is_multiple_of(2) {
+        let units = d.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c));
+        if let Ok(t) = char::decode_utf16(units).collect::<Result<String, _>>()
+            && !t.chars().any(|c| c.is_control() && c != '\0')
+        {
+            return t.trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string();
+        }
+    }
+    String::from_utf8_lossy(d).trim().to_string()
 }
 
 /// 0..5 bars from RSRP, the same scale as the firmware's `signalbar` (5 at the data slot's
@@ -605,6 +623,10 @@ mod tests {
         plmn.extend(b"CMCC");
         let b = [ok(), tlv(0x01, &[1, 1, 1, 1, 1, 8]), tlv(0x12, &plmn)].concat();
         assert_eq!(decode_serving(&b), Some((460, 0, "CMCC".into())));
+        // UCS-2 LE on China Telecom (u60g 12-21), and a stray byte stays lossy instead of vanishing
+        assert_eq!(plmn_desc(&[0x2D, 0x4E, 0xFD, 0x56, 0x35, 0x75, 0xE1, 0x4F]), "中国电信");
+        assert_eq!(plmn_desc(b"CMCC"), "CMCC");
+        assert_eq!(plmn_desc(&[0xFF]), "\u{FFFD}");
         let b = [ok(), tlv(0x01, &[2, 1, 1, 1, 0]), tlv(0x12, &plmn)].concat();
         assert_eq!(decode_serving(&b), None);
         assert_eq!(decode_serving(&[ok(), tlv(0x01, &[1])].concat()), None);

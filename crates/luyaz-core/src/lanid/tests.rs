@@ -4,9 +4,7 @@
 
 use super::*;
 
-#[path = "../../../luyaz-plugins/lanid-parse/src/fixtures.rs"]
-mod fixtures;
-use fixtures::*;
+use super::selftest::fixtures::*;
 
 /// P-8: the aliases file keeps its shape (crate::state_format).
 #[test]

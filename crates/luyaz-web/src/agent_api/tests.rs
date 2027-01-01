@@ -153,7 +153,11 @@ fn power_and_events_shapes() {
                    "voltage_uv": 1, "charger": {"online": false},
                    "estimate": {"state": "ok", "kind": "discharging_eta", "minutes": 200, "target_pct": 0,
                                 "observed_at": 1, "samples": 9}});
-    let p = shape_power(Some(&b), Some(&json!({"operate_mode": "ONLINE"})), None);
+    let c = json!({"available": true, "current": null, "sessions": [{"id": "x-1", "start": 3600, "end": 3900, "mah": 250, "duration_s": 300}]});
+    let p = shape_power(Some(&b), Some(&json!({"operate_mode": "ONLINE"})), None, Some(&c), 3600);
+    assert_eq!(p["last_charge"]["mah"], 250);
+    assert_eq!(p["last_charge"]["start"], "1970-01-01T01:00:00+01:00");
+    assert!(p["last_charge"].get("id").is_none() && p["current_charge"].is_null());
     assert_eq!(p["battery"]["capacity_pct"], 80);
     assert_eq!(p["battery"]["estimate"]["minutes"], 200);
     assert!(
@@ -222,6 +226,9 @@ async fn through_the_gate() {
                     "road_lat": 1.0, "road_lng": 2.0, "accuracy_m": 30.0, "method": "wifi", "source": "web", "age_s": 60,
                     "sent_summary": {"wifi": 2, "cell": {"cell": 54321}}},
             "key": {"saved": true}, "limits": {"mcp": {"left": 5}}, "clock": {"trusted": true}}})) }))
+        .route("/v2/battery/charges", rget(|| async {
+            axum::Json(json!({"ok": true, "data": {"available": true, "current": null, "sessions": [{"mah": 250, "duration_s": 300}]}}))
+        }))
         .route("/v2/api/locate/history", rget(|axum::extract::RawQuery(q): axum::extract::RawQuery| async move {
             let q = q.unwrap_or_default();
             let limit: usize = q.split('&').find_map(|p| p.strip_prefix("limit=")).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -322,6 +329,8 @@ async fn through_the_gate() {
         let (st, v) = call(path, Some(T2)).await;
         assert_eq!((st, v["device_id"].as_str()), (200, Some(id.as_str())), "{path}: {v}");
     }
+    let (_, v) = call("/agent-api/power", Some(T2)).await;
+    assert_eq!(v["last_charge"]["mah"], 250, "{v}");
     // no cursor: the newest 20; with one: the next page
     let (_, v) = call("/agent-api/events", Some(T2)).await;
     assert_eq!(v["events"].as_array().unwrap().len(), 20);

@@ -168,6 +168,8 @@ pub struct Fonts {
     pub n20: Font,
     pub n32: Font,
     pub n36: Font,
+    /// the lock's clock
+    pub n64: Font,
     pub cj11: Font,
     pub cj12: Font,
     pub cj13: Font,
@@ -306,6 +308,7 @@ pub fn load() -> bool {
     let n20 = num(&dir, &rob, 700, 20, cj20b, &mut rb, &mut cf);
     let n32 = num(&dir, &rob, 800, 32, cj24b, &mut rb, &mut cf);
     let n36 = num(&dir, &rob, 800, 36, cj24b, &mut rb, &mut cf);
+    let n64 = num(&dir, &rob, 700, 64, cj24b, &mut rb, &mut cf);
     let numerals = if cf {
         "cjk"
     } else if rb {
@@ -323,6 +326,7 @@ pub fn load() -> bool {
         n20,
         n32,
         n36,
+        n64,
         cj11,
         cj12,
         cj13,

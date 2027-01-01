@@ -8,7 +8,7 @@
 use super::*;
 
 #[path = "../../../luyaz-plugins/lanid-parse/src/fixtures.rs"]
-mod fixtures;
+pub(super) mod fixtures; // tests.rs uses it too (loading the file twice is duplicate_mod)
 use fixtures::*;
 
 fn mac(n: u8) -> Mac {

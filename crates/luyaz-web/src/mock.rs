@@ -101,6 +101,8 @@ struct Mock {
     op_ids: Mutex<Vec<String>>,
     /// The made-up inbox (never the recording's).
     sms: Mutex<Vec<SmsRow>>,
+    /// `sms_list.latest_code` (null until `/mock/sms?code=`).
+    sms_code: Mutex<Option<Value>>,
     /// `sms.*` actions received, in order (reads too).
     sms_ops: Mutex<Vec<String>>,
     /// `sms.send_raw` params, in order.
@@ -249,7 +251,8 @@ impl Mock {
                     "unread": i64::from(r.tag == "1")}));
             }
         }
-        self.publish("sms_list", json!({"list": list}), 0, false);
+        let latest = self.sms_code.lock().unwrap().clone();
+        self.publish("sms_list", json!({"list": list, "latest_code": latest}), 0, false);
     }
 
     fn frame(&self, event: &str, v: &Value) -> String {
@@ -645,15 +648,34 @@ async fn sms_write(m: &Arc<Mock>, action: &str, p: &Value, noreadback: bool) -> 
 struct SetSms {
     #[serde(default)]
     count: u64,
+    /// Also a message with this code, just arrived, as `latest_code`.
+    #[serde(default)]
+    code: Option<String>,
 }
 
 /// The inbox: `count` made-up rows, or the default six (`count=0`).
 async fn set_sms(State(m): State<Arc<Mock>>, Query(q): Query<SetSms>) -> StatusCode {
-    *m.sms.lock().unwrap() = if q.count == 0 {
+    let mut rows = if q.count == 0 {
         default_inbox()
     } else {
         many(q.count.min(2000))
     };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    *m.sms_code.lock().unwrap() = q.code.map(|code| {
+        let id = rows.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        rows.insert(0, SmsRow {
+            id,
+            number: "10086".into(),
+            content: hex(&format!("您的验证码是 {code}，10 分钟内有效。请勿告诉他人。")),
+            date: "26,10,12,10,00,00,+32".into(),
+            tag: "1",
+            store: 1,
+        });
+        json!({"at": now, "code": code, "from": "10086"})
+    });
+    *m.sms.lock().unwrap() = rows;
     m.publish_sms();
     StatusCode::NO_CONTENT
 }
@@ -1200,6 +1222,7 @@ pub fn router(raw: &str, speed: f64) -> Router {
         notice_acks: AtomicU64::new(0),
         op_ids: Mutex::new(Vec::new()),
         sms: Mutex::new(default_inbox()),
+        sms_code: Mutex::new(None),
         sms_ops: Mutex::new(Vec::new()),
         sms_sends: Mutex::new(Vec::new()),
         journal: Mutex::new(default_journal()),
@@ -1407,6 +1430,8 @@ fn band_txn(m: &Arc<Mock>, body: &Value) -> Response {
         Ok(v)
     };
     let (lte0, sa0, nsa0) = signal_bands(m, ["lte_bands", "sa_bands", "nsa_bands"]);
+    // the type is used only here; an alias would only move it.
+    #[allow(clippy::type_complexity)]
     let (item, what, target, old, next): (&str, (&str, &str), Value, Value, (String, String, String)) =
         match action.as_str() {
             "band.set_lte" => match list("bands") {

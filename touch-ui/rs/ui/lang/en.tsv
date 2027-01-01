@@ -1238,3 +1238,56 @@ Wi-Fi 会重启，连着的设备断开约 20–60 秒；起不来时设备会�
 再点一下：全局（国内也走节点）	Tap again: Global (China via the node too)
 再点一下：全部直连（AI 也直连）	Tap again: All direct (AI direct too)
 息屏暂停中 · 亮屏或有设备连上就恢复	Paused, screen off · resumes on wake or when a device joins
+按住把手往上推	Hold the handle, push up
+情景模式	Scenario
+上推解锁	Push up to unlock
+今日已用	Used today
+按住下面的把手，往上推开	Hold the handle at the bottom and push the door up
+转环解锁	Ring unlock
+# 去广告 (ui/adblock.rs)
+去广告	Ad blocking
+开启去广告	Turn on ad blocking
+现在恢复	Resume now
+现在下载规则表	Download the list now
+正在拦截广告	Blocking ads
+全屋设备都生效	For every device on this network
+暂停到 %s	Paused until %s
+到点自动恢复	Resumes by itself
+规则表未下载	Rule list not downloaded
+漫游或境外时不下载	Not downloaded while abroad
+正在下载，大约一分钟	Downloading, about a minute
+下载好之前不拦任何东西	Nothing is blocked until then
+安全模式下停用	Stopped by safe mode
+在路由器上拦广告和追踪	Blocks ads and trackers here
+%ld 个域名	%ld domains
+未下载	Not downloaded
+%ld 次	%ld
+已转给路由器	Redirected
+没有转	Not redirected
+暂停中	Paused
+等规则表	No list yet
+停用	Stopped
+停 10 分钟	10 min
+停 1 小时	1 hour
+停到明早	Till 6 am
+规则表	Rule list
+更新于	Updated
+路由器直接回答	Local answers
+写死的 DNS	Own DNS
+拦不到的情况	What gets through
+加密 DNS（私密中继、私人 DNS、DoH），和内容同一个域名的广告，以及走 IPv6 发给自选服务器的查询。	Encrypted DNS (Private Relay, private DNS, DoH), ads from the same domain as the content, and IPv6 DNS to a server of the device's choice.
+上一步还在进行	Still working on the last tap
+没发出去，再点一次	Not sent; tap again
+读不到去广告	Can't read ad blocking
+核心版本太旧或没有回应	Old core, or no answer
+正在应用，DNS 会停几秒	Applying; DNS stops briefly
+关掉后不再拦广告，DNS 会停几秒	Ads return; DNS stops briefly
+DNS 会停几秒	DNS stops for a few seconds
+暂停期间不拦广告，DNS 会停几秒	Ads show; DNS stops briefly
+正在应用…	Applying…
+再点一次确认关闭	Tap again to turn off
+关闭去广告	Turn off ad blocking
+去广告|未开启	Off
+去广告|开	On
+去广告|关	Off
+验证码	Code

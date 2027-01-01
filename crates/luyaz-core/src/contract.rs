@@ -831,6 +831,9 @@ contract! {
 
 contract! {
     pub struct SmsItem {
+        /// the verification code in a received message's text (`luyaz_sms_code`); null otherwise
+        #[serde(default)]
+        secret code: Option<String>,
         normal date: String,
         normal id: i64,
         personal num: String,
@@ -840,7 +843,19 @@ contract! {
 }
 
 contract! {
+    /// The newest received message with a code that reached the device within the last 10 minutes.
+    pub struct LatestCode {
+        /// when it reached the device (device clock: local time marked UTC, epoch seconds)
+        normal at: i64,
+        secret code: String,
+        personal from: String,
+    }
+}
+
+contract! {
     pub struct SmsList {
+        #[serde(default)]
+        nested latest_code: Option<LatestCode>,
         nested list: Vec<SmsItem>,
     }
 }
@@ -1002,6 +1017,35 @@ contract! {
         normal data_role: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         normal power_role: Option<String>,
+    }
+}
+
+contract! {
+    /// The gadget netdev (`ecm0`, `rndis0` or `usb0`) of the `usb_link` block. `zombie`: the
+    /// `/sys/class/net` entry is a link whose target directory is gone. `bridged`: listed in
+    /// `br-lan/brif`; null when that could not be read.
+    pub struct UsbNetdev {
+        normal name: String,
+        normal carrier: Option<bool>,
+        normal operstate: Option<String>,
+        normal bridged: Option<bool>,
+        normal zombie: bool,
+    }
+}
+
+contract! {
+    /// USB link, read only (1217-U3, `usb_link.rs`). `udc_state`: `not attached` / `configured` /
+    /// ...; `speed`: the UDC's `current_speed`; `pid`: the gadget's `idProduct` (`0x1225`
+    /// charging, `0x1405` user, `0x1404` debug); `functions`: what `configs/c.1/f*` link to;
+    /// `usbnet_type`: android_usb's. Every field is null when it could not be read.
+    pub struct UsbLink {
+        normal udc_state: Option<String>,
+        normal speed: Option<String>,
+        normal max_speed: Option<String>,
+        normal pid: Option<String>,
+        normal functions: Option<Vec<String>>,
+        normal usbnet_type: Option<String>,
+        nested netdev: Option<UsbNetdev>,
     }
 }
 
@@ -1241,6 +1285,7 @@ blocks! {
     "sms" => Sms,
     "sms_list" => SmsList,
     "typec" => Typec,
+    "usb_link" => UsbLink,
     "uci_device_info" => UciDeviceInfo,
     "wifi" => Wifi,
     "wifi_dfs" => WifiDfs,

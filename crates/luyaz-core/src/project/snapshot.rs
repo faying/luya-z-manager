@@ -64,6 +64,8 @@ pub(crate) struct Inputs {
     pub standby_signal: Option<(i64, crate::qmi_nas::Reading, u64)>,
     /// 两库第一页解密、合并后的短信列表（`sms::normalize_lists`）；容量没读到时没读，为 `None`。
     pub sms_list: Option<Vec<c::SmsItem>>,
+    /// `sms::latest_code` of that list; `None` when there is no fresh code.
+    pub sms_latest_code: Option<c::LatestCode>,
     pub lan_if: Result<Value, String>,
     pub wan4_if: Result<Value, String>,
     pub wan6_if: Result<Value, String>,
@@ -160,6 +162,7 @@ pub(crate) fn project(inputs: Inputs, sample_interval_ms: u64) -> Projection {
         now_epoch,
         standby_signal,
         sms_list,
+        sms_latest_code,
         lan_if,
         wan4_if,
         wan6_if,
@@ -275,7 +278,7 @@ pub(crate) fn project(inputs: Inputs, sample_interval_ms: u64) -> Projection {
         roaming: s("simcard_roam"),
         operator: s("network_provider_fullname"),
         band: s("wan_active_band"),
-        nr_band: s("nr5g_action_band"),
+        nr_band: super::nrband::clean(&s("nr5g_action_band"), i("nr5g_action_channel")),
         nr_snr: s("nr5g_snr"),
         lte_snr: s("lte_snr"),
         nr_bw: s("nr5g_bandwidth"),
@@ -392,7 +395,7 @@ pub(crate) fn project(inputs: Inputs, sample_interval_ms: u64) -> Projection {
     // the `sms_list` block, typed; the old `/state` has it only together with the unread count
     let sms_items = sms_list.clone().filter(|_| sms_ok);
     if let (true, Some(list)) = (sms_ok, sms_list) {
-        fields.insert("sms".into(),json!({"unread":integer(&sms_capacity,"sms_dev_unread_num")+integer(&sms_capacity,"sms_sim_unread_num"),"list":list}));
+        fields.insert("sms".into(),json!({"unread":integer(&sms_capacity,"sms_dev_unread_num")+integer(&sms_capacity,"sms_sim_unread_num"),"list":list,"latest_code":sms_latest_code.clone()}));
     }
     fields.insert("traffic".into(), Value::Object(tout));
     if let Some(s) = wifi {
@@ -633,7 +636,10 @@ pub(crate) fn project(inputs: Inputs, sample_interval_ms: u64) -> Projection {
     blocks.push((
         "sms_list",
         match sms_items {
-            Some(list) if sms_list_ok => Ok(c::value(&c::SmsList { list })),
+            Some(list) if sms_list_ok => Ok(c::value(&c::SmsList {
+                latest_code: sms_latest_code,
+                list,
+            })),
             _ => Err("zwrt_wms SMS list read failed".into()),
         },
     ));
