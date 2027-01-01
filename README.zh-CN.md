@@ -67,9 +67,11 @@ U60 Pro 的底层是 OpenWrt，很适合拿来学习：厂商怎样在 ubus、uc
 |---|---|
 | **信号与网络** | RSRP/RSRQ/SINR 加白话结论、载波聚合、服务小区、趋势、锁频锁小区、网络模式、APN |
 | **管理网页** | 替代原厂网页。Rust 服务端渲染 + Datastar；手机和电脑、浅色和深色、中文和英文 |
-| **触屏界面** | 前面板上按任务分的 5 个标签（首页、蜂窝、Wi-Fi、出口、系统），见 [touch-ui/README.zh-CN.md](touch-ui/README.zh-CN.md) |
+| **触屏界面** | 前面板上按任务分的 5 个标签（首页、蜂窝、Wi-Fi、出口、系统），带上推解锁，放包里不会误触；见 [touch-ui/README.zh-CN.md](touch-ui/README.zh-CN.md) |
 | **SIM、eSIM、短信** | SIM/PIN、收发短信、短信转发；配合可插拔 eUICC 卡（5ber、eSTK.me 这类）下载、切换、删除 profile |
 | **局域网与 Wi-Fi** | Wi-Fi 和访客 Wi-Fi、LAN/DHCP、DNS、防火墙、QoS、USB 模式、已连设备 |
+| **去广告** | 在路由器的 DNS 上拦，全屋生效；默认关。开着时规则表每周更新（漫游时不更新），管理网页里可以暂停、加白名单 |
+| **测速** | Ookla 服务器，或自己填的 LibreSpeed 服务器，最多 8 个（[docs/speedtest.zh-CN.md](docs/speedtest.zh-CN.md)） |
 | **可靠性** | 核心、管理网页、哨兵由 procd 监督；Wi-Fi 兜底看门狗；告警横幅、「健康」页、可选告警短信；每次改设置都记进变更记录；改网络模式后连不上会自动退回 |
 | **运维** | `./install.sh doctor` 只读体检，`backup` / `restore` 备份配置，单个组件更新和回退（[DEPLOY.zh-CN.md](DEPLOY.zh-CN.md)） |
 | **代理（CHILL）** | 可选的透明代理，基于原生 mihomo：通用模板（一个订阅、精简规则）、经管理网页的面板、触屏「出口」页；用 `./install.sh chill` 单独装（[docs/PROXY.zh-CN.md](docs/PROXY.zh-CN.md)） |

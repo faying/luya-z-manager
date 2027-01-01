@@ -67,9 +67,11 @@ All screenshots use the English UI with made-up data. **[Feature tour](docs/SCRE
 |---|---|
 | **Signal and network** | RSRP/RSRQ/SINR with plain-language verdicts, carrier aggregation, serving cells, trends, band and cell locking, network mode, APN |
 | **Admin web** | Replaces the stock web UI. Server-rendered Rust with Datastar; phone and desktop, light and dark, English and Chinese |
-| **Touch UI** | Five task-based tabs (Home, Cellular, Wi-Fi, Route, System) on the front panel; see [touch-ui/README.md](touch-ui/README.md) |
+| **Touch UI** | Five task-based tabs (Home, Cellular, Wi-Fi, Route, System) on the front panel, with a push-up lock against presses in a bag; see [touch-ui/README.md](touch-ui/README.md) |
 | **SIM, eSIM, SMS** | SIM/PIN, SMS inbox and sending, SMS forwarding; download, switch and delete profiles on a removable eUICC card (5ber, eSTK.me and similar) |
 | **LAN and Wi-Fi** | Wi-Fi and guest Wi-Fi, LAN/DHCP, DNS, firewall, QoS, USB mode, clients |
+| **Ad blocking** | Whole-home, at the router's DNS; off by default. Lists update weekly while it is on (not while roaming); pause and an allow list in the admin web |
+| **Speed test** | Ookla servers, or up to 8 LibreSpeed servers of your own ([docs/speedtest.md](docs/speedtest.md)) |
 | **Reliability** | procd supervision for the core, the admin web and the sentinel; Wi-Fi fallback watchdog; alert banners, a Health page and optional alert SMS; a change log of every setting change; a network-mode change that cannot connect is reverted automatically |
 | **Operations** | `./install.sh doctor` read-only health check, `backup` / `restore` for configuration, per-component updates with rollback ([DEPLOY.md](DEPLOY.md)) |
 | **Proxy (CHILL)** | Optional transparent proxy on native mihomo: a generic template (one subscription, a small rule set), a panel behind the admin web, an exit page on the touch screen; installed separately with `./install.sh chill` ([docs/PROXY.md](docs/PROXY.md)) |
